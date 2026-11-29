@@ -85,12 +85,20 @@ func UninstallPostCommitHook() error {
 
 // findGitDir finds the .git directory by walking up from CWD.
 func findGitDir() (string, error) {
-	cwd, _ := os.Getwd()
-	for dir := cwd; dir != "/" && dir != "."; dir = filepath.Dir(dir) {
+	cwd, err := os.Getwd()
+	if err != nil {
+		return "", err
+	}
+	for dir := cwd; ; {
 		gitPath := filepath.Join(dir, ".git")
 		if info, err := os.Stat(gitPath); err == nil && info.IsDir() {
 			return gitPath, nil
 		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
 	}
 	return "", fmt.Errorf(".git not found")
 }

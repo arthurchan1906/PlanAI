@@ -77,7 +77,7 @@ func intVal(v interface{}) int {
 	}
 }
 
-// FTS5WithDB queries FTS5 using the provided DB connection (cross-project search).
+// FTS5WithDB searches project entities in the shared FTS5 index.
 func FTS5WithDB(db *sql.DB, query string, limit int) []Hit {
 	terms := terms(query)
 	if len(terms) == 0 {
@@ -99,34 +99,21 @@ func FTS5WithDB(db *sql.DB, query string, limit int) []Hit {
 		}
 		ftsQuery = strings.Join(parts, " OR ")
 	}
-	rows, err := db.Query(`
-		SELECT entity_type, entity_id, title, rank
-		FROM fts5_index
-		WHERE fts5_index MATCH ?
-		ORDER BY rank
-		LIMIT ?`, ftsQuery, limit)
+	results, err := indexedHits(db, ftsQuery, limit)
 	if err != nil {
-		return nil
-	}
-	defer rows.Close()
-	var results []Hit
-	for rows.Next() {
-		var entityType, entityID, title string
-		var rank float64
-		rows.Scan(&entityType, &entityID, &title, &rank)
-		results = append(results, Hit{
-			Type: entityType, ID: entityID, Title: title,
-			Score:   int(rank * 100),
-			Command: fmt.Sprintf("aipmc %s show --id %s", entityType, entityID),
-		})
-	}
-	if results == nil {
-		results = []Hit{}
+		if repairErr := pmdb.RebuildFTS5Index(db); repairErr != nil {
+			u.LogShared("FTS5", "indexed search unavailable err=%v repair_err=%v", err, repairErr)
+			return nil
+		}
+		results, err = indexedHits(db, ftsQuery, limit)
+		if err != nil {
+			u.LogIgnore("FTS5", err)
+			return nil
+		}
 	}
 	// CJK supplement: unicode61 keeps a full CJK run as one token, so
 	// mid-string substring queries (e.g. "行为分析" vs "行为测量分析") miss
-	// FTS5 entirely. Scan all rows with CJK-aware 2-gram scoring and merge
-	// (mirrors B6's CJK branch in discussion.Search).
+	// FTS5 entirely. Scan all rows with CJK-aware 2-gram scoring and merge.
 	if hasCJK(query) {
 		start := time.Now()
 		merged := cjkSupplement(db, terms, results, limit)
@@ -135,6 +122,36 @@ func FTS5WithDB(db *sql.DB, query string, limit int) []Hit {
 		return merged
 	}
 	return results
+}
+
+func indexedHits(db *sql.DB, ftsQuery string, limit int) ([]Hit, error) {
+	if err := pmdb.SyncPendingTaskSearch(db); err != nil {
+		return nil, err
+	}
+	rows, err := db.Query(`
+		SELECT entity_type, entity_id, title, rank
+		FROM fts5_index
+		WHERE fts5_index MATCH ? AND entity_type <> 'discussion'
+		ORDER BY rank
+		LIMIT ?`, ftsQuery, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	results := []Hit{}
+	for rows.Next() {
+		var entityType, entityID, title string
+		var rank float64
+		if err := rows.Scan(&entityType, &entityID, &title, &rank); err != nil {
+			return nil, err
+		}
+		results = append(results, Hit{
+			Type: entityType, ID: entityID, Title: title,
+			Score:   int(rank * 100),
+			Command: fmt.Sprintf("aipmc %s show --id %s", entityType, entityID),
+		})
+	}
+	return results, rows.Err()
 }
 
 // cjkSupplement scans fts5_index rows with the CJK-aware matchScore and merges
@@ -153,7 +170,7 @@ func cjkSupplement(db *sql.DB, terms []string, base []Hit, limit int) []Hit {
 			byKey[key(h.Type, h.ID)] = cand{h.Type, h.ID, h.Title, 1}
 		}
 	}
-	rows, err := db.Query(`SELECT entity_type, entity_id, title, content FROM fts5_index`)
+	rows, err := db.Query(`SELECT entity_type, entity_id, title, content FROM fts5_index WHERE entity_type <> 'discussion'`)
 	if err != nil {
 		return base
 	}
@@ -209,7 +226,9 @@ func ProjectContext(query string, limit int) map[string]any {
 		return map[string]any{"query": query, "count": 0, "results": []any{}}
 	}
 	results := FTS5(query, limit*3)
+	searchStatus := "indexed"
 	if results == nil {
+		searchStatus = "degraded"
 		results = Linear(query)
 		sort.Slice(results, func(i, j int) bool {
 			if results[i].Score != results[j].Score {
@@ -228,9 +247,10 @@ func ProjectContext(query string, limit int) map[string]any {
 		results = results[:limit]
 	}
 	return map[string]any{
-		"query":   query,
-		"count":   len(results),
-		"results": results,
+		"query":         query,
+		"count":         len(results),
+		"results":       results,
+		"search_status": searchStatus,
 	}
 }
 

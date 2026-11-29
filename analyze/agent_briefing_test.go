@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	pmdb "aipmc/db"
+	"aipmc/store"
 )
 
 // newIsolatedBriefDBAgent creates an isolated in-memory PM DB for agent_briefing tests.
@@ -13,6 +14,65 @@ func newIsolatedBriefDBAgent(t *testing.T) {
 	t.Setenv("PMAI_HOME", t.TempDir())
 	if _, err := pmdb.Bootstrap(); err != nil {
 		t.Fatalf("bootstrap: %v", err)
+	}
+}
+
+func TestBuildAgentBriefingResearchHandoff(t *testing.T) {
+	newIsolatedBriefDBAgent(t)
+	d, err := pmdb.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	_, err = d.Exec(`
+		INSERT INTO tasks (id, title, status, priority, phase, acceptance_json, related_docs_json, related_decisions_json, last_note, updated_at)
+		VALUES ('task-research', '阅读研究交接', 'in_progress', 'P0', 'research', '[]', '[]', '[]', '', '2026-11-28'),
+		       ('task-empty', '无活动任务', 'in_progress', 'P1', 'general', '[]', '[]', '[]', '', '2026-11-28');
+		INSERT INTO verification_log (id, scene, device, result, task_id, created_at, updated_at)
+		VALUES ('vf-failed', '教学可靠性', 'model', 'fail', 'task-research', '2026-11-24T17:00:00', '2026-11-24T17:00:00'),
+		       ('vf-passed', '浏览器排版', 'chromium', 'pass', 'task-research', '2026-11-24T18:00:00', '2026-11-24T18:00:00');
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AppendTaskNote("", "task-research", "已修订 M02，下一步比较选项是否回答题干"); err != nil {
+		t.Fatal(err)
+	}
+	old, err := store.CreateDecision("", "优先试学", "原计划", "开始试学。", "accepted")
+	if err != nil {
+		t.Fatal(err)
+	}
+	current, err := store.CreateDecision("", "整合既有研究，试学顺延", "用户调整", "先复用已有研究。", "accepted")
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldID, currentID := old["id"].(string), current["id"].(string)
+	for _, link := range [][5]string{
+		{"decision", oldID, "applies_to", "task", "task-research"},
+		{"decision", currentID, "supersedes", "decision", oldID},
+		{"decision", currentID, "relates_to", "discussion", "disc-source"},
+		{"task", "task-research", "relates_to", "doc", "research/methods.json"},
+	} {
+		if _, err := store.CreateLink("", link[0], link[1], link[2], link[3], link[4], ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.CreateLink("", "decision", oldID, "supersedes", "decision", currentID, ""); err == nil {
+		t.Fatal("decision cycle should be rejected")
+	}
+	card := BuildAgentBriefing()
+	for _, want := range []string{"整合既有研究，试学顺延", "替代: " + oldID, "disc-source", "research/methods.json",
+		"已修订 M02", "教学可靠性/model → fail", "浏览器排版/chromium → pass"} {
+		if !strings.Contains(card, want) {
+			t.Errorf("missing %q in %s", want, card)
+		}
+	}
+	if strings.Contains(card, "生效决定: 优先试学") {
+		t.Errorf("superseded decision shown as active: %s", card)
+	}
+	orphans := AnalyzeOrphanTasks()
+	if len(orphans) != 1 || orphans[0].TaskID != "task-empty" {
+		t.Errorf("unexpected orphan tasks: %+v", orphans)
 	}
 }
 

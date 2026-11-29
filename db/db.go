@@ -23,7 +23,7 @@ import (
 // SQLite's PRAGMA user_version. Every time the schema or migrations
 // change, bump this — connections with user_version >= this skip the
 // (expensive, write-lock-acquiring) EnsureSchema DDL entirely.
-const SCHEMA_VERSION = 6
+const SCHEMA_VERSION = 8
 
 // schemaUpToDate reports whether the database at d already has the
 // current schema version, so we can skip the DDL pass on hot paths.
@@ -293,17 +293,12 @@ func (e *SchemaTooNewError) Error() string {
 // instead of 50+ DDL statements that each take a SQLite write lock — which
 // is what caused multi-agent write-lock storms (bug-20260805-134225-4f214f)
 // and made discussion spooling degrade to minutes under contention
-// (bug-20260826-164859-0643c5). If the schema state cannot be read (DB
-// possibly locked), DDL is skipped and the actual query surfaces the lock
-// error — the caller then falls into its BUSY retry/spool path.
+// (bug-20260826-164859-0643c5). Return a failed version check so callers can
+// retry or spool without writing under an unknown schema.
 func EnsureSchemaIfNeeded(d *sql.DB) error {
 	v, err := schemaVersion(d)
 	if err != nil {
-		// Can't read schema state (DB possibly locked) — don't gamble on
-		// DDL while the file may be held by another writer. If the file
-		// exists and Ping succeeded, the schema was initialized at some
-		// point; skip and let the actual query surface the lock error.
-		return nil
+		return fmt.Errorf("read database schema version: %w", err)
 	}
 	if v > SCHEMA_VERSION {
 		// 库比二进制新：这里必须硬失败并给出可读指引（反馈 #48），
@@ -383,6 +378,9 @@ func EnsureSchema(d *sql.DB) error {
 	if err := migrate(d); err != nil {
 		return err
 	}
+	if err := migrateTaskSearch(d); err != nil {
+		return fmt.Errorf("migration task search: %w", err)
+	}
 	// Mark the schema as current so subsequent connections skip the DDL
 	// pass entirely (PRAGMA user_version is persistent per database file).
 	if _, err := d.Exec(fmt.Sprintf("PRAGMA user_version = %d", SCHEMA_VERSION)); err != nil {
@@ -413,7 +411,6 @@ var schemaStatements = []string{
 	`CREATE TABLE IF NOT EXISTS thread_items (thread_id TEXT NOT NULL, entity_type TEXT NOT NULL, entity_id TEXT NOT NULL, added_at TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', PRIMARY KEY (thread_id, entity_type, entity_id), FOREIGN KEY(thread_id) REFERENCES threads(id))`,
 	`CREATE TABLE IF NOT EXISTS inject_log (id TEXT PRIMARY KEY, agent TEXT NOT NULL, session_id TEXT NOT NULL, req_id TEXT NOT NULL, ts TEXT NOT NULL, hash TEXT NOT NULL, source TEXT NOT NULL DEFAULT '', segments_json TEXT NOT NULL DEFAULT '{}', chars INTEGER NOT NULL DEFAULT 0, suppressed INTEGER NOT NULL DEFAULT 0, project TEXT NOT NULL DEFAULT '')`,
 	`CREATE TABLE IF NOT EXISTS verification_log (id TEXT PRIMARY KEY, scene TEXT NOT NULL, device TEXT NOT NULL DEFAULT '', ksn TEXT NOT NULL DEFAULT '', result TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '', session_id TEXT NOT NULL DEFAULT '', project TEXT NOT NULL DEFAULT '', task_id TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, FOREIGN KEY(task_id) REFERENCES tasks(id))`,
-	`CREATE VIRTUAL TABLE IF NOT EXISTS fts5_index USING fts5(content, entity_type UNINDEXED, entity_id UNINDEXED, title, tokenize='unicode61')`,
 	`CREATE TABLE IF NOT EXISTS agent_profiles (id TEXT PRIMARY KEY, name TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'coder', capabilities TEXT NOT NULL DEFAULT '[]', status TEXT NOT NULL DEFAULT 'active', created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`,
 	`CREATE TABLE IF NOT EXISTS agent_status (session_id TEXT PRIMARY KEY, source TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL, explicit INTEGER NOT NULL DEFAULT 0)`,
 
@@ -515,10 +512,9 @@ func migrate(d *sql.DB) error {
 		}
 	}
 	if !tableOrVTableExists(d, "fts5_index") {
-		if _, err := d.Exec(`CREATE VIRTUAL TABLE IF NOT EXISTS fts5_index USING fts5(content, entity_type UNINDEXED, entity_id UNINDEXED, title, tokenize='unicode61')`); err != nil {
-			return fmt.Errorf("migration fts5_index: %w", err)
+		if err := RebuildFTS5Index(d); err != nil {
+			u.LogShared("FTS5", "open search index err=%v", err)
 		}
-		RebuildFTS5Index(d)
 	}
 	if !tableOrVTableExists(d, "session_summaries") {
 		if _, err := d.Exec(`CREATE TABLE IF NOT EXISTS session_summaries (
@@ -564,6 +560,83 @@ func ColumnExists(d *sql.DB, table, column string) bool {
 
 // ── FTS5 helpers ──────────────────────────────────────────────────────
 
+const insertTaskSearchRows = `INSERT INTO fts5_index(content, entity_type, entity_id, title)
+	SELECT title || ' ' || COALESCE(plan_id, '') || ' ' || last_note || ' ' || COALESCE((
+		SELECT group_concat(DISTINCT content) FROM task_notes
+		WHERE task_id = tasks.id AND mode <> 'system' AND instr(tasks.last_note, content) = 0
+	), ''), 'task', id, title FROM tasks`
+
+func migrateTaskSearch(d *sql.DB) error {
+	version, err := schemaVersion(d)
+	if err != nil || version >= 8 {
+		return err
+	}
+	if err := RetryBusy(func() error {
+		tx, err := d.Begin()
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		const queueNewTask = `INSERT OR IGNORE INTO task_search_pending(task_id) VALUES (new.id);`
+		for _, stmt := range []string{
+			`CREATE INDEX IF NOT EXISTS idx_task_notes_task_created_at ON task_notes(task_id, created_at, id)`,
+			`CREATE TABLE IF NOT EXISTS task_search_pending (task_id TEXT PRIMARY KEY)`,
+			`DROP TRIGGER IF EXISTS search_tasks_insert`,
+			`DROP TRIGGER IF EXISTS search_tasks_update`,
+			`DROP TRIGGER IF EXISTS search_tasks_delete`,
+			`CREATE TRIGGER search_tasks_insert AFTER INSERT ON tasks BEGIN ` + queueNewTask + ` END`,
+			`CREATE TRIGGER search_tasks_update AFTER UPDATE OF title, plan_id, last_note ON tasks
+			WHEN old.title IS NOT new.title OR old.plan_id IS NOT new.plan_id OR old.last_note IS NOT new.last_note
+			BEGIN ` + queueNewTask + ` END`,
+			`CREATE TRIGGER search_tasks_delete AFTER DELETE ON tasks BEGIN
+			INSERT OR IGNORE INTO task_search_pending(task_id) VALUES (old.id); END`,
+			`INSERT OR IGNORE INTO task_search_pending(task_id) VALUES ('')`,
+		} {
+			if _, err := tx.Exec(stmt); err != nil {
+				return err
+			}
+		}
+		return tx.Commit()
+	}); err != nil {
+		return err
+	}
+	if err := SyncPendingTaskSearch(d); err != nil {
+		if repairErr := RebuildFTS5Index(d); repairErr != nil {
+			u.LogShared("FTS5", "task backfill pending err=%v repair_err=%v", err, repairErr)
+		}
+	}
+	return nil
+}
+
+// SyncPendingTaskSearch indexes canonical task data and consumes its queue in
+// one transaction. A failed index write leaves both tasks and the queue intact.
+// The empty ID requests a complete task backfill after a schema upgrade.
+func SyncPendingTaskSearch(d *sql.DB) error {
+	var pending bool
+	if err := d.QueryRow("SELECT EXISTS (SELECT 1 FROM task_search_pending)").Scan(&pending); err != nil || !pending {
+		return err
+	}
+	return RetryBusy(func() error {
+		tx, err := d.Begin()
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		const pendingIDs = "(SELECT task_id FROM task_search_pending)"
+		const allTasks = "'' IN " + pendingIDs
+		if _, err := tx.Exec("DELETE FROM fts5_index WHERE entity_type = 'task' AND (" + allTasks + " OR entity_id IN " + pendingIDs + ")"); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(insertTaskSearchRows + " WHERE " + allTasks + " OR tasks.id IN " + pendingIDs); err != nil {
+			return err
+		}
+		if _, err := tx.Exec("DELETE FROM task_search_pending"); err != nil {
+			return err
+		}
+		return tx.Commit()
+	})
+}
+
 // SyncFTS5Entity inserts or updates an entity in the FTS5 index.
 func SyncFTS5Entity(d *sql.DB, entityType, entityID, title, content string) error {
 	_, err := d.Exec("INSERT OR REPLACE INTO fts5_index (content, entity_type, entity_id, title) VALUES (?, ?, ?, ?)",
@@ -574,131 +647,6 @@ func SyncFTS5Entity(d *sql.DB, entityType, entityID, title, content string) erro
 // DeleteFTS5Entity removes an entity from the FTS5 index.
 func DeleteFTS5Entity(d *sql.DB, entityType, entityID string) {
 	d.Exec("DELETE FROM fts5_index WHERE entity_type = ? AND entity_id = ?", entityType, entityID)
-}
-
-// RebuildFTS5Index repopulates the FTS5 index from all entity tables.
-// It first repairs a corrupt index (shadow-table state mismatch makes
-// DELETE/INSERT fail with "constraint failed" 1555), then backfills every
-// searchable entity type — including discussion_log, which incremental
-// SyncFTS5Entity calls otherwise cover.
-func RebuildFTS5Index(d *sql.DB) {
-	if _, err := d.Exec("INSERT INTO fts5_index(fts5_index, rank) VALUES('rebuild', 0)"); err != nil {
-		u.LogShared("FTS5", "rebuild repair err=%v", err)
-	}
-	// Run the repopulation in a single transaction: on a live DB
-	// (proxy writing discussion rows), per-statement writes race and fail
-	// with SQLITE_BUSY. One write-lock acquisition avoids that entirely.
-	tx, err := d.Begin()
-	if err != nil {
-		u.LogShared("FTS5", "rebuild begin err=%v", err)
-		return
-	}
-	defer tx.Rollback()
-	if _, err := tx.Exec("DELETE FROM fts5_index"); err != nil {
-		u.LogShared("FTS5", "rebuild delete err=%v", err)
-		return
-	}
-
-	indexRows(tx, "SELECT id, title, last_note FROM tasks", "task", func(r *sql.Rows) (string, string, string) {
-		var id, title, note string
-		r.Scan(&id, &title, &note)
-		return id, title, title + " " + note
-	})
-	indexRows(tx, "SELECT id, title, goal FROM plans", "plan", func(r *sql.Rows) (string, string, string) {
-		var id, title, goal string
-		r.Scan(&id, &title, &goal)
-		return id, title, title + " " + goal
-	})
-	indexRows(tx, "SELECT id, title, summary, evidence_summary, review_notes, files_json FROM commits", "commit", func(r *sql.Rows) (string, string, string) {
-		var id, title, summary, evidence, reviewNotes, filesJSON string
-		r.Scan(&id, &title, &summary, &evidence, &reviewNotes, &filesJSON)
-		content := title + " " + summary
-		if evidence != "" {
-			content += " " + evidence
-		}
-		if reviewNotes != "" {
-			content += " " + reviewNotes
-		}
-		if filesJSON != "" && filesJSON != "[]" {
-			content += " " + filesJSON
-		}
-		return id, title, content
-	})
-	indexRows(tx, "SELECT id, title, description, error, root_cause, fix, tags FROM bugs", "bug", func(r *sql.Rows) (string, string, string) {
-		var id, title, desc, errStr, root, fix, tags string
-		r.Scan(&id, &title, &desc, &errStr, &root, &fix, &tags)
-		return id, title, title + " " + desc + " " + errStr + " " + root + " " + fix + " " + tags
-	})
-	indexRows(tx, "SELECT id, title, background, decision_text FROM decisions", "decision", func(r *sql.Rows) (string, string, string) {
-		var id, title, bg, dt string
-		r.Scan(&id, &title, &bg, &dt)
-		return id, title, title + " " + bg + " " + dt
-	})
-	indexRows(tx, "SELECT id, title, summary FROM ideas", "idea", func(r *sql.Rows) (string, string, string) {
-		var id, title, summary string
-		r.Scan(&id, &title, &summary)
-		return id, title, title + " " + summary
-	})
-	indexRows(tx, "SELECT id, title, summary FROM threads", "thread", func(r *sql.Rows) (string, string, string) {
-		var id, title, summary string
-		r.Scan(&id, &title, &summary)
-		return id, title, title + " " + summary
-	})
-	indexRows(tx, "SELECT id, title, summary FROM principles", "principle", func(r *sql.Rows) (string, string, string) {
-		var id, title, summary string
-		r.Scan(&id, &title, &summary)
-		return id, title, title + " " + summary
-	})
-	indexRows(tx, "SELECT id, title, summary FROM visions", "vision", func(r *sql.Rows) (string, string, string) {
-		var id, title, summary string
-		r.Scan(&id, &title, &summary)
-		return id, title, title + " " + summary
-	})
-	indexRows(tx, "SELECT id, title FROM roadmap", "roadmap", func(r *sql.Rows) (string, string, string) {
-		var id, title string
-		r.Scan(&id, &title)
-		return id, title, title
-	})
-	indexRows(tx, "SELECT id, name, role FROM agent_profiles", "agent", func(r *sql.Rows) (string, string, string) {
-		var id, name, role string
-		r.Scan(&id, &name, &role)
-		return id, name, name + " " + role
-	})
-	indexRows(tx, "SELECT id, role, source, content FROM discussion_log", "discussion", func(r *sql.Rows) (string, string, string) {
-		var id, role, source, content string
-		r.Scan(&id, &role, &source, &content)
-		preview := content
-		if rr := []rune(content); len(rr) > 80 {
-			preview = string(rr[:80])
-		}
-		return id, "[" + role + "][" + source + "] " + preview, content
-	})
-	if err := tx.Commit(); err != nil {
-		u.LogShared("FTS5", "rebuild commit err=%v", err)
-	}
-}
-
-// rowQuerier is satisfied by both *sql.DB and *sql.Tx.
-type rowQuerier interface {
-	Query(string, ...any) (*sql.Rows, error)
-	Exec(string, ...any) (sql.Result, error)
-}
-
-// indexRows runs query and inserts each row into the FTS5 index.
-// Failures are logged instead of silently swallowed.
-func indexRows(d rowQuerier, query, entityType string, scan func(*sql.Rows) (id, title, content string)) {
-	rows, err := d.Query(query)
-	if err != nil {
-		u.LogShared("FTS5", "rebuild query err type=%s err=%v", entityType, err)
-		return
-	}
-	defer rows.Close()
-	for rows.Next() {
-		id, title, content := scan(rows)
-		if _, err := d.Exec("INSERT INTO fts5_index (content, entity_type, entity_id, title) VALUES (?, ?, ?, ?)", content, entityType, id, title); err != nil {
-			u.LogShared("FTS5", "rebuild insert err type=%s id=%s err=%v", entityType, id, err)
-		}
-	}
 }
 
 // ── Config ────────────────────────────────────────────────────────────

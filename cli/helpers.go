@@ -29,6 +29,7 @@ func RunDoctor(dbPath string, dbOpen func() (interface{ Close() error }, error))
 func RunInfo(dbPath string) {
 	PrintJSON(map[string]any{"tool": "aipmc", "db_path": dbPath,
 		"commands": []string{"init", "search", "start", "next", "status", "doctor", "info", "web", "key", "models", "proxy",
+			"brief confirm [--reason]",
 			"task {list,show,add,update,note,notes,plan,checkpoint}",
 			"commit {list,show,add,update}", "plan {list,show,add,update}",
 			"bug {list,show,add,update}", "decision {list,show,add,review}",
@@ -58,6 +59,7 @@ MCP TOOLS (Agent primary — always visible in tool list):
 
 CLI (legacy / debug):
   aipmc search|start|next|status|context|inbox|analyze|briefing
+  aipmc brief confirm [--reason <note>]    Confirm current-work source fingerprints
   aipmc task|commit|plan|bug|decision|idea|roadmap|principle [CRUD]
   aipmc doctor|info|event|link|daily|docs|canon
 

@@ -21,6 +21,9 @@ import (
 const discussionLinkSourceType = "discussion"
 const discussionLinkRelation = "relates_to"
 
+// ErrDiscussionCursorExpired indicates a checkpoint missing from the selected database.
+var ErrDiscussionCursorExpired = errors.New("讨论游标已失效，请从上次已知时间重新读取并按消息 ID 去重")
+
 // entityIDPattern matches AIPM entity IDs (e.g. task-20260615-172610-6ccede).
 var entityIDPattern = regexp.MustCompile(`(?i)(task|plan|decision|commit|bug)-\d{8}-\d{6}-[a-f0-9]{6}`)
 
@@ -494,72 +497,16 @@ func ListRecentDiscussions(source, typeFilter, sessionID, projectPath, since str
 	if lastN <= 0 {
 		lastN = 10
 	}
-	db, err := openOrCurrentDB(projectPath)
-	if err != nil {
-		return nil, err
-	}
-	defer db.Close()
-
-	where := "WHERE 1=1"
+	where := "1=1"
 	var args []any
-	if source != "" {
-		where += " AND source = ?"
-		args = append(args, source)
+	switch typeFilter {
+	case "user", "assistant", "tool":
+		where = "role = ?"
+		args = append(args, typeFilter)
 	}
-	if sessionID != "" {
-		where += " AND session_id = ?"
-		args = append(args, sessionID)
-	}
-	if since != "" {
-		where += " AND created_at >= ?"
-		args = append(args, since)
-	}
-	if typeFilter != "" {
-		switch typeFilter {
-		case "user":
-			where += " AND role = 'user'"
-		case "assistant":
-			where += " AND role = 'assistant'"
-		case "tool":
-			where += " AND role = 'tool'"
-		}
-	}
-	if cursor != "" {
-		where += " AND id > ?"
-		args = append(args, cursor)
-	}
-
-	q := "SELECT id, session_id, role, source, content, metadata, created_at FROM discussion_log " + where + " ORDER BY created_at DESC, rowid DESC LIMIT ?"
-	args = append(args, lastN)
-	// C2 产出物 2（8/27）：读路径补 BUSY 重试——8/18-8/24 实测读讨论也命中
-	// database is locked（WAL 读 + 多进程写竞争），此前直接返回 err 导致 MCP
-	// 调用方读讨论失败。RetryBusy 对 SQLITE_BUSY/BUSY_RECOVERY 做 3 次退避重试。
-	var rows *sql.Rows
-	if err := pmdb.RetryBusy(func() error {
-		r, err := db.Query(q, args...)
-		if err != nil {
-			return err
-		}
-		rows = r
-		return nil
-	}); err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var results []map[string]any
-	for rows.Next() {
-		var id, sid, role, src, content, metadata, createdAt string
-		rows.Scan(&id, &sid, &role, &src, &content, &metadata, &createdAt)
-		results = append(results, map[string]any{
-			"id": id, "session_id": sid, "role": role, "source": src,
-			"content": content, "metadata": metadata, "created_at": createdAt,
-		})
-	}
-	if results == nil {
-		results = []map[string]any{}
-	}
-	return results, nil
+	return queryDiscussionPage(ReadDiscussionsOpts{
+		Source: source, SessionID: sessionID, ProjectPath: projectPath, Since: since, LastN: lastN, Cursor: cursor,
+	}, where, args)
 }
 
 // GetSessionMessages returns all messages for a given session, ordered by time.
@@ -614,8 +561,24 @@ type ReadDiscussionsOpts struct {
 
 // ReadDiscussions returns substantive discussion rows (user + non-tool assistant).
 func ReadDiscussions(opts ReadDiscussionsOpts) ([]map[string]any, error) {
-	where := "WHERE " + substantiveDiscussionSQL()
-	var args []any
+	if opts.LastN <= 0 {
+		opts.LastN = 15
+	}
+	if opts.ID != "" {
+		opts.LastN = 1
+		opts.Cursor = ""
+	}
+	rows, err := queryDiscussionPage(opts, substantiveDiscussionSQL(), nil)
+	if opts.Cursor == "" {
+		// The initial page starts at the latest records and displays oldest first.
+		for i, j := 0, len(rows)-1; i < j; i, j = i+1, j-1 {
+			rows[i], rows[j] = rows[j], rows[i]
+		}
+	}
+	return rows, err
+}
+
+func queryDiscussionPage(opts ReadDiscussionsOpts, where string, args []any) ([]map[string]any, error) {
 	if opts.Source != "" {
 		where += " AND source = ?"
 		args = append(args, opts.Source)
@@ -633,35 +596,32 @@ func ReadDiscussions(opts ReadDiscussionsOpts) ([]map[string]any, error) {
 		args = append(args, opts.Since)
 	}
 
-	limit := opts.LastN
-	if limit <= 0 {
-		limit = 15
-	}
-	if opts.ID != "" {
-		limit = 1
-	}
-
-	// Cursor-based incremental read: only fetch rows after the cursor chronologically.
-	// id format "disc-YYYYMMDD-HHMMSS-xxxxxx" is lexicographically time-ordered.
-	if opts.Cursor != "" {
-		where += " AND id > ?"
-		args = append(args, opts.Cursor)
-	}
-
-	// Fetch newest-first, then trim to last_n and reverse to chronological.
-	q := "SELECT id, session_id, role, source, content, metadata, created_at FROM discussion_log " +
-		where + " ORDER BY created_at DESC, rowid DESC LIMIT ?"
-	args = append(args, limit)
-
 	db, err := openOrCurrentDB(opts.ProjectPath)
 	if err != nil {
 		return nil, err
 	}
 	defer db.Close()
 
-	// C2 产出物 2（8/27）：读路径补 BUSY 重试——8/18-8/24 实测读讨论也命中
-	// database is locked（WAL 读 + 多进程写竞争），此前直接返回 err 导致 MCP
-	// 调用方读讨论失败。RetryBusy 对 SQLITE_BUSY/BUSY_RECOVERY 做 3 次退避重试。
+	order := " ORDER BY created_at DESC, rowid DESC"
+	if opts.Cursor != "" {
+		var timestamp string
+		var rowID int64
+		if err := pmdb.RetryBusy(func() error {
+			return db.QueryRow("SELECT created_at, rowid FROM discussion_log WHERE id = ?", opts.Cursor).Scan(&timestamp, &rowID)
+		}); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil, ErrDiscussionCursorExpired
+			}
+			return nil, fmt.Errorf("resolve discussion cursor %q: %w", opts.Cursor, err)
+		}
+		// Fetch the nearest page so moving the cursor never jumps over a backlog.
+		where += " AND (created_at, rowid) > (?, ?)"
+		args = append(args, timestamp, rowID)
+		order = " ORDER BY created_at ASC, rowid ASC"
+	}
+	q := "SELECT id, session_id, role, source, content, metadata, created_at FROM discussion_log WHERE " + where + order + " LIMIT ?"
+	args = append(args, opts.LastN)
+
 	var rows *sql.Rows
 	if err := pmdb.RetryBusy(func() error {
 		r, err := db.Query(q, args...)
@@ -675,24 +635,18 @@ func ReadDiscussions(opts ReadDiscussionsOpts) ([]map[string]any, error) {
 	}
 	defer rows.Close()
 
-	var results []map[string]any
+	results := []map[string]any{}
 	for rows.Next() {
 		var id, sid, role, src, content, metadata, createdAt string
-		rows.Scan(&id, &sid, &role, &src, &content, &metadata, &createdAt)
+		if err := rows.Scan(&id, &sid, &role, &src, &content, &metadata, &createdAt); err != nil {
+			return nil, err
+		}
 		results = append(results, map[string]any{
 			"id": id, "session_id": sid, "role": role, "source": src,
 			"content": content, "metadata": metadata, "created_at": createdAt,
 		})
 	}
-	if results == nil {
-		results = []map[string]any{}
-	}
-
-	// Reverse to chronological order (oldest first).
-	for i, j := 0, len(results)-1; i < j; i, j = i+1, j-1 {
-		results[i], results[j] = results[j], results[i]
-	}
-	return results, nil
+	return results, rows.Err()
 }
 
 func substantiveDiscussionSQL() string {
@@ -959,7 +913,7 @@ func CountExplicitStatusRate(projectPath, since string) (explicitSessions, activ
 // experiment). A low value is a genuine behavioral signal, unlike the
 // update_status probe where "agent obeys by not calling it".
 // Denominator uses the same window-active-session universe as
-// CountExplicitStatusRate (source != '' and at least one user turn), so the two
+// CountExplicitStatusRate (non-empty source and at least one user turn), so the two
 // probes are comparable. Numeric hit matches IsMCPLog's prefixes (📡 aipm_* /
 // 🛠 MCP:aipm_*) with the exact tool name aipm_get_briefing.
 func CountBriefingCompliance(projectPath, since string) (briefingSessions, activeSessions int, err error) {

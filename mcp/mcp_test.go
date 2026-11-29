@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -12,6 +13,66 @@ import (
 	"aipmc/analyze"
 	pmdb "aipmc/db"
 )
+
+func TestDiscussionCursorContinuesThroughBacklog(t *testing.T) {
+	t.Setenv("PMAI_HOME", t.TempDir())
+	t.Cleanup(pmdb.ResetSharedForTest)
+	if _, err := pmdb.Bootstrap(); err != nil {
+		t.Fatal(err)
+	}
+	d, err := pmdb.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	ids := []string{"disc-anchor", "disc-z", "disc-y", "disc-a", "disc-c", "disc-b"}
+	for _, id := range ids {
+		_, err := d.Exec(`INSERT INTO discussion_log(id, session_id, role, source, content, created_at)
+			VALUES (?, 'session-a', 'user', 'codex-cli', 'test', '2026-11-28T01:00:00')`, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := &mcpServer{}
+	for name, page := range map[string]func(map[string]interface{}) mcpToolResult{
+		"read": s.handleReadDiscussions, "search recent": s.handleSearchDiscussions,
+	} {
+		t.Run(name, func(t *testing.T) {
+			var got []string
+			cursor := ids[0]
+			for i := 0; i < 4; i++ {
+				r := page(map[string]interface{}{"session_id": "session-a", "last_n": float64(2), "cursor": cursor})
+				if r.IsError {
+					t.Fatalf("page %d: %+v", i, r)
+				}
+				ctx := r.RelatedContext.(map[string]interface{})
+				for _, row := range ctx["results"].([]map[string]any) {
+					got = append(got, row["id"].(string))
+				}
+				cursor = ctx["cursor"].(string)
+			}
+			if !slices.Equal(got, ids[1:]) || cursor != ids[len(ids)-1] {
+				t.Fatalf("got pages %v and cursor %q, want %v and final ID", got, cursor, ids[1:])
+			}
+			expired := page(map[string]interface{}{"last_n": float64(2), "cursor": "disc-missing"})
+			context, _ := expired.RelatedContext.(map[string]interface{})
+			if !expired.IsError || context["cursor_reset_required"] != true {
+				t.Fatalf("expired cursor response: %+v", expired)
+			}
+		})
+	}
+	full := s.handleSearchDiscussions(map[string]interface{}{"mode": "full_session", "last_n": float64(1)})
+	if full.IsError {
+		t.Fatalf("full session preview: %+v", full)
+	}
+	if _, ok := full.RelatedContext.(map[string]interface{})["cursor"]; ok {
+		t.Fatal("expanded sessions should not offer an incremental cursor")
+	}
+	rejected := s.handleSearchDiscussions(map[string]interface{}{"mode": "full_session", "last_n": float64(1), "cursor": ids[0]})
+	if !rejected.IsError || !strings.Contains(rejected.Content[0].Text, "mode=matches") {
+		t.Fatalf("expanded session cursor response: %+v", rejected)
+	}
+}
 
 func TestClassifyMCPErr(t *testing.T) {
 	cases := []struct {

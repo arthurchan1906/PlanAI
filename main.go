@@ -58,7 +58,9 @@ func main() {
 			fmt.Fprintf(os.Stderr, "init failed: %v\n", err)
 			os.Exit(1)
 		}
-		writeSkillFile()
+		if err := writeSkillFile(pmdb.ProjectRoot(path)); err != nil {
+			fmt.Fprintf(os.Stderr, "note: install aipm-resume skill: %v\n", err)
+		}
 		fmt.Printf("Initialized .pmai at %s\n", filepath.Dir(filepath.Dir(path)))
 		// Auto-install post-commit hook (non-fatal if not in git repo)
 		if err := hook.InstallPostCommitHook(); err != nil {
@@ -1066,16 +1068,6 @@ func newAPIHandler(projectPath string) http.Handler {
 	return apipkg.New(apipkg.Deps{App: application, ProjectPath: projectPath}).Handler()
 }
 
-func writeSkillFile() {
-	dir, err := pmdb.RuntimeDir()
-	if err != nil {
-		dir, _ = os.Getwd()
-	}
-	skillDir := filepath.Join(dir, "..", ".claude", "skills")
-	os.MkdirAll(skillDir, 0755)
-	os.WriteFile(filepath.Join(skillDir, "pmai.md"), []byte(skillMD), 0644)
-}
-
 func runDoctor(dbPath string) map[string]any {
 	problems := []string{}
 	warnings := []string{}
@@ -1088,6 +1080,9 @@ func runDoctor(dbPath string) map[string]any {
 		if err != nil {
 			problems = append(problems, fmt.Sprintf("Cannot open database: %v", err))
 		} else {
+			if indexErr := pmdb.CheckSearchIndex(db); indexErr != nil {
+				warnings = append(warnings, "FTS5 搜索索引暂不可用，下一次实体搜索会尝试修复。")
+			}
 			db.Close()
 		}
 	}

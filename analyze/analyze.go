@@ -164,6 +164,7 @@ type ProgressResult struct {
 	ProgressPct int    `json:"progress_pct"`
 	DaysLeft    int    `json:"days_left"`
 	RiskLevel   string `json:"risk_level"` // "on_track" | "at_risk" | "off_track"
+	Basis       string `json:"basis"`
 }
 
 // ImpactResult indicates tasks affected by a decision change.
@@ -370,7 +371,7 @@ func AnalyzeScopeDrift() []DriftResult {
 	return results
 }
 
-// analyzeOrphanTasks finds in_progress tasks with no commits and no recent discussion activity.
+// AnalyzeOrphanTasks finds in-progress tasks for which no work evidence was recorded.
 func AnalyzeOrphanTasks() []OrphanResult {
 	tasks, err := store.ListTasks("in_progress", "")
 	if err != nil {
@@ -388,6 +389,14 @@ func AnalyzeOrphanTasks() []OrphanResult {
 			continue
 		}
 		if store.HasRecentDiscussionLink("task", t.ID, discussionCutoff) {
+			continue
+		}
+		hasEvidence, err := store.HasRecentTaskEvidence(t.ID, discussionCutoff)
+		if err != nil {
+			u.LogIgnore("ANALYZE", err)
+			continue
+		}
+		if hasEvidence {
 			continue
 		}
 		results = append(results, OrphanResult{
@@ -611,6 +620,7 @@ func AnalyzeProgress() []ProgressResult {
 			DoneTasks:   done,
 			ProgressPct: pct,
 			RiskLevel:   risk,
+			Basis:       "task_completion_count",
 		})
 	}
 	if results == nil {
@@ -1317,16 +1327,25 @@ func BuildBriefing(aiClient *ai.Client, graphSection string) (string, []string) 
 	return BuildBriefingLevel(aiClient, graphSection, "full")
 }
 
+// BuildStartBriefing leaves the work card and task evidence to start's handoff.
+func BuildStartBriefing(aiClient *ai.Client) (string, []string) {
+	return buildBriefingLevel(aiClient, "", "full", func() string { return "" })
+}
+
 // BuildBriefingLevel builds the project briefing at the requested level:
 //   - "summary": 执行摘要（计数级 + 前 N 条），agent 默认省 token；
 //   - "full":    完整分析（B8 前行为）。
 //
 // 两级均返回 surfaced 事件 ID（BRIEFING 日志口径不随 level 变化）。
 func BuildBriefingLevel(aiClient *ai.Client, graphSection, level string) (string, []string) {
+	return buildBriefingLevel(aiClient, graphSection, level, BuildAgentBriefing)
+}
+
+func buildBriefingLevel(aiClient *ai.Client, graphSection, level string, agentBriefing func() string) (string, []string) {
 	if level == "summary" {
 		txt, surfaced := buildBriefingSummary()
 		// P0 ④a（8/31）：agent 上下文卡（任务×文件×决策，确定性关联）前置。
-		if card := BuildAgentBriefing(); card != "" {
+		if card := agentBriefing(); card != "" {
 			txt = card + "\n" + txt
 		}
 		return txt, surfaced
@@ -1344,7 +1363,7 @@ func BuildBriefingLevel(aiClient *ai.Client, graphSection, level string) (string
 	var b strings.Builder
 	b.WriteString("🏗️ 项目简报 — AIPM\n\n")
 	// P0 ④a（8/31）：agent 上下文卡（任务×文件×决策，确定性关联）置顶。
-	if card := BuildAgentBriefing(); card != "" {
+	if card := agentBriefing(); card != "" {
 		b.WriteString(card)
 		b.WriteString("\n")
 	}
@@ -1392,7 +1411,7 @@ func BuildBriefingLevel(aiClient *ai.Client, graphSection, level string) (string
 		}
 
 		if len(report.Orphans) > 0 {
-			b.WriteString("### 孤儿任务 (in_progress，3 天内无 commit 且无讨论)\n")
+			b.WriteString("### 孤儿任务（无关联提交，近 3 天无关联讨论、备注、产物或验证）\n")
 			for _, o := range report.Orphans {
 				b.WriteString(fmt.Sprintf("- **%s** [%s]\n", o.TaskTitle, o.TaskID))
 			}
@@ -1701,7 +1720,7 @@ func buildBriefingSummary() (string, []string) {
 	}
 	if len(report.Orphans) > 0 {
 		hasImmediate = true
-		b.WriteString(fmt.Sprintf("### 孤儿任务: %d 个（3 天无 commit 无讨论）\n", len(report.Orphans)))
+		b.WriteString(fmt.Sprintf("### 孤儿任务: %d 个（无关联提交，近 3 天无其他活动证据）\n", len(report.Orphans)))
 		for _, o := range report.Orphans[:min(3, len(report.Orphans))] {
 			b.WriteString(fmt.Sprintf("- **%s** [%s]\n", o.TaskTitle, o.TaskID))
 		}

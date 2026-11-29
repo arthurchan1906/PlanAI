@@ -33,6 +33,38 @@ func insertCommit(t *testing.T, d *sql.DB, id, hash string) {
 	}
 }
 
+func TestAppendedTaskNoteReceiptSurvivesReadFailure(t *testing.T) {
+	t.Setenv("PMAI_HOME", t.TempDir())
+	t.Setenv("AIPMC_LOG", "off")
+	if _, err := db.Bootstrap(); err != nil {
+		t.Fatal(err)
+	}
+	d, err := db.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`INSERT INTO tasks(id, title, status, priority, phase, acceptance_json, related_docs_json, related_decisions_json, last_note, updated_at)
+		VALUES ('task-receipt', 'receipt fixture', 'todo', 'P1', '', '[]', '[]', '[]', '', '')`); err != nil {
+		d.Close()
+		t.Fatal(err)
+	}
+	d.Close()
+	saved, err := AppendTaskNote("", "task-receipt", "fixture noted once")
+	if err != nil || saved["note_saved"] != true {
+		t.Fatalf("note write = %+v, err=%v", saved, err)
+	}
+	noteID := saved["note_id"].(string)
+	// Simulate the result lookup failing after the successful commit.
+	receipt := appendedTaskNoteReceipt(t.TempDir(), "task-receipt", noteID)
+	if receipt["note_saved"] != true || receipt["note_id"] != noteID || receipt["detail_status"] != "unavailable" {
+		t.Fatalf("failed lookup hid the commit receipt: %+v", receipt)
+	}
+	notes, err := ListTaskNotes("task-receipt", 10)
+	if err != nil || len(notes) != 1 || notes[0]["id"] != noteID {
+		t.Fatalf("committed notes = %+v, err=%v", notes, err)
+	}
+}
+
 // Regression: the dedup pre-check must NOT match empty/NULL commit_hash rows.
 // A bare `? LIKE commit_hash || '%'` turns `” || '%'` into `'%'`, matching
 // every row and silently merging new hook-recorded commits into old rows.

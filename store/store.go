@@ -129,12 +129,6 @@ func CreateTask(projectPath string, title, priority, status, phase, planID strin
 	if err != nil {
 		return nil, err
 	}
-	planIDContent := title
-	if planID != "" {
-		planIDContent += " " + planID
-	}
-	_ = pmdb.SyncFTS5Entity(db, "task", id, title, planIDContent)
-
 	// Auto-create event
 	CreateEvent("task_created", "task", id, fmt.Sprintf("New task: %s", title))
 	var taskIDsJSON string
@@ -202,18 +196,6 @@ func UpdateTask(projectPath string, id, status, note string, allowWithoutCommit,
 			u.LogShared("EVENTS", "MarkEventProcessed err=%v", err)
 		}
 	}
-	title := u.Str(existing["title"])
-	planID := u.Str(existing["plan_id"])
-	content := title + " " + nextNote
-	if planID != "" {
-		content += " " + planID
-	}
-	if err := retryOnBusy(func() error {
-		e := pmdb.SyncFTS5Entity(db, "task", id, title, content)
-		return e
-	}); err != nil {
-		u.LogShared("FTS5", "sync task=%s err=%v", id[:min(len(id), 12)], err)
-	}
 	if note != "" {
 		mode := "replace"
 		if appendNote {
@@ -277,38 +259,52 @@ var taskEditableFields = map[string]bool{
 }
 
 func AppendTaskNote(projectPath string, taskID, content string) (map[string]any, error) {
+	content = strings.TrimSpace(content)
+	if content == "" {
+		return nil, fmt.Errorf("note content cannot be empty")
+	}
 	db, err := pmdb.OpenProject(projectPath)
 	if err != nil {
 		return nil, err
 	}
 	defer db.Close()
-	row := db.QueryRow("SELECT "+taskColumns+" FROM tasks WHERE id = ?", taskID)
-	existing := map[string]any{}
-	if err := ScanTaskRow(row, existing); err != nil {
-		return nil, err
-	}
-	content = strings.TrimSpace(content)
-	if content == "" {
-		return nil, fmt.Errorf("note content cannot be empty")
-	}
-	nextNote := content
-	if ln, _ := existing["last_note"].(string); ln != "" {
-		nextNote = strings.TrimRight(ln, "\n") + "\n\n" + content
-	}
 	noteID := u.Slug("task-note")
 	if err := retryOnBusy(func() error {
-		_, e := execBusy(db, "INSERT INTO task_notes (id, task_id, content, mode, created_at) VALUES (?, ?, ?, ?, ?)", noteID, taskID, content, "append", u.NowISO())
-		return e
+		tx, err := db.Begin()
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		result, err := tx.Exec(`UPDATE tasks SET last_note = CASE WHEN last_note = '' THEN ?
+			ELSE rtrim(last_note, char(10)) || char(10) || char(10) || ? END, updated_at = ? WHERE id = ?`,
+			content, content, u.Today(), taskID)
+		if err != nil {
+			return err
+		}
+		if affected, err := result.RowsAffected(); err != nil {
+			return err
+		} else if affected == 0 {
+			return sql.ErrNoRows
+		}
+		if _, err := tx.Exec("INSERT INTO task_notes (id, task_id, content, mode, created_at) VALUES (?, ?, ?, ?, ?)", noteID, taskID, content, "append", u.NowISO()); err != nil {
+			return err
+		}
+		return tx.Commit()
 	}); err != nil {
 		return nil, err
 	}
-	if err := retryOnBusy(func() error {
-		_, e := execBusy(db, "UPDATE tasks SET last_note = ?, updated_at = ? WHERE id = ?", nextNote, u.Today(), taskID)
-		return e
-	}); err != nil {
-		return nil, err
+	return appendedTaskNoteReceipt(projectPath, taskID, noteID), nil
+}
+
+func appendedTaskNoteReceipt(projectPath, taskID, noteID string) map[string]any {
+	task, err := getTaskWithRetry(projectPath, taskID)
+	if err != nil {
+		u.LogShared("TASK", "note committed; details unavailable task=%s note=%s err=%v", taskID, noteID, err)
+		task = map[string]any{"id": taskID, "detail_status": "unavailable"}
 	}
-	return GetTask(taskID)
+	task["note_id"] = noteID
+	task["note_saved"] = true
+	return task
 }
 
 func ListTaskNotes(taskID string, limit int) ([]map[string]any, error) {
@@ -317,6 +313,10 @@ func ListTaskNotes(taskID string, limit int) ([]map[string]any, error) {
 		return nil, err
 	}
 	defer db.Close()
+	return listTaskNotes(db, taskID, limit)
+}
+
+func listTaskNotes(db *sql.DB, taskID string, limit int) ([]map[string]any, error) {
 	rows, err := db.Query("SELECT id, task_id, content, mode, created_at FROM task_notes WHERE task_id = ? ORDER BY created_at DESC, id DESC LIMIT ?", taskID, limit)
 	if err != nil {
 		return nil, err
@@ -2010,7 +2010,16 @@ func CreateLink(projectPath string, sourceType, sourceID, relation, targetType, 
 	}
 	defer db.Close()
 
-	// Whitelist: only these 6 relations are allowed via links table
+	// Validate decision relationships before writing either graph.
+	if relation == "supersedes" && (sourceType != "decision" || targetType != "decision" || sourceID == targetID) {
+		return nil, fmt.Errorf("supersedes requires two different decisions")
+	}
+	if relation == "applies_to" && (sourceType != "decision" || (targetType != "task" && targetType != "plan")) {
+		return nil, fmt.Errorf("applies_to requires a decision and a task or plan")
+	}
+	if targetType == "doc" && !filepath.IsLocal(targetID) {
+		return nil, fmt.Errorf("doc target must be a project-relative path")
+	}
 	allowedLinks := map[string]bool{
 		"relates_to":   true,
 		"implements":   true,
@@ -2018,9 +2027,11 @@ func CreateLink(projectPath string, sourceType, sourceID, relation, targetType, 
 		"blocked_by":   true,
 		"depends_on":   true,
 		"converted_to": true,
+		"applies_to":   true,
+		"supersedes":   true,
 	}
 	if !allowedLinks[relation] {
-		return nil, fmt.Errorf("relation '%s' is not allowed. Valid options: relates_to, implements, fixes, blocked_by, depends_on, converted_to", relation)
+		return nil, fmt.Errorf("relation '%s' is not allowed. Valid options: relates_to, implements, fixes, blocked_by, depends_on, converted_to, applies_to, supersedes", relation)
 	}
 
 	// 账本完整性（反馈 #38）：拒绝指向不存在实体的悬空边。
@@ -2045,6 +2056,20 @@ func CreateLink(projectPath string, sourceType, sourceID, relation, targetType, 
 		}
 		defer tx.Rollback()
 
+		if relation == "supersedes" {
+			var createsCycle bool
+			txErr = tx.QueryRow(`WITH RECURSIVE replaced(id) AS (
+				SELECT ? UNION
+				SELECT target_id FROM links JOIN replaced ON source_id = replaced.id
+				WHERE relation = 'supersedes' AND source_type = 'decision' AND target_type = 'decision'
+			) SELECT EXISTS (SELECT 1 FROM replaced WHERE id = ?)`, targetID, sourceID).Scan(&createsCycle)
+			if txErr != nil {
+				return txErr
+			}
+			if createsCycle {
+				return fmt.Errorf("supersedes would create a decision cycle")
+			}
+		}
 		_, txErr = tx.Exec("INSERT OR IGNORE INTO links (id, source_type, source_id, relation, target_type, target_id, note, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", id, sourceType, sourceID, relation, targetType, targetID, note, now)
 		if txErr != nil {
 			return fmt.Errorf("links write: %w", txErr)
@@ -3223,17 +3248,21 @@ func ScanVisionRows(rows *sql.Rows) ([]map[string]any, error) {
 }
 
 func GetTask(id string) (map[string]any, error) {
+	return getTaskWithRetry("", id)
+}
+
+func getTaskWithRetry(projectPath, id string) (map[string]any, error) {
 	var t map[string]any
 	err := retryOnBusy(func() error {
 		var e error
-		t, e = getTask(id)
+		t, e = getTask(projectPath, id)
 		return e
 	})
 	return t, err
 }
 
-func getTask(id string) (map[string]any, error) {
-	db, err := pmdb.Open()
+func getTask(projectPath, id string) (map[string]any, error) {
+	db, err := pmdb.OpenProject(projectPath)
 	if err != nil {
 		return nil, err
 	}
@@ -3252,7 +3281,7 @@ func getTask(id string) (map[string]any, error) {
 	if err := ScanTaskRow(row, task); err != nil {
 		return nil, err
 	}
-	commits, _ := ListCommitsByTask(id)
+	commits, _ := ListCommitsFor(projectPath, "", id, "", "", 0)
 	approved, verified := 0, 0
 	for _, c := range commits {
 		s, _ := c["status"].(string)
@@ -3267,7 +3296,7 @@ func getTask(id string) (map[string]any, error) {
 	}
 	task["linked_commits"] = commits
 	task["closure"] = map[string]any{"linked_commit_count": len(commits), "approved_commit_count": approved, "verified_approved_commit_count": verified, "can_mark_done": verified > 0}
-	notes, _ := ListTaskNotes(id, 20)
+	notes, _ := listTaskNotes(db, id, 20)
 	task["note_history"] = notes
 	return task, nil
 }
@@ -3627,6 +3656,8 @@ var allowedEdgeTypes = map[string]bool{
 	"blocked_by": true,
 	"depends_on": true,
 	"relates_to": true,
+	"applies_to": true,
+	"supersedes": true,
 }
 
 // storeAllowedEdgeTypes mirrors allowedEdgeTypes for use within the store package.

@@ -475,6 +475,11 @@ func dispatchCode(subcmd string, args *cli.Args) {
 	cli.PrintJSON(map[string]any{"message": "use git directly for code operations"})
 }
 func dispatchBrief(subcmd string, args *cli.Args) {
+	if subcmd == "confirm" {
+		baseline, err := store.ConfirmCurrentWork("", args.Str("reason", ""))
+		cli.PrintJSONOrFail(baseline, err)
+		return
+	}
 	cli.PrintJSON(map[string]any{"message": fmt.Sprintf("brief %s: run aipmc search <topic>", subcmd)})
 }
 

@@ -114,6 +114,7 @@ func ProcessCodexHook() {
 		} else {
 			logf("UserPromptSubmit — empty prompt (fields checked: prompt, message, content, query)")
 		}
+		u.LogIgnore("HOOK", emitCodexCurrentWork(raw.CWD, raw.SessionID, os.Stdout))
 
 	case "PostToolUse":
 		if raw.ToolName == "" {

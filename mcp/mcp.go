@@ -579,9 +579,9 @@ func (s *mcpServer) registerTools() {
 			Properties: map[string]interface{}{
 				"source_type":  map[string]string{"type": "string", "description": "源实体类型 (task/commit/bug/decision/idea/plan)"},
 				"source_id":    map[string]string{"type": "string", "description": "源实体 ID"},
-				"relation":     map[string]string{"type": "string", "description": "关系 (fixes/relates_to/blocked_by/implements/depends_on)"},
-				"target_type":  map[string]string{"type": "string", "description": "目标实体类型"},
-				"target_id":    map[string]string{"type": "string", "description": "目标实体 ID"},
+				"relation":     map[string]string{"type": "string", "description": "关系 (fixes/relates_to/blocked_by/implements/depends_on/applies_to/supersedes)。applies_to 由 decision 指向 task 或 plan，supersedes 由新决定指向旧决定。"},
+				"target_type":  map[string]string{"type": "string", "description": "目标实体类型。用 relates_to 从 task 关联 doc，或从 decision 关联 discussion 原话。"},
+				"target_id":    map[string]string{"type": "string", "description": "目标实体 ID。doc 使用项目相对路径。"},
 				"note":         map[string]string{"type": "string", "description": "关联说明（可选）"},
 				"project_path": map[string]string{"type": "string", "description": "可选: 目标项目路径。例: /Users/dazsec/projects/EncryptDrive"},
 			},
@@ -704,7 +704,7 @@ func (s *mcpServer) registerTools() {
 				"last_n":       map[string]string{"type": "integer", "description": "最近 N 条。默认 15。快速浏览用 5，深入阅读用 30（与 since / cursor 可组合）"},
 				"since":        map[string]string{"type": "string", "description": "可选: ISO 时间下限 (例 2026-06-15T21:48:00)"},
 				"id":           map[string]string{"type": "string", "description": "可选: 按消息 ID 展开单条全文（B7）。预览输出中被截断的长消息会标注 [已截断 全文 N 字，展开: aipm_read_discussions id=disc-xxx]——把 disc-xxx 传入本参数即可只拉该条全文，无需 full=true 拉整个 session。"},
-				"cursor":       map[string]string{"type": "string", "description": "可选: 从上次返回的 cursor 之后继续读取，避免重复（传上次返回结果中 related_context.cursor 的值）"},
+				"cursor":       map[string]string{"type": "string", "description": "可选: 从上次返回的 related_context.cursor 之后按时间依次读取，每页最多 last_n 条"},
 				"full":         map[string]string{"type": "boolean", "description": "true=全文（互读讨论必设），false=预览约 200 字（默认）"},
 				"project_path": map[string]string{"type": "string", "description": "可选: 目标项目路径，不传则读当前项目。例: /Users/dazsec/projects/EncryptDrive"},
 			},
@@ -713,7 +713,7 @@ func (s *mcpServer) registerTools() {
 
 	s.addTool(MCPTool{
 		Name:        "aipm_search_discussions",
-		Description: "按关键词搜索讨论内容（搜「谁说了关于 X 的话」）。与 aipm_read_discussions 的区别：search 按内容关键词搜，read 按 Agent 直接读。mode=full_session 展开整段 session 全文；读某 Agent 全部发言优先 read_discussions(source=..., full=true)。last_n 模式支持 cursor 增量读取。",
+		Description: "按关键词搜索讨论内容（搜「谁说了关于 X 的话」）。与 aipm_read_discussions 的区别：search 按内容关键词搜，read 按 Agent 直接读。mode=full_session 展开整段 session 全文；读某 Agent 全部发言优先 read_discussions(source=..., full=true)。mode=matches + last_n 支持 cursor 增量读取。",
 		InputSchema: MCPInputSchema{
 			Type: "object",
 			Properties: map[string]interface{}{
@@ -722,7 +722,7 @@ func (s *mcpServer) registerTools() {
 				"session_id":   map[string]string{"type": "string", "description": "可选: 只看某个具体 session（区分同名 agent 进程）。session_id 可从 aipm_list_sessions 获取。"},
 				"type":         map[string]string{"type": "string", "description": "可选: 按消息类型过滤 (user / assistant / tool)"},
 				"last_n":       map[string]string{"type": "integer", "description": "可选: 返回最近 N 条记录（与 query 二选一，优先使用 last_n）"},
-				"cursor":       map[string]string{"type": "string", "description": "可选: 从上次返回的 cursor 之后继续读取（仅 last_n 模式生效）"},
+				"cursor":       map[string]string{"type": "string", "description": "可选: 从上次返回的 related_context.cursor 之后按时间依次读取（仅 last_n 模式生效）"},
 				"mode":         map[string]string{"type": "string", "description": "可选: 'matches' (默认，匹配消息预览约200字)；'full_session' (展开 session 全部消息且全文不截断)"},
 				"since":        map[string]string{"type": "string", "description": "可选: ISO 时间下限 (例 2026-07-01T00:00:00)。keyword 搜索默认近 30 天窗口（M4 时间窗原则，Claude review 8/17）；要搜更早内容请显式传 since（如 2026-01-01T00:00:00 表示全历史）。"},
 				"limit":        map[string]string{"type": "integer", "description": "结果数量，默认 10。full_session 模式下为 session 数量上限（≤5）"},
@@ -884,6 +884,12 @@ func (s *mcpServer) handleSearch(args map[string]interface{}) mcpToolResult {
 	}
 
 	text := fmt.Sprintf("搜索 '%s' 找到 %v 个结果", query, result["count"])
+	if status := u.Str(result["search_status"]); status != "" {
+		context["search_status"] = status
+		if status == "degraded" {
+			text += "\nFTS5 索引暂不可用，已使用线性搜索，部分结果可能缺失。"
+		}
+	}
 	if results, ok := result["results"].([]map[string]interface{}); ok {
 		for _, h := range results {
 			entityType := u.Str(h["type"])
@@ -1893,9 +1899,13 @@ func (s *mcpServer) handleAppendTaskNote(args map[string]interface{}) mcpToolRes
 			IsError: true,
 		}
 	}
+	text := fmt.Sprintf("✅ 备注已追加到 task %s", taskID)
+	if result["detail_status"] == "unavailable" {
+		text += "。备注已保存，任务详情暂时无法读取。"
+	}
 	return mcpToolResult{
 		Content: []mcpContent{
-			{Type: "text", Text: fmt.Sprintf("✅ 备注已追加到 task %s", taskID)},
+			{Type: "text", Text: text},
 		},
 		RelatedContext: result,
 	}
@@ -1909,15 +1919,6 @@ func (s *mcpServer) handleLinkEntities(args map[string]interface{}) mcpToolResul
 	targetType := getStr(args, "target_type", "")
 	targetID := getStr(args, "target_id", "")
 	note := getStr(args, "note", "")
-
-	// Whitelist: validate relation before touching the store
-	allowedRels := map[string]bool{"relates_to": true, "implements": true, "fixes": true, "blocked_by": true, "depends_on": true, "converted_to": true}
-	if relation != "" && !allowedRels[relation] {
-		return mcpToolResult{
-			Content: []mcpContent{{Type: "text", Text: fmt.Sprintf("relation '%s' is not allowed. Valid options: relates_to, implements, fixes, blocked_by, depends_on, converted_to", relation)}},
-			IsError: true,
-		}
-	}
 
 	if sourceType == "" || sourceID == "" || relation == "" || targetType == "" || targetID == "" {
 		return mcpToolResult{
@@ -2238,7 +2239,8 @@ func (s *mcpServer) handleSmartSearch(args map[string]interface{}) mcpToolResult
 	}
 
 	// Fall back to linear if FTS5 unavailable
-	if results == nil {
+	degraded := results == nil
+	if degraded {
 		linearRaw := s.searchLinear(query)
 		if linearRaw != nil {
 			if arr, ok := linearRaw.([]map[string]interface{}); ok {
@@ -2251,6 +2253,11 @@ func (s *mcpServer) handleSmartSearch(args map[string]interface{}) mcpToolResult
 	text.WriteString(fmt.Sprintf("搜索 '%s' 找到 %d 个结果", query, len(results)))
 	if aiEnhanced {
 		text.WriteString(" (AI 语义重排)")
+	}
+	searchStatus := "indexed"
+	if degraded {
+		searchStatus = "degraded"
+		text.WriteString("\nFTS5 索引暂不可用，已使用线性搜索，部分结果可能缺失。")
 	}
 	for _, h := range results {
 		text.WriteString(fmt.Sprintf("\n- [%s] %s (%s)", u.Str(h["type"]), u.Str(h["title"]), u.Str(h["id"])))
@@ -2265,7 +2272,7 @@ func (s *mcpServer) handleSmartSearch(args map[string]interface{}) mcpToolResult
 
 	return mcpToolResult{
 		Content:        []mcpContent{{Type: "text", Text: text.String()}},
-		RelatedContext: map[string]interface{}{"results": results, "ai_enhanced": aiEnhanced},
+		RelatedContext: map[string]interface{}{"results": results, "ai_enhanced": aiEnhanced, "search_status": searchStatus},
 		Reflection:     reflection,
 	}
 }
@@ -2308,6 +2315,9 @@ func (s *mcpServer) handleReadDiscussions(args map[string]interface{}) mcpToolRe
 		ProjectPath: projectPath,
 	})
 	if err != nil {
+		if errors.Is(err, store.ErrDiscussionCursorExpired) {
+			return expiredDiscussionCursor()
+		}
 		return mcpToolResult{
 			Content: []mcpContent{{Type: "text", Text: fmt.Sprintf("读取讨论失败: %v", err)}},
 			IsError: true,
@@ -2372,9 +2382,13 @@ func (s *mcpServer) handleReadDiscussions(args map[string]interface{}) mcpToolRe
 		reflection = "已返回全文。若只看某个 Agent，加 source=\"cursor\" 或 source=\"claude-code\" 等。"
 	}
 
+	nextCursor := discussion.CursorFromResults(rows)
+	if nextCursor == "" {
+		nextCursor = cursor
+	}
 	return mcpToolResult{
 		Content:        []mcpContent{{Type: "text", Text: text}},
-		RelatedContext: map[string]interface{}{"results": rows, "count": len(rows), "full": full, "cursor": discussion.CursorFromResults(rows), "related_entities": relatedEntities, "related_entities_status": relatedStatus},
+		RelatedContext: map[string]interface{}{"results": rows, "count": len(rows), "full": full, "cursor": nextCursor, "related_entities": relatedEntities, "related_entities_status": relatedStatus},
 		Reflection:     reflection,
 	}
 }
@@ -2391,6 +2405,13 @@ func (s *mcpServer) handleSearchDiscussions(args map[string]interface{}) mcpTool
 	lastN := getInt(args, "last_n", 0)
 	cursor := getStr(args, "cursor", "")
 
+	if lastN > 0 && cursor != "" && mode == "full_session" {
+		return mcpToolResult{
+			Content: []mcpContent{{Type: "text", Text: "完整会话展开会跨过消息分页边界。增量读取请用 mode=matches 或 aipm_read_discussions(full=true)。"}},
+			IsError: true,
+		}
+	}
+
 	if lastN <= 0 && query == "" {
 		return mcpToolResult{
 			Content: []mcpContent{{Type: "text", Text: "请提供 query（关键词搜索）或 last_n（最近 N 条记录）"}},
@@ -2400,18 +2421,37 @@ func (s *mcpServer) handleSearchDiscussions(args map[string]interface{}) mcpTool
 
 	var results []map[string]any
 	var total int
+	nextCursor := cursor
 
 	if lastN > 0 {
-		// Recent-N mode: fetch most recent N records
+		pageSize := lastN
+		if mode == "full_session" {
+			if limit <= 0 || limit > 5 {
+				limit = 5
+			}
+			pageSize = min(pageSize, limit)
+		} else if _, explicit := args["limit"]; explicit && limit > 0 {
+			pageSize = min(pageSize, limit)
+		}
 		var err error
-		results, err = store.ListRecentDiscussions(source, typeFilter, sessionID, projectPath, since, lastN, cursor)
+		results, err = store.ListRecentDiscussions(source, typeFilter, sessionID, projectPath, since, pageSize, cursor)
 		if err != nil {
+			if errors.Is(err, store.ErrDiscussionCursorExpired) {
+				return expiredDiscussionCursor()
+			}
 			return mcpToolResult{
 				Content: []mcpContent{{Type: "text", Text: fmt.Sprintf("获取最近讨论失败: %v", err)}},
 				IsError: true,
 			}
 		}
 		total = len(results)
+		if len(results) > 0 {
+			if cursor == "" {
+				nextCursor = u.Str(results[0]["id"])
+			} else {
+				nextCursor = discussion.CursorFromResults(results)
+			}
+		}
 	} else {
 		// Keyword search mode (existing behavior)
 		if since == "" {
@@ -2439,13 +2479,15 @@ func (s *mcpServer) handleSearchDiscussions(args map[string]interface{}) mcpTool
 		if sessionLimit <= 0 || sessionLimit > 5 {
 			sessionLimit = 5
 		}
-		results = expandToFullSessions(results, sessionLimit)
-	} else if len(results) > limit {
+		results = expandToFullSessions(projectPath, results, sessionLimit)
+	} else if lastN <= 0 && len(results) > limit {
 		results = results[:limit]
 	}
 
 	var b strings.Builder
-	if lastN > 0 {
+	if lastN > 0 && cursor != "" {
+		b.WriteString(fmt.Sprintf("增量讨论记录（每页最多 %d 条）", lastN))
+	} else if lastN > 0 {
 		b.WriteString(fmt.Sprintf("最近 %d 条讨论记录", lastN))
 	} else {
 		b.WriteString(fmt.Sprintf("搜索讨论历史 '%s'", query))
@@ -2496,12 +2538,24 @@ func (s *mcpServer) handleSearchDiscussions(args map[string]interface{}) mcpTool
 		}
 	}
 
+	context := map[string]interface{}{"results": results, "total": total, "count": len(results), "mode": mode}
+	if lastN > 0 && mode != "full_session" {
+		context["cursor"] = nextCursor
+	}
 	return mcpToolResult{
 		Content: []mcpContent{{Type: "text", Text: b.String()}},
 		// count=实际返回条数：让 [MCP] 日志 n= 提取生效（Claude review 8/17，
 		// read 已有 count，search 原本只有 total 导致 n= 永不出现）。
-		RelatedContext: map[string]interface{}{"results": results, "total": total, "count": len(results), "mode": mode},
+		RelatedContext: context,
 		Reflection:     reflection,
+	}
+}
+
+func expiredDiscussionCursor() mcpToolResult {
+	return mcpToolResult{
+		Content:        []mcpContent{{Type: "text", Text: store.ErrDiscussionCursorExpired.Error()}},
+		IsError:        true,
+		RelatedContext: map[string]interface{}{"cursor_reset_required": true},
 	}
 }
 
@@ -3364,7 +3418,7 @@ type sessionGroup struct {
 
 // expandToFullSessions takes search results and expands them to include all
 // messages from each result's session. Sessions are deduplicated.
-func expandToFullSessions(matches []map[string]any, maxSessions int) []map[string]any {
+func expandToFullSessions(projectPath string, matches []map[string]any, maxSessions int) []map[string]any {
 	// Collect unique session IDs in order of first appearance
 	seen := map[string]bool{}
 	var sessionIDs []string
@@ -3382,7 +3436,7 @@ func expandToFullSessions(matches []map[string]any, maxSessions int) []map[strin
 
 	var allMessages []map[string]any
 	for _, sid := range sessionIDs {
-		msgs, err := store.GetSessionMessages(sid)
+		msgs, err := store.GetSessionMessagesFor(projectPath, sid)
 		if err != nil {
 			// Fall back to the original match if we can't get full session
 			for _, m := range matches {

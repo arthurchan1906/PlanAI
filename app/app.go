@@ -118,7 +118,13 @@ func summarizerKeyFromCredentialStore(chatModel string) string {
 // RunMCP starts the MCP stdio server with project services wired in.
 func (a *App) RunMCP() error {
 	return mcp.NewServer(a.AI(),
-		search.ProjectContext,
+		func(q string, l int) map[string]any {
+			result := search.ProjectContext(q, l)
+			if hits, ok := result["results"].([]search.Hit); ok {
+				result["results"] = search.HitsToMaps(hits)
+			}
+			return result
+		},
 		func(q string, l int) interface{} {
 			hits := search.FTS5(q, l)
 			if hits == nil {
