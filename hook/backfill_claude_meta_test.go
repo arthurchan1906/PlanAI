@@ -2,6 +2,7 @@ package hook
 
 import (
 	"encoding/json"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -59,12 +60,16 @@ func TestPostToolMetaJSONInvalidInput(t *testing.T) {
 
 // T3b：历史回填——read 行提取 file_path + rel_path。
 func TestBackfillMetaForRead(t *testing.T) {
-	meta := backfillMetaFor("👁 /Users/dazsec/workspace/aipmc/hook/hook_claude.go (42 lines)")
+	previous := projectRootCache
+	t.Cleanup(func() { projectRootCache = previous })
+	projectRootCache = t.TempDir()
+	path := filepath.Join(projectRootCache, "hook", "hook_claude.go")
+	meta := backfillMetaFor("👁 " + path + " (42 lines)")
 	var m map[string]string
 	if err := json.Unmarshal([]byte(meta), &m); err != nil {
 		t.Fatalf("invalid JSON: %v — %s", err, meta)
 	}
-	if m["type"] != "read" || m["file_path"] != "/Users/dazsec/workspace/aipmc/hook/hook_claude.go" {
+	if m["type"] != "read" || m["file_path"] != path {
 		t.Fatalf("got %+v", m)
 	}
 	if m["rel_path"] != "hook/hook_claude.go" {

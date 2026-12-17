@@ -92,6 +92,10 @@ func GetTaskSimple(id string) (map[string]any, error) {
 		return nil, err
 	}
 	defer db.Close()
+	return readTaskSimple(db, id)
+}
+
+func readTaskSimple(db *sql.DB, id string) (map[string]any, error) {
 	task := map[string]any{}
 	row := db.QueryRow("SELECT "+taskColumns+" FROM tasks WHERE id = ?", id)
 	if err := ScanTaskRow(row, task); err != nil {
@@ -130,7 +134,7 @@ func CreateTask(projectPath string, title, priority, status, phase, planID strin
 		return nil, err
 	}
 	// Auto-create event
-	CreateEvent("task_created", "task", id, fmt.Sprintf("New task: %s", title))
+	CreateEventFor(projectPath, "task_created", "task", id, fmt.Sprintf("New task: %s", title))
 	var taskIDsJSON string
 	if err := db.QueryRow("SELECT task_ids_json FROM plans WHERE id = ?", planID).Scan(&taskIDsJSON); err == nil {
 		var ids []string
@@ -139,7 +143,7 @@ func CreateTask(projectPath string, title, priority, status, phase, planID strin
 		newJSON, _ := json.Marshal(ids)
 		execBusy(db, "UPDATE plans SET task_ids_json = ?, updated_at = ? WHERE id = ?", string(newJSON), u.NowISO(), planID)
 	}
-	return GetTaskSimple(id)
+	return readTaskSimple(db, id)
 }
 
 func UpdateTask(projectPath string, id, status, note string, allowWithoutCommit, appendNote bool) (map[string]any, error) {
@@ -192,7 +196,7 @@ func UpdateTask(projectPath string, id, status, note string, allowWithoutCommit,
 	}
 	if status == "done" {
 		// 2.3: a done task resolves its stale-file events (processed vs consumed).
-		if _, err := MarkEventProcessed("task_stale_file", id); err != nil {
+		if _, err := markEventProcessed(db, "task_stale_file", id); err != nil {
 			u.LogShared("EVENTS", "MarkEventProcessed err=%v", err)
 		}
 	}
@@ -209,7 +213,7 @@ func UpdateTask(projectPath string, id, status, note string, allowWithoutCommit,
 			return nil, err
 		}
 	}
-	return GetTaskSimple(id)
+	return readTaskSimple(db, id)
 }
 
 // UpdateTaskFields 更新 task 的可编辑字段（title/priority/phase/status）。
@@ -671,6 +675,7 @@ func CreateCommit(projectPath string, title, summary, evidenceSummary, reviewNot
 		return nil, err
 	}
 	defer db.Close()
+	defer refreshCommitSearch(db)
 	var _x int
 	if err := db.QueryRow("SELECT 1 FROM tasks WHERE id = ?", taskID).Scan(&_x); err != nil {
 		return nil, fmt.Errorf("task not found: %s", taskID)
@@ -705,25 +710,20 @@ func CreateCommit(projectPath string, title, summary, evidenceSummary, reviewNot
 	}
 	if taskID != "" {
 		// 2.3: a commit recorded with a task resolves any prior orphan event.
-		MarkEventProcessed("commit_orphan", id)
+		markEventProcessed(db, "commit_orphan", id)
 	}
-	commitContent := title + " " + summary
-	if evidenceSummary != "" {
-		commitContent += " " + evidenceSummary
+	return GetCommitFor(projectPath, id)
+}
+
+// Refresh after the source transaction commits. Search retries any pending
+// entries if the index is temporarily unavailable.
+func refreshCommitSearch(db *sql.DB) {
+	if err := pmdb.SyncPendingCommitSearch(db); err != nil {
+		u.LogShared("FTS5", "commit sync pending err=%v", err)
 	}
-	if reviewNotes != "" {
-		commitContent += " " + reviewNotes
-	}
-	if filesJSON != "" && filesJSON != "[]" {
-		commitContent += " " + filesJSON
-	}
-	_ = pmdb.SyncFTS5Entity(db, "commit", id, title, commitContent)
-	c, _ := GetCommit(id)
-	return c, nil
 }
 
 // BatchCreateCommits creates multiple commits in a single transaction.
-// Each commit calls SyncFTS5Entity for search indexing.
 // Uses "best-effort" strategy: individual failures do not block the batch.
 type BatchCommitItem struct {
 	Title      string   `json:"title"`
@@ -752,6 +752,7 @@ func BatchCreateCommits(projectPath, taskID, branch, status, testStatus, reviewS
 		return nil, err
 	}
 	defer db.Close()
+	defer refreshCommitSearch(db)
 
 	// Validate task exists
 	var _x int
@@ -826,9 +827,6 @@ func BatchCreateCommits(projectPath, taskID, branch, status, testStatus, reviewS
 			result.Details[i] = BatchRecordItem{Index: i, Success: false, Error: err.Error()}
 			continue
 		}
-		// FTS5 indexing
-		commitContent := item.Title + " " + item.Summary + " " + filesJSON
-		_ = pmdb.SyncFTS5Entity(db, "commit", id, item.Title, commitContent)
 		result.Success++
 		result.Details[i] = BatchRecordItem{Index: i, Success: true, ID: id}
 	}
@@ -851,6 +849,7 @@ func StoreGitCommit(projectPath, title, commitHash, date string, files []string)
 		return nil, err
 	}
 	defer db.Close()
+	defer refreshCommitSearch(db)
 
 	// Check if commit_hash already exists. Empty/NULL hashes (e.g. commits
 	// recorded via MCP without --commit-hash) must NOT match here — a bare
@@ -920,6 +919,7 @@ func UpdateCommitFor(projectPath, id string, payload map[string]any) (map[string
 		return nil, err
 	}
 	defer db.Close()
+	defer refreshCommitSearch(db)
 	// 8/31 修复：aipm_update_commit 用短 SHA/短 commit 前缀时按 id 查不到报
 	// "sql: no rows"——与 get_commit 一致，先归一化（短 SHA → 完整 commit_hash），
 	// 再按 id OR commit_hash 命中，取回真实 PM id 以定位待更新行。
@@ -967,7 +967,7 @@ func UpdateCommitFor(projectPath, id string, payload map[string]any) (map[string
 	}
 	if tid, _ := payload["task_id"].(string); tid != "" {
 		// 2.3: binding an orphan commit to a task resolves its orphan event.
-		MarkEventProcessed("commit_orphan", existingID)
+		markEventProcessed(db, "commit_orphan", existingID)
 	}
 	return existing, nil
 }
@@ -994,6 +994,7 @@ func BackfillCommitTask(projectPath, id, taskID, title string, files []string) (
 		return BackfillNoop, err
 	}
 	defer db.Close()
+	defer refreshCommitSearch(db)
 
 	var existingTask, existingTitle, existingFiles string
 	if err := db.QueryRow("SELECT COALESCE(task_id,''), COALESCE(title,''), COALESCE(files_json,'') FROM commits WHERE id = ?", id).
@@ -1027,7 +1028,7 @@ func BackfillCommitTask(projectPath, id, taskID, title string, files []string) (
 		return BackfillNoop, err
 	}
 	if existingTask == "" && taskID != "" {
-		MarkEventProcessed("commit_orphan", id)
+		markEventProcessed(db, "commit_orphan", id)
 		return BackfillBound, nil
 	}
 	return BackfillSynced, nil
@@ -3417,8 +3418,12 @@ func MarkEventProcessed(typ, entityID string) (int64, error) {
 		return 0, err
 	}
 	defer db.Close()
+	return markEventProcessed(db, typ, entityID)
+}
+
+func markEventProcessed(db *sql.DB, typ, entityID string) (int64, error) {
 	var res sql.Result
-	err = retryOnBusy(func() error {
+	err := retryOnBusy(func() error {
 		var e error
 		res, e = execBusy(db, "UPDATE events SET processed_by_agent = 1 WHERE type = ? AND entity_id = ? AND processed_by_agent = 0", typ, entityID)
 		return e

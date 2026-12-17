@@ -229,6 +229,7 @@ func TestPreferUserPromptAtSubmitDoesNotUseStaleTranscript(t *testing.T) {
 }
 
 func TestReadLatestUnloggedUserQueryFromTranscript(t *testing.T) {
+	t.Setenv("PMAI_HOME", t.TempDir())
 	dir := t.TempDir()
 	path := dir + "/session.jsonl"
 	content := `{"role":"user","message":{"content":[{"type":"text","text":"<user_query>\n第一条\n</user_query>"}]}}

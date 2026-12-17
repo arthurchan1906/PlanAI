@@ -36,7 +36,7 @@ const (
 	actionItemCeil   = 10             // 2.1: safety ceiling for formatted action items
 	perTypeCap       = 5              // 2.1: max individual items per event type
 	warnActReserve   = 200            // E 线（8/27）：warnings+actionItems 保留预算（字节）
-	guidelinesMin    = 200             // 段优先级治理（8/31）：guidelines 保底——P0 ② 工具直映射关键句可达（Claude 8/31 补充）
+	guidelinesMin    = 200            // 段优先级治理（8/31）：guidelines 保底——P0 ② 工具直映射关键句可达（Claude 8/31 补充）
 )
 
 // E 线预算重排说明（8/27，数据依据见 METRICS_BASELINE 与注入日志）：
@@ -62,6 +62,7 @@ var (
 	injectTracker sync.Map // map[agent]injectState
 	injectReqSeq  uint64   // W1（8/13）per-request 标识，区分同 session 同秒多次请求
 	sessionCache  struct {
+		project     string
 		mu          sync.RWMutex
 		goals       []string
 		warnings    []string
@@ -71,6 +72,7 @@ var (
 		ttl         time.Duration
 	}
 	guidelinesCache struct {
+		project   string
 		mu        sync.RWMutex
 		content   string
 		updatedAt time.Time
@@ -138,86 +140,53 @@ func init() {
 	guidelinesCache.ttl = 10 * time.Minute
 }
 
-// injectProjectPath 当前注入项目根（M1a 对账，8/26）：从写库目标 pmdb.FindPath
-// 单点推导（pmdb.ProjectRoot），与 eval 过滤基准同源——修复全局日志混入其他项目
-// 注入行导致 M1a 分母跨项目污染；env（PMAI_HOME 等）与正常项目结构统一。
-var injectProjectOnce sync.Once
-var injectProjectPath string
-
-// absPathRe 匹配绝对路径段（方法 2 通用遍历用）。包级编译：projectRootFromBody
-// 每个注入请求都会执行（proxy 热路径），避免函数体内重复 MustCompile。
-var absPathRe = regexp.MustCompile(`(?:^|[\s"'(<])(/[^\s"'<>()]+)`)
+var absPathRe = regexp.MustCompile(`(?:^|[\s"'(<,=]|\\[nrt])(/[^\s"'<>()\\]+)`)
 
 func currentInjectProject() string {
-	injectProjectOnce.Do(func() {
-		if p, err := pmdb.FindPath(); err == nil {
-			injectProjectPath = pmdb.ProjectRoot(p)
-		}
-	})
-	return injectProjectPath
+	path, err := pmdb.FindPath()
+	if err != nil {
+		return ""
+	}
+	return pmdb.ProjectRoot(path)
 }
 
-// injectProjectForRequest 按请求归因注入项目（C0，8/27）：优先从请求体绝对路径
-// 推导项目根（修复 F3 根因——sync.Once 进程级缓存一旦在首次请求时推错，整进程
-// 日志 project= 归属全部污染 :148/:151/:174/:182/:221/:232），找不到时回退到
-// 进程级 currentInjectProject（env/cwd 推导，保持 M1a 对账与 eval 过滤基准同源）。
+// Request text may veto local injection. It must never select a different
+// database to read. An empty result means conflicting project roots.
 func injectProjectForRequest(body []byte) string {
-	if p := projectRootFromBody(body); p != "" {
-		return p
+	root, mixed := requestProjectRoots(body)
+	if mixed {
+		return ""
+	}
+	if root != "" {
+		return root
 	}
 	return currentInjectProject()
 }
 
-// projectRootFromBody 从请求文本找绝对路径，向上遍历找含 .pmai 的目录即项目根。
-// 优先精确命中 /.pmai/ 段直接截取（一次 Index+LastIndex），否则回退通用绝对路径
-// 正则逐层 Stat。env 模式（PMAI_HOME 指向 ~/.aipmc 等无 .pmai 层）自然不命中，
-// 由调用方回退 currentInjectProject。
 func projectRootFromBody(body []byte) string {
-	if len(body) == 0 {
-		return ""
-	}
-	text := string(body)
-	// 方法 1：精确命中 /.pmai/ 段直接截取项目根。注意: ① 必须过 os.Stat 验证
-	// 目录真实存在（与方法 2 一致，防请求文本提及不存在的 /.pmai/ 路径误判）；
-	// ② macOS 含空格路径会在空格处截断（start 回溯在分隔符停），含空格项目根
-	// 归因不到——已知限制，回退进程级推导。
-	if i := strings.Index(text, "/.pmai/"); i > 0 {
-		start := i
-		for start > 0 {
-			c := text[start-1]
-			if c == ' ' || c == '\t' || c == '"' || c == '\'' || c == '<' || c == '(' || c == '\n' || c == ',' {
-				break
-			}
-			start--
-		}
-		abs := text[start:i]
-		if strings.HasPrefix(abs, "/") && !strings.ContainsAny(abs, " \t") {
-			if info, err := os.Stat(filepath.Join(abs, ".pmai")); err == nil && info.IsDir() {
-				return abs
-			}
-		}
-	}
-	// 方法 2：通用绝对路径逐层 Stat 找 .pmai（含空格路径在此同样截断，见上注记）。
-	for _, m := range absPathRe.FindAllStringSubmatch(text, -1) {
-		if len(m) < 2 {
-			continue
-		}
-		p := strings.TrimRight(m[1], `"'<>(),`)
-		if p == "" || !strings.HasPrefix(p, "/") {
-			continue
-		}
-		for dir := p; dir != "/" && dir != "."; {
+	root, _ := requestProjectRoots(body)
+	return root
+}
+
+// Check all recognizable absolute paths, including those after a local
+// .pmai path. Avoid repeatedly walking shared ancestors in long transcripts.
+func requestProjectRoots(body []byte) (string, bool) {
+	root := ""
+	visited := make(map[string]bool)
+	for _, m := range absPathRe.FindAllStringSubmatch(string(body), -1) {
+		path := filepath.Clean(strings.TrimRight(m[1], ","))
+		for dir := path; dir != "/" && dir != "." && !visited[dir]; dir = filepath.Dir(dir) {
+			visited[dir] = true
 			if info, err := os.Stat(filepath.Join(dir, ".pmai")); err == nil && info.IsDir() {
-				return dir
-			}
-			parent := filepath.Dir(dir)
-			if parent == dir {
+				if root != "" && root != dir {
+					return "", true
+				}
+				root = dir
 				break
 			}
-			dir = parent
 		}
 	}
-	return ""
+	return root, false
 }
 
 // InjectSessionContext prepends recent session goals into the system message
@@ -232,14 +201,17 @@ func InjectSessionContext(body []byte, agent string, header http.Header) []byte 
 	if os.Getenv("AIPMC_INJECT") == "0" {
 		return body
 	}
-	goals, warnings, actionItems, blockHash := getCachedContext()
-	guidelines := loadGuidelines()
+	proj := injectProjectForRequest(body)
+	if proj == "" || proj != currentInjectProject() {
+		u.LogShared("INJECT", "skip agent=%s reason=project_mismatch", agent)
+		return body
+	}
+	goals, warnings, actionItems, blockHash := getCachedContext(proj)
+	guidelines := loadGuidelines(proj)
 
 	// File awareness is computed per-request — must NOT be inside the
 	// 5-minute session cache, or it returns nil on every cache hit.
 	fileAssoc := resolveFileContext(body, agent)
-	// C0（8/27）：按请求归因 project=，一次计算全请求日志点复用。
-	proj := injectProjectForRequest(body)
 	// W1（8/13）：session/req 标识进 inject/suppressed 日志，供可见性漏斗按
 	// (agent, session, req, ts) 对齐注入与事件处理记录。
 	sessionID := extractSessionID(body, header)
@@ -341,9 +313,9 @@ func shouldInject(agent, sessionID, reqID, contentHash, project string) bool {
 	return true
 }
 
-func getCachedContext() (goals, warnings, actionItems []string, hash string) {
+func getCachedContext(project string) (goals, warnings, actionItems []string, hash string) {
 	sessionCache.mu.RLock()
-	if time.Since(sessionCache.updatedAt) < sessionCache.ttl && len(sessionCache.goals) > 0 {
+	if sessionCache.project == project && time.Since(sessionCache.updatedAt) < sessionCache.ttl && len(sessionCache.goals) > 0 {
 		defer sessionCache.mu.RUnlock()
 		return sessionCache.goals, sessionCache.warnings, sessionCache.actionItems, sessionCache.contentHash
 	}
@@ -398,6 +370,7 @@ func getCachedContext() (goals, warnings, actionItems []string, hash string) {
 	sessionCache.warnings = warnings
 	sessionCache.actionItems = actionItems
 	sessionCache.contentHash = hashString(fmt.Sprintf("%v%v%v", goals, warnings, actionItems))
+	sessionCache.project = project
 	sessionCache.updatedAt = time.Now()
 	return goals, warnings, actionItems, sessionCache.contentHash
 }
@@ -868,14 +841,15 @@ func resolveAnchorContext(sessionID string) []string {
 	if sessionID == "" {
 		return nil
 	}
-	if v, ok := anchorCache.Load(sessionID); ok {
+	key := currentInjectProject() + "\x00" + sessionID
+	if v, ok := anchorCache.Load(key); ok {
 		e := v.(anchorEntry)
 		return e.lines
 	}
 	tasks, err := store.ListTasks("in_progress", "")
 	if err != nil {
 		u.LogShared("INJECT", "anchor list_err=%v session=%s", err, sessionID)
-		anchorCache.Store(sessionID, anchorEntry{lines: nil, ts: time.Now()})
+		anchorCache.Store(key, anchorEntry{lines: nil, ts: time.Now()})
 		return nil
 	}
 	// 显式按 task ID 字典序排序：ListTasks 依赖 SQL（status, priority, updated_at）
@@ -893,7 +867,7 @@ func resolveAnchorContext(sessionID string) []string {
 	if lines == nil {
 		lines = []string(nil)
 	}
-	anchorCache.Store(sessionID, anchorEntry{lines: lines, ts: time.Now()})
+	anchorCache.Store(key, anchorEntry{lines: lines, ts: time.Now()})
 	maybeSweepAnchorCache()
 	return lines
 }
@@ -1152,9 +1126,9 @@ func detectUserFrustration() []string {
 
 // loadGuidelines reads .pmai/guidelines.md and returns its content.
 // Cached for 10 minutes to avoid repeated filesystem reads.
-func loadGuidelines() string {
+func loadGuidelines(project string) string {
 	guidelinesCache.mu.RLock()
-	if time.Since(guidelinesCache.updatedAt) < guidelinesCache.ttl {
+	if guidelinesCache.project == project && time.Since(guidelinesCache.updatedAt) < guidelinesCache.ttl {
 		defer guidelinesCache.mu.RUnlock()
 		return guidelinesCache.content
 	}
@@ -1163,12 +1137,12 @@ func loadGuidelines() string {
 	guidelinesCache.mu.Lock()
 	defer guidelinesCache.mu.Unlock()
 
-	dir, err := pmdb.RuntimeDir()
+	dbPath, err := pmdb.FindPath()
 	if err != nil {
 		guidelinesCache.content = ""
 		return ""
 	}
-	path := filepath.Join(dir, "guidelines.md")
+	path := filepath.Join(filepath.Dir(filepath.Dir(dbPath)), "guidelines.md")
 	f, err := os.Open(path)
 	if err != nil {
 		guidelinesCache.content = ""
@@ -1182,6 +1156,7 @@ func loadGuidelines() string {
 	}
 	content := strings.TrimSpace(string(data))
 	guidelinesCache.content = content
+	guidelinesCache.project = project
 	guidelinesCache.updatedAt = time.Now()
 	u.LogShared("GUIDELINES", "loaded %d chars from guidelines.md", len(content))
 	return content

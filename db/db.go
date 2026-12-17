@@ -23,7 +23,7 @@ import (
 // SQLite's PRAGMA user_version. Every time the schema or migrations
 // change, bump this — connections with user_version >= this skip the
 // (expensive, write-lock-acquiring) EnsureSchema DDL entirely.
-const SCHEMA_VERSION = 8
+const SCHEMA_VERSION = 9
 
 // schemaUpToDate reports whether the database at d already has the
 // current schema version, so we can skip the DDL pass on hot paths.
@@ -381,6 +381,9 @@ func EnsureSchema(d *sql.DB) error {
 	if err := migrateTaskSearch(d); err != nil {
 		return fmt.Errorf("migration task search: %w", err)
 	}
+	if err := migrateCommitSearch(d); err != nil {
+		return fmt.Errorf("migration commit search: %w", err)
+	}
 	// Mark the schema as current so subsequent connections skip the DDL
 	// pass entirely (PRAGMA user_version is persistent per database file).
 	if _, err := d.Exec(fmt.Sprintf("PRAGMA user_version = %d", SCHEMA_VERSION)); err != nil {
@@ -612,29 +615,7 @@ func migrateTaskSearch(d *sql.DB) error {
 // one transaction. A failed index write leaves both tasks and the queue intact.
 // The empty ID requests a complete task backfill after a schema upgrade.
 func SyncPendingTaskSearch(d *sql.DB) error {
-	var pending bool
-	if err := d.QueryRow("SELECT EXISTS (SELECT 1 FROM task_search_pending)").Scan(&pending); err != nil || !pending {
-		return err
-	}
-	return RetryBusy(func() error {
-		tx, err := d.Begin()
-		if err != nil {
-			return err
-		}
-		defer tx.Rollback()
-		const pendingIDs = "(SELECT task_id FROM task_search_pending)"
-		const allTasks = "'' IN " + pendingIDs
-		if _, err := tx.Exec("DELETE FROM fts5_index WHERE entity_type = 'task' AND (" + allTasks + " OR entity_id IN " + pendingIDs + ")"); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(insertTaskSearchRows + " WHERE " + allTasks + " OR tasks.id IN " + pendingIDs); err != nil {
-			return err
-		}
-		if _, err := tx.Exec("DELETE FROM task_search_pending"); err != nil {
-			return err
-		}
-		return tx.Commit()
-	})
+	return syncPendingSearch(d, "task", "task_search_pending", "task_id", insertTaskSearchRows)
 }
 
 // SyncFTS5Entity inserts or updates an entity in the FTS5 index.

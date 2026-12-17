@@ -17,13 +17,13 @@ import (
 
 // SessionL2Summary is the structured JSON output from the AI model for L2 summary.
 type SessionL2Summary struct {
-	Goal        string   `json:"goal"`         // Main goal, 1-2 sentences (required)
-	RootCauses  []string `json:"root_causes"`  // Root causes
-	Fixes       []string `json:"fixes"`        // Solutions
-	Files       []string `json:"files"`        // Files/modules involved
-	Entities    []string `json:"entities"`     // Related entity IDs (Go-validated)
-	Corrections []string `json:"corrections"`  // User redirects/corrections
-	Patterns    []string `json:"patterns"`     // Lessons for future agents
+	Goal        string   `json:"goal"`        // Main goal, 1-2 sentences (required)
+	RootCauses  []string `json:"root_causes"` // Root causes
+	Fixes       []string `json:"fixes"`       // Solutions
+	Files       []string `json:"files"`       // Files/modules involved
+	Entities    []string `json:"entities"`    // Related entity IDs (Go-validated)
+	Corrections []string `json:"corrections"` // User redirects/corrections
+	Patterns    []string `json:"patterns"`    // Lessons for future agents
 }
 
 const maxExtractedBytes = 12000 // ~3-4K tokens, fits Gemma 12B prompt processing within timeout
@@ -45,7 +45,9 @@ func GenerateL2Summary(projectPath string, messages []map[string]any, review Rev
 	instruction, text := buildL2Prompt(extracted, review)
 	var raw string
 	var err error
-	if js, ok := summarizer.(interface{ SummarizeJSON(string, string) (string, error) }); ok {
+	if js, ok := summarizer.(interface {
+		SummarizeJSON(string, string) (string, error)
+	}); ok {
 		raw, err = js.SummarizeJSON(text, instruction)
 	} else {
 		raw, err = summarizer.Summarize(text, instruction)
@@ -119,6 +121,22 @@ func extractSessionText(messages []map[string]any) string {
 			buf.WriteString("\n\n")
 			sBudget -= len(k.content) + 9
 		}
+	}
+
+	// A long paste must not evict the user's final correction. Reserve
+	// half the excerpt for recent content, cutting only at UTF-8 boundaries.
+	if sBudget < 0 {
+		const gap = "\n\n[... truncated ...]\n\n"
+		text := buf.String()
+		head := (maxExtractedBytes - len(gap)) / 2
+		tail := len(text) - head
+		for head > 0 && !utf8.RuneStart(text[head]) {
+			head--
+		}
+		for tail < len(text) && !utf8.RuneStart(text[tail]) {
+			tail++
+		}
+		return text[:head] + gap + text[tail:]
 	}
 
 	// Phase 3: A-level, reverse chronological (most recent conclusions first)

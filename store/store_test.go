@@ -283,6 +283,16 @@ func TestBackfillCommitTask(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// The same ID in a different default project must stay untouched.
+	t.Setenv("PMAI_HOME", t.TempDir())
+	if _, err := db.Bootstrap(); err != nil {
+		t.Fatal(err)
+	}
+	for _, project := range []string{"", dir} {
+		if _, err := CreateEventFor(project, "commit_orphan", "commit", "commit-hook-1", "missing task"); err != nil {
+			t.Fatal(err)
+		}
+	}
 	// Agent calls record_commit for the same hash — must bind the orphan.
 	outcome, err := BackfillCommitTask(dir, "commit-hook-1", "task-x", "hook title", []string{"a.go", "b.go"})
 	if err != nil {
@@ -290,6 +300,18 @@ func TestBackfillCommitTask(t *testing.T) {
 	}
 	if outcome != BackfillBound {
 		t.Fatalf("first backfill must bind (BackfillBound), got %d", outcome)
+	}
+	for project, want := range map[string]int{"": 0, dir: 1} {
+		conn, err := db.OpenProject(project)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var processed int
+		err = conn.QueryRow("SELECT processed_by_agent FROM events WHERE entity_id='commit-hook-1'").Scan(&processed)
+		conn.Close()
+		if err != nil || processed != want {
+			t.Errorf("project %q processed=%d, want %d, err=%v", project, processed, want, err)
+		}
 	}
 	var taskID, filesJSON string
 	if err := d.QueryRow("SELECT task_id, files_json FROM commits WHERE id = 'commit-hook-1'").Scan(&taskID, &filesJSON); err != nil {
@@ -413,5 +435,37 @@ func TestListVerifications(t *testing.T) {
 	}
 	if len(limited) != 1 {
 		t.Fatalf("len(limited) = %d, want 1", len(limited))
+	}
+}
+
+func TestExplicitProjectTaskReceiptAndEvent(t *testing.T) {
+	project := t.TempDir()
+	t.Setenv("PMAI_HOME", filepath.Join(project, ".pmai"))
+	if _, err := db.Bootstrap(); err != nil {
+		t.Fatal(err)
+	}
+	roadmap, err := CreateRoadmap("Design", "", "", "active", "P1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := CreatePlan("Review", "", roadmap["id"].(string), "", "active", "P1", nil, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PMAI_HOME", t.TempDir())
+	if _, err = db.Bootstrap(); err != nil {
+		t.Fatal(err)
+	}
+	task, err := CreateTask(project, "Only in target", "P1", "todo", "general", plan["id"].(string), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := task["id"].(string)
+	if !HasEventFor(project, "task_created", "task", id) || HasEvent("task_created", "task", id) {
+		t.Fatal("wrong task event project")
+	}
+	updated, err := UpdateTask(project, id, "done", "", true, false)
+	if err != nil || updated["status"] != "done" {
+		t.Fatalf("wrong status receipt: %+v %v", updated, err)
 	}
 }

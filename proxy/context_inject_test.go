@@ -925,3 +925,36 @@ func TestAnchorCacheSweep(t *testing.T) {
 		t.Fatal("live entry wrongly swept")
 	}
 }
+
+func TestInjectRejectsForeignProject(t *testing.T) {
+	root := t.TempDir()
+	a, b := filepath.Join(root, "A"), filepath.Join(root, "B")
+	t.Setenv("AIPMC_INJECT", "1")
+	if err := os.MkdirAll(filepath.Join(b, ".pmai"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, proj := range []string{a, b} {
+		home := filepath.Join(proj, ".pmai")
+		t.Setenv("PMAI_HOME", home)
+		if _, err := pmdb.Bootstrap(); err != nil {
+			t.Fatal(err)
+		}
+		guide := "GUIDE_" + filepath.Base(proj)
+		if err := os.WriteFile(filepath.Join(home, "guidelines.md"), []byte(guide), 0600); err != nil {
+			t.Fatal(err)
+		}
+		body := func(path string) []byte { return []byte(fmt.Sprintf(`{"instructions":"review","input":"%s"}`, path)) }
+		own := InjectSessionContext(body(proj+"/.pmai/data"), "codex", nil)
+		if !bytes.Contains(own, []byte(guide)) {
+			t.Errorf("wrong local context: %s", own)
+		}
+		if proj == a {
+			for _, path := range []string{b + "/.pmai/data", b + "/src/file.go", a + "/.pmai/data " + b + "/src/file.go"} {
+				req := body(path)
+				if out := InjectSessionContext(req, "codex", nil); !bytes.Equal(req, out) {
+					t.Errorf("foreign request modified: %s", out)
+				}
+			}
+		}
+	}
+}

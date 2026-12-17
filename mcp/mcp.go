@@ -16,6 +16,7 @@ import (
 	"aipmc/analyze"
 	pmdb "aipmc/db"
 	"aipmc/discussion"
+	"aipmc/session"
 	"aipmc/store"
 	"aipmc/u"
 	"aipmc/vision"
@@ -852,6 +853,16 @@ func recentSessionFor(src string) string {
 	return sid
 }
 
+func matchesSummaryTerm(value string, terms []string) bool {
+	lower := strings.ToLower(value)
+	for _, term := range terms {
+		if strings.Contains(lower, term) {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *mcpServer) handleSearch(args map[string]interface{}) mcpToolResult {
 	query := getStr(args, "query", "")
 	if query == "" {
@@ -883,7 +894,7 @@ func (s *mcpServer) handleSearch(args map[string]interface{}) mcpToolResult {
 		reflection = fmt.Sprintf("[工具提示] 找到 %d 个相关结果，可缩小搜索范围。", cnt)
 	}
 
-	text := fmt.Sprintf("搜索 '%s' 找到 %v 个结果", query, result["count"])
+	text := fmt.Sprintf("实体搜索 '%s' 找到 %v 个结果", query, result["count"])
 	if status := u.Str(result["search_status"]); status != "" {
 		context["search_status"] = status
 		if status == "degraded" {
@@ -911,22 +922,45 @@ func (s *mcpServer) handleSearch(args map[string]interface{}) mcpToolResult {
 
 	// Enhance with L2 session summaries when available
 	if summaryRows, err := store.SearchSessionSummaries(query, 3); err == nil && len(summaryRows) > 0 {
-		text += "\n\n### 相关 Session 知识\n"
+		terms := strings.Fields(strings.ToLower(query))
+		var summaries strings.Builder
+		count := 0
 		for _, sr := range summaryRows {
-			var l2 struct {
-				Goal  string   `json:"goal"`
-				Files []string `json:"files"`
+			var l2 session.SessionL2Summary
+			if json.Unmarshal([]byte(sr.Summary), &l2) != nil {
+				continue
 			}
-			if json.Unmarshal([]byte(sr.Summary), &l2) == nil && l2.Goal != "" {
-				prefix := sr.SessionID
-				if len(prefix) > 8 {
-					prefix = prefix[:8]
-				}
-				text += fmt.Sprintf("- [%s] %s\n", prefix, l2.Goal)
-				if len(l2.Files) > 0 {
-					text += fmt.Sprintf("  文件: %s\n", strings.Join(l2.Files, ", "))
+			var evidence strings.Builder
+			for _, field := range []struct {
+				label  string
+				values []string
+			}{
+				{"用户纠正", l2.Corrections}, {"根因", l2.RootCauses}, {"修复", l2.Fixes}, {"经验", l2.Patterns}, {"关联实体", l2.Entities},
+			} {
+				for _, value := range field.values {
+					if matchesSummaryTerm(value, terms) {
+						fmt.Fprintf(&evidence, "  %s: %s\n", field.label, value)
+						break
+					}
 				}
 			}
+			files := strings.Join(l2.Files, ", ")
+			if evidence.Len() == 0 && !matchesSummaryTerm(l2.Goal, terms) && !matchesSummaryTerm(files, terms) {
+				continue
+			}
+			count++
+			fmt.Fprintf(&summaries, "- [%s] %s\n", u.Prefix(sr.SessionID, 8), session.UnnestGoal(l2.Goal))
+			if files != "" {
+				fmt.Fprintf(&summaries, "  文件: %s\n", files)
+			}
+			summaries.WriteString(evidence.String())
+		}
+		if count > 0 {
+			if result["count"] == 0 {
+				reflection = ""
+			}
+			context["summary_count"] = count
+			text += fmt.Sprintf("\n\n### 相关 Session 知识（%d 条）\n%s", count, summaries.String())
 		}
 	}
 

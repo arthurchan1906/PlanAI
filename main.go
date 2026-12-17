@@ -1081,7 +1081,7 @@ func runDoctor(dbPath string) map[string]any {
 			problems = append(problems, fmt.Sprintf("Cannot open database: %v", err))
 		} else {
 			if indexErr := pmdb.CheckSearchIndex(db); indexErr != nil {
-				warnings = append(warnings, "FTS5 搜索索引暂不可用，下一次实体搜索会尝试修复。")
+				warnings = append(warnings, fmt.Sprintf("FTS5 搜索索引异常或提交覆盖不完整（%v）。请在实体搜索后重新检查。", indexErr))
 			}
 			db.Close()
 		}
