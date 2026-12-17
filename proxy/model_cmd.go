@@ -45,7 +45,7 @@ func tryModelCommand(w http.ResponseWriter, r *http.Request, agent string, body 
 	// other agents may not) so the sessions board can mark "current session".
 	result := executeModelCommand(cmd, agent, extractSessionID(body, r.Header))
 
-	capID := startCapture(agent, r.Method, r.URL.Path, "", body, copyHeaders(r), nil)
+	capID := startCapture(agent, r.Method, r.URL.Path, "", body, copyHeaders(r), nil, dedupStats{})
 	finishCapture(capID, http.StatusOK, time.Duration(0), nil, result, "")
 
 	handleModelCommandResponse(w, agent, path, body, result)

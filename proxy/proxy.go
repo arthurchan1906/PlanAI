@@ -942,7 +942,7 @@ func handleClaudeUnified(w http.ResponseWriter, r *http.Request) {
 func handleUnifiedNonStream(w http.ResponseWriter, r *http.Request, adapter ProtocolAdapter) {
 	rawBody, _ := io.ReadAll(r.Body)
 	r.Body.Close()
-	rawBody = dedupeRequestBody(rawBody, detectAgent(r.URL.Path))
+	rawBody, stats := dedupeRequestBody(rawBody, detectAgent(r.URL.Path))
 	r.Body = io.NopCloser(strings.NewReader(string(rawBody)))
 	sessionID := extractSessionID(rawBody, r.Header)
 
@@ -964,7 +964,7 @@ func handleUnifiedNonStream(w http.ResponseWriter, r *http.Request, adapter Prot
 	// Convert to OpenAI format and send upstream
 	openaiReq := unifiedToOpenAI(req)
 
-	capID := startCapture(agent, r.Method, r.URL.Path, model, rawBody, copyHeaders(r), req)
+	capID := startCapture(agent, r.Method, r.URL.Path, model, rawBody, copyHeaders(r), req, stats)
 	startTime := time.Now()
 
 	respBody, err := forwardToUpstream("chat/completions", openaiReq, apiKey, req.VirtualModel, agent, r)
@@ -1059,7 +1059,7 @@ func extractMessageText(msg *OpenAIMessage) string {
 func handleUnifiedStream(w http.ResponseWriter, r *http.Request, adapter ProtocolAdapter) {
 	rawBody, _ := io.ReadAll(r.Body)
 	r.Body.Close()
-	rawBody = dedupeRequestBody(rawBody, detectAgent(r.URL.Path))
+	rawBody, stats := dedupeRequestBody(rawBody, detectAgent(r.URL.Path))
 	r.Body = io.NopCloser(strings.NewReader(string(rawBody)))
 	sessionID := extractSessionID(rawBody, r.Header)
 
@@ -1081,7 +1081,7 @@ func handleUnifiedStream(w http.ResponseWriter, r *http.Request, adapter Protoco
 
 	openaiReq := unifiedToOpenAI(req)
 
-	capID := startCapture(agent, r.Method, r.URL.Path, model, rawBody, copyHeaders(r), req)
+	capID := startCapture(agent, r.Method, r.URL.Path, model, rawBody, copyHeaders(r), req, stats)
 	startTime := time.Now()
 	cap := newStreamCapture()
 
@@ -1183,6 +1183,8 @@ func handleOpenAIChatPassthrough(w http.ResponseWriter, r *http.Request) {
 	}
 	r.Body.Close()
 
+	agent := detectAgent(r.URL.Path)
+	rawBody, stats := dedupeRequestBody(rawBody, agent)
 	var reqBody map[string]any
 	if err := json.Unmarshal(rawBody, &reqBody); err != nil {
 		http.Error(w, "invalid JSON: "+err.Error(), http.StatusBadRequest)
@@ -1192,16 +1194,16 @@ func handleOpenAIChatPassthrough(w http.ResponseWriter, r *http.Request) {
 	apiKey := extractAPIKey(r)
 	model, _ := reqBody["model"].(string)
 	stream, _ := reqBody["stream"].(bool)
-	agent := detectAgent(r.URL.Path)
+
 	// virtualModel 路由（8/26：/v1/chat/completions 此前恒 passthrough 到 upstream，
 	// 模型注册表路由未生效——aipmc 自身 AI 通道（SummarizeJSON）走此路径时会被打到
 	// 本地 upstream；传 model 让 resolveVirtualRoute 按注册表 + 凭据路由远程模型）。
 	virtualModel := model
-	rawBody = dedupeRequestBody(rawBody, agent)
+
 	sessionID := extractSessionID(rawBody, r.Header)
 
 	// ── Capture (for Proxy Inspector) ──
-	capID := startCapture(agent, r.Method, r.URL.Path, model, rawBody, copyHeaders(r), nil)
+	capID := startCapture(agent, r.Method, r.URL.Path, model, rawBody, copyHeaders(r), nil, stats)
 	startTime := time.Now()
 
 	if !stream {

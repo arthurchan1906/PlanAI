@@ -55,9 +55,9 @@ func handleAnthropicPassthrough(w http.ResponseWriter, r *http.Request) {
 		body = deepSeekPrefix(body, "")
 	}
 	agent := "claude"
-	body = dedupeRequestBody(body, agent)
+	body, stats := dedupeRequestBody(body, agent)
 	sessionID := extractSessionID(body, r.Header)
-	capID := startCapture(agent, r.Method, r.URL.Path, effectiveModelName, body, copyHeaders(r), nil)
+	capID := startCapture(agent, r.Method, r.URL.Path, effectiveModelName, body, copyHeaders(r), nil, stats)
 	startTime := time.Now()
 
 	// 6. Build upstream request URL

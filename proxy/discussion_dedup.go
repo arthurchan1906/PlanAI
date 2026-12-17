@@ -7,6 +7,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 
 	"aipmc/u"
 )
@@ -17,7 +18,7 @@ import (
 // 返回的 disc-* 内容在对话历史里反复出现，重复占用上下文窗口。
 //
 // 方案：转发前扫描请求体里的 tool result 字符串值，按行首 disc-* id 去重——
-// 同一 id 二次出现时替换为一行占位符（保留 id 锚点，agent 仍可引用）。
+// 同一 id 和内容再次出现时替换为一行占位符（保留 id 锚点，agent 仍可引用）。
 //
 // 约束（Claude review 8/17 对齐）：
 //  1. 幂等性：占位符以 '[' 开头，不匹配 disc-* 块起始模式 → 二次处理不再
@@ -31,7 +32,12 @@ import (
 //     即使恰好含 disc- 行首格式也不误伤。
 //  4. 数据边界：只在转发层改写，绝不写回 discussion_log（保护 M0 对账）。
 
-var discIDRe = regexp.MustCompile(`^disc-\d{8}-\d{6}-[0-9a-f]{6} `)
+var discussionHeader = regexp.MustCompile(`^(讨论记录: [0-9]+ 条|最近 [0-9]+ 条讨论记录|增量讨论记录（|搜索讨论历史 ')`)
+
+const discussionIDPattern = `disc-\d{8}-\d{6}-[0-9a-f]{6} `
+
+var discussionIDInBody = regexp.MustCompile(discussionIDPattern)
+var discIDRe = regexp.MustCompile("^" + discussionIDPattern)
 
 const dedupPlaceholder = "已在上文出现，内容省略（如需内容可单条重读）"
 
@@ -41,10 +47,13 @@ const dedupPlaceholder = "已在上文出现，内容省略（如需内容可单
 var placeholderRe = regexp.MustCompile(`^\[disc-\d{8}-\d{6}-[0-9a-f]{6} 已在上文出现`)
 
 // DedupeDiscussionContent rewrites tool-result discussion blocks so each
-// disc-* id appears at most once per request. Returns the rewritten body,
+// identical disc-* block appears at most once per request. Returns the rewritten body,
 // the number of duplicated blocks collapsed, and the saved rune count.
 // Idempotent: running it again on its own output is a no-op.
 func DedupeDiscussionContent(body []byte, agent string) ([]byte, int, int) {
+	if !discussionIDInBody.Match(body) || !json.Valid(body) {
+		return body, 0, 0
+	}
 	seen := make(map[string]bool)
 	type edit struct {
 		start, end int
@@ -54,7 +63,7 @@ func DedupeDiscussionContent(body []byte, agent string) ([]byte, int, int) {
 	totalBlocks, totalSaved := 0, 0
 
 	for _, sv := range scanJSONStringValues(body) {
-		if !isDiscussionResult(sv.path, sv.val) {
+		if !strings.Contains(sv.val, "disc-") || !sv.toolResult() {
 			continue
 		}
 		// codex 会把 MCP 结果双重编码为
@@ -62,6 +71,9 @@ func DedupeDiscussionContent(body []byte, agent string) ([]byte, int, int) {
 		// （内部换行是字面量 \n）。先解出真实文本再做行级去重；替换位置
 		// 直接在原始 body 字节里定位 text 值编码，避免解码后偏移错位。
 		if text, ok := unwrapMCPText(sv.val); ok {
+			if !discussionHeader.MatchString(text) {
+				continue
+			}
 			deduped, blocks, saved := dedupeTextWithSeen(text, seen)
 			if blocks == 0 {
 				continue
@@ -82,6 +94,9 @@ func DedupeDiscussionContent(body []byte, agent string) ([]byte, int, int) {
 			totalSaved += saved
 			continue
 		}
+		if !discussionHeader.MatchString(sv.val) {
+			continue
+		}
 		deduped, blocks, saved := dedupeTextWithSeen(sv.val, seen)
 		if blocks == 0 {
 			continue
@@ -95,20 +110,17 @@ func DedupeDiscussionContent(body []byte, agent string) ([]byte, int, int) {
 		return body, 0, 0
 	}
 
-	// Apply edits back-to-front; replacing a later span never shifts an
-	// earlier one, so the recorded offsets stay valid. Only string-value
-	// spans change; every other byte (key order, numbers, escaping) is
-	// preserved verbatim (constraint #2 — minimal edit).
-	out := body
-	for i := len(edits) - 1; i >= 0; i-- {
-		e := edits[i]
-		var b bytes.Buffer
-		b.Write(out[:e.start])
-		b.Write(e.repl)
-		b.Write(out[e.end:])
-		out = b.Bytes()
+	// The scanner emits disjoint spans in order. Copy unchanged bytes only once.
+	var out bytes.Buffer
+	out.Grow(len(body))
+	pos := 0
+	for _, e := range edits {
+		out.Write(body[pos:e.start])
+		out.Write(e.repl)
+		pos = e.end
 	}
-	return out, totalBlocks, totalSaved
+	out.Write(body[pos:])
+	return out.Bytes(), totalBlocks, totalSaved
 }
 
 // unwrapMCPText recognizes the codex MCP result wrapper
@@ -136,30 +148,32 @@ func unwrapMCPText(val string) (text string, ok bool) {
 	return "", false
 }
 
-// isDiscussionResult narrows candidates to AIPM discussion tool results:
-// the value must carry the tool's专属 header plus a disc- marker, and sit at
-// a tool-result-ish JSON path (output / content / text).
-func isDiscussionResult(path []string, val string) bool {
-	if len(path) == 0 {
+type jsonObject struct {
+	parent     *jsonObject
+	role, kind string
+}
+
+// Object keys can be in any order, so inspect the owning object after scanning.
+func (s strVal) toolResult() bool {
+	if len(s.path) < 2 || s.owner == nil {
 		return false
 	}
-	if !strings.Contains(val, "disc-") {
-		return false
-	}
-	if !strings.Contains(val, "讨论记录") && !strings.Contains(val, "搜索讨论历史") {
-		return false
-	}
-	switch path[len(path)-1] {
-	case "output", "content", "text":
-		return true
+	o := s.owner
+	switch strings.Join(s.path, ".") {
+	case "input.output":
+		return o.kind == "function_call_output"
+	case "messages.content":
+		return o.role == "tool"
+	case "messages.content.content":
+		return o.kind == "tool_result"
+	case "messages.content.content.text":
+		return o.parent != nil && o.parent.kind == "tool_result"
 	}
 	return false
 }
 
-// strVal is one scanned JSON string value plus its object-key path and raw
-// byte span (start = opening quote index, end = closing quote index + 1).
-// Array indices are not tracked — callers only need the trailing key.
 type strVal struct {
+	owner      *jsonObject
 	path       []string
 	start, end int
 	val        string
@@ -173,6 +187,7 @@ type strVal struct {
 // re-encoding any other part of the document.
 func scanJSONStringValues(raw []byte) []strVal {
 	var out []strVal
+	var obj *jsonObject
 	var containers []byte
 	var pendingKeys []string
 	expectingValue := false
@@ -268,7 +283,15 @@ func scanJSONStringValues(raw []byte) []strVal {
 				if top() == '{' && !expectingValue {
 					pendingKeys[len(pendingKeys)-1] = val
 				} else {
-					out = append(out, strVal{path: path(), start: start, end: i + 1, val: val})
+					if obj != nil && top() == '{' {
+						switch pendingKeys[len(pendingKeys)-1] {
+						case "type":
+							obj.kind = val
+						case "role":
+							obj.role = val
+						}
+					}
+					out = append(out, strVal{owner: obj, path: path(), start: start, end: i + 1, val: val})
 					clearTopKey()
 				}
 				expectingValue = false
@@ -286,11 +309,15 @@ func scanJSONStringValues(raw []byte) []strVal {
 			start = i
 		case c == '{':
 			push('{')
+			obj = &jsonObject{parent: obj}
 			expectingValue = false
 		case c == '[':
 			push('[')
 			expectingValue = true
 		case c == '}':
+			if obj != nil {
+				obj = obj.parent
+			}
 			pop()
 			// A compound value just completed: if it was a key's value,
 			// that key is no longer pending.
@@ -371,39 +398,36 @@ func dedupeText(text string) (string, int, int) {
 // dedupeTextWithSeen is dedupeText with a caller-owned seen map, so
 // duplicates across multiple tool-result messages collapse too.
 func dedupeTextWithSeen(text string, seen map[string]bool) (string, int, int) {
+	header, _, _ := strings.Cut(text, "\n")
+	if strings.Contains(header, "单条全文") {
+		return text, 0, 0
+	}
 	lines := strings.Split(text, "\n")
 	var out []string
 	var block []string
 	curID := ""
-	blocks, saved := 0, 0
-
-	trimTrailingEmpty := func(rows []string) []string {
-		for len(rows) > 0 && rows[len(rows)-1] == "" {
-			rows = rows[:len(rows)-1]
-		}
-		return rows
-	}
+	blocks := 0
 
 	flush := func() {
-		if curID != "" {
-			// 只有块内容剥离尾随空行；普通文本（header/footer）原样保留。
-			block = trimTrailingEmpty(block)
-		}
 		if len(block) == 0 {
 			curID = ""
 			return
 		}
 		joined := strings.Join(block, "\n")
+		key := strings.TrimRight(joined, "\n")
 		switch {
 		case curID == "":
 			out = append(out, joined)
-		case seen[curID]:
-			p := "[" + curID + " " + dedupPlaceholder + "]"
-			out = append(out, p)
-			blocks++
-			saved += len([]rune(joined)) - len([]rune(p))
+		case seen[key]:
+			p := "[" + curID + " " + dedupPlaceholder + "]" + joined[len(key):]
+			if utf8.RuneCountInString(joined) > utf8.RuneCountInString(p) {
+				out = append(out, p)
+				blocks++
+			} else {
+				out = append(out, joined)
+			}
 		default:
-			seen[curID] = true
+			seen[key] = true
 			out = append(out, joined)
 		}
 		block = nil
@@ -426,24 +450,33 @@ func dedupeTextWithSeen(text string, seen map[string]bool) (string, int, int) {
 		block = append(block, ln)
 	}
 	flush()
-	return strings.Join(out, "\n"), blocks, saved
+	if blocks == 0 {
+		return text, 0, 0
+	}
+	result := strings.Join(out, "\n")
+	return result, blocks, utf8.RuneCountInString(text) - utf8.RuneCountInString(result)
 }
 
 // dedupeRequestBody applies discussion dedup to a raw request body before
 // forwarding, logging [DEDUP] only when duplicates were actually collapsed
 // (keeps steady-state logs quiet). Returns the (possibly rewritten) body.
-func dedupeRequestBody(rawBody []byte, agent string) []byte {
-	// A/B 开关（8/17 实验）：AIPMC_DEDUP=1 启用，默认关闭（生产回退）。
-	// 回退背景：去重改写变更与 cache 命中率波动共变，先用受控实验裁决后决定是否恢复。
-	if os.Getenv("AIPMC_DEDUP") != "1" {
-		return rawBody
+func dedupeRequestBody(rawBody []byte, agent string) ([]byte, dedupStats) {
+	stats := dedupStats{Enabled: dedupSwitchState() == "on"}
+	if !stats.Enabled {
+		return rawBody, stats
 	}
 	db, blocks, saved := DedupeDiscussionContent(rawBody, agent)
-	if blocks == 0 {
-		return rawBody
+	if blocks > 0 {
+		stats.Blocks, stats.Chars = blocks, saved
+		u.LogShared("DEDUP", "%s", dedupSummary(agent, blocks, saved))
 	}
-	u.LogShared("DEDUP", "%s", dedupSummary(agent, blocks, saved))
-	return db
+	return db, stats
+}
+
+type dedupStats struct {
+	Enabled bool `json:"enabled"`
+	Blocks  int  `json:"blocks"`
+	Chars   int  `json:"chars"`
 }
 
 // dedupSummary formats the [DEDUP] observability log line.
@@ -453,7 +486,7 @@ func dedupSummary(agent string, blocks, saved int) string {
 
 // dedupSwitchState 返回 AIPMC_DEDUP 开关状态，用于 BOOT 日志核验。
 func dedupSwitchState() string {
-	if os.Getenv("AIPMC_DEDUP") == "1" {
+	if os.Getenv("AIPMC_DEDUP") != "0" {
 		return "on"
 	}
 	return "off"

@@ -705,7 +705,7 @@ func (s *mcpServer) registerTools() {
 				"last_n":       map[string]string{"type": "integer", "description": "最近 N 条。默认 15。快速浏览用 5，深入阅读用 30（与 since / cursor 可组合）"},
 				"since":        map[string]string{"type": "string", "description": "可选: ISO 时间下限 (例 2026-06-15T21:48:00)"},
 				"id":           map[string]string{"type": "string", "description": "可选: 按消息 ID 展开单条全文（B7）。预览输出中被截断的长消息会标注 [已截断 全文 N 字，展开: aipm_read_discussions id=disc-xxx]——把 disc-xxx 传入本参数即可只拉该条全文，无需 full=true 拉整个 session。"},
-				"cursor":       map[string]string{"type": "string", "description": "可选: 从上次返回的 related_context.cursor 之后按时间依次读取，每页最多 last_n 条"},
+				"cursor":       map[string]string{"type": "string", "description": "可选: 保持筛选条件，用上次文本头部的 cursor 仅获取新增讨论，按时间依次读取，每页最多 last_n 条"},
 				"full":         map[string]string{"type": "boolean", "description": "true=全文（互读讨论必设），false=预览约 200 字（默认）"},
 				"project_path": map[string]string{"type": "string", "description": "可选: 目标项目路径，不传则读当前项目。例: /Users/dazsec/projects/EncryptDrive"},
 			},
@@ -723,7 +723,7 @@ func (s *mcpServer) registerTools() {
 				"session_id":   map[string]string{"type": "string", "description": "可选: 只看某个具体 session（区分同名 agent 进程）。session_id 可从 aipm_list_sessions 获取。"},
 				"type":         map[string]string{"type": "string", "description": "可选: 按消息类型过滤 (user / assistant / tool)"},
 				"last_n":       map[string]string{"type": "integer", "description": "可选: 返回最近 N 条记录（与 query 二选一，优先使用 last_n）"},
-				"cursor":       map[string]string{"type": "string", "description": "可选: 从上次返回的 related_context.cursor 之后按时间依次读取（仅 last_n 模式生效）"},
+				"cursor":       map[string]string{"type": "string", "description": "可选: 保持筛选条件，用上次文本头部的 cursor 仅获取新增讨论，按时间依次读取（仅 last_n 模式生效）"},
 				"mode":         map[string]string{"type": "string", "description": "可选: 'matches' (默认，匹配消息预览约200字)；'full_session' (展开 session 全部消息且全文不截断)"},
 				"since":        map[string]string{"type": "string", "description": "可选: ISO 时间下限 (例 2026-07-01T00:00:00)。keyword 搜索默认近 30 天窗口（M4 时间窗原则，Claude review 8/17）；要搜更早内容请显式传 since（如 2026-01-01T00:00:00 表示全历史）。"},
 				"limit":        map[string]string{"type": "integer", "description": "结果数量，默认 10。full_session 模式下为 session 数量上限（≤5）"},
@@ -2394,6 +2394,13 @@ func (s *mcpServer) handleReadDiscussions(args map[string]interface{}) mcpToolRe
 	if since != "" {
 		header.WriteString(fmt.Sprintf(" [since=%s]", since))
 	}
+	nextCursor := discussion.CursorFromResults(rows)
+	if nextCursor == "" {
+		nextCursor = cursor
+	}
+	if discID == "" && nextCursor != "" {
+		fmt.Fprintf(&header, " [下次增量 cursor=%s]", nextCursor)
+	}
 	header.WriteString("\n\n")
 
 	text := header.String() + discussion.FormatResults(rows, full)
@@ -2416,10 +2423,6 @@ func (s *mcpServer) handleReadDiscussions(args map[string]interface{}) mcpToolRe
 		reflection = "已返回全文。若只看某个 Agent，加 source=\"cursor\" 或 source=\"claude-code\" 等。"
 	}
 
-	nextCursor := discussion.CursorFromResults(rows)
-	if nextCursor == "" {
-		nextCursor = cursor
-	}
 	return mcpToolResult{
 		Content:        []mcpContent{{Type: "text", Text: text}},
 		RelatedContext: map[string]interface{}{"results": rows, "count": len(rows), "full": full, "cursor": nextCursor, "related_entities": relatedEntities, "related_entities_status": relatedStatus},
@@ -2538,6 +2541,9 @@ func (s *mcpServer) handleSearchDiscussions(args map[string]interface{}) mcpTool
 	if mode == "full_session" {
 		b.WriteString(" [完整 session 模式]")
 	}
+	if lastN > 0 && mode != "full_session" && nextCursor != "" {
+		fmt.Fprintf(&b, " [下次增量 cursor=%s]", nextCursor)
+	}
 	b.WriteString(fmt.Sprintf(": %d 条结果 (共 %d 条)\n", len(results), total))
 
 	// Group by session for full_session mode display
@@ -2556,7 +2562,11 @@ func (s *mcpServer) handleSearchDiscussions(args map[string]interface{}) mcpTool
 			} else {
 				content = discussion.PreviewContent(content, discussion.PreviewRunes)
 			}
-			b.WriteString(fmt.Sprintf("\n- [%s][%s] %s  %s", role, src, u.Str(r["created_at"]), content))
+			if lastN > 0 {
+				fmt.Fprintf(&b, "\n%s [%s][%s] %s  %s", u.Str(r["id"]), role, src, u.Str(r["created_at"]), content)
+			} else {
+				b.WriteString(fmt.Sprintf("\n- [%s][%s] %s  %s", role, src, u.Str(r["created_at"]), content))
+			}
 		}
 	}
 

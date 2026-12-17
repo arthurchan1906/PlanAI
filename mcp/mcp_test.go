@@ -50,6 +50,9 @@ func TestDiscussionCursorContinuesThroughBacklog(t *testing.T) {
 					got = append(got, row["id"].(string))
 				}
 				cursor = ctx["cursor"].(string)
+				if !strings.Contains(r.Content[0].Text, "cursor="+cursor) {
+					t.Fatalf("missing visible cursor: %s", r.Content[0].Text)
+				}
 			}
 			if !slices.Equal(got, ids[1:]) || cursor != ids[len(ids)-1] {
 				t.Fatalf("got pages %v and cursor %q, want %v and final ID", got, cursor, ids[1:])

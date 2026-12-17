@@ -3,6 +3,7 @@ package proxy
 import (
 	"bytes"
 	"encoding/json"
+	"net/http/httptest"
 	"strings"
 	"testing"
 )
@@ -258,7 +259,7 @@ func TestDedupeCodexMCPWrapper(t *testing.T) {
 }
 
 func TestDedupeRequestBodySwitch(t *testing.T) {
-	// A/B 开关：AIPMC_DEDUP != "1" 时必须原样透传（生产回退默认关闭）。
+	// AIPMC_DEDUP=0 关闭。
 	wrapped := func() string {
 		mcpJSON, _ := json.Marshal([]map[string]string{{"type": "text", "text": "讨论记录: 2 条\n\n" + blockA + blockB}})
 		return "Wall time: 0.0039 seconds\nOutput:\n" + string(mcpJSON)
@@ -273,18 +274,69 @@ func TestDedupeRequestBodySwitch(t *testing.T) {
 	body, _ := json.Marshal(payload)
 
 	t.Setenv("AIPMC_DEDUP", "0")
-	if out := dedupeRequestBody(body, "codex"); !bytes.Equal(out, body) {
+	if out, _ := dedupeRequestBody(body, "codex"); !bytes.Equal(out, body) {
 		t.Fatal("AIPMC_DEDUP=0: body must pass through unchanged")
 	}
 	t.Setenv("AIPMC_DEDUP", "")
-	if out := dedupeRequestBody(body, "codex"); !bytes.Equal(out, body) {
-		t.Fatal("AIPMC_DEDUP unset: body must pass through unchanged (default off)")
+	if out, stats := dedupeRequestBody(body, "codex"); bytes.Equal(out, body) || !stats.Enabled || stats.Blocks != 2 || stats.Chars <= 0 {
+		t.Fatal("default should collapse identical tool output and record savings")
 	}
 	t.Setenv("AIPMC_DEDUP", "1")
-	if out := dedupeRequestBody(body, "codex"); bytes.Equal(out, body) {
+	if out, _ := dedupeRequestBody(body, "codex"); bytes.Equal(out, body) {
 		t.Fatal("AIPMC_DEDUP=1: dedup must run and rewrite the body")
 	}
 	if dedupSwitchState() != "on" {
 		t.Fatalf("dedupSwitchState with AIPMC_DEDUP=1 = %q, want on", dedupSwitchState())
+	}
+}
+
+func TestDiscussionDedupKeepsChangesAndUserText(t *testing.T) {
+	preview := "讨论记录: 1 条\n\n" + blockA
+	full := strings.Replace(preview, "第一段讨论内容", "第一段讨论内容及更多细节", 1)
+	single := strings.Replace(full, "1 条", "1 条 [id=disc-20260817-130000-abcdef 单条全文]", 1)
+	var msgs []map[string]string
+	for _, s := range []string{preview, full, full, single} {
+		msgs = append(msgs, map[string]string{"role": "tool", "content": s})
+	}
+	msgs = append(msgs, map[string]string{"role": "user", "content": full})
+	body, _ := json.Marshal(map[string]any{"messages": msgs})
+	out, n, saved := DedupeDiscussionContent(body, "opencode")
+	if json.Unmarshal(out, &struct{ Messages *[]map[string]string }{&msgs}) != nil || n != 1 || saved <= 0 || msgs[0]["content"] != preview || msgs[1]["content"] != full || msgs[3]["content"] != single || msgs[4]["content"] != full || !strings.Contains(msgs[2]["content"], dedupPlaceholder) {
+		t.Fatalf("%d %s", n, out)
+	}
+}
+
+func TestDedupCaptureSummaryAndDetail(t *testing.T) {
+	t.Setenv("AIPMC_CAPTURE_DIR", "")
+	t.Setenv("AIPMC_DEDUP", "1")
+	original := "讨论记录: 2 条\n\n" + blockA + blockA
+	body, _ := json.Marshal(map[string]any{"messages": []any{map[string]string{"role": "tool", "content": original}}})
+	body = bytes.ReplaceAll(body, []byte("讨论记录"), []byte(`\u8ba8\u8bba\u8bb0\u5f55`))
+	rewritten, stats := dedupeRequestBody(body, "opencode")
+	if stats.Blocks != 1 || stats.Chars <= 0 {
+		t.Fatal(stats)
+	}
+	captureMu.Lock()
+	old := captureLog
+	captureLog = nil
+	captureMu.Unlock()
+	defer func() { captureMu.Lock(); captureLog = old; captureMu.Unlock() }()
+	id := startCapture("opencode", "POST", "/v1/chat/completions", "model", rewritten, nil, nil, stats)
+	for _, path := range []string{"/__proxy/capture", "/__proxy/capture?id=" + id} {
+		rec := httptest.NewRecorder()
+		handleCaptureList(rec, httptest.NewRequest("GET", path, nil))
+		var got struct {
+			Captures []captureEntry
+			Dedup    dedupStats
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+			t.Fatal(err)
+		}
+		if len(got.Captures) == 1 {
+			got.Dedup = got.Captures[0].Dedup
+		}
+		if got.Dedup != stats {
+			t.Fatalf("%s: %+v", path, got)
+		}
 	}
 }

@@ -23,16 +23,17 @@ import (
 // captureEntry holds a single captured proxy exchange (request + response).
 // Data lives only in memory; never persisted to database.
 type captureEntry struct {
-	ID       string `json:"id"`
-	Time     string `json:"time"`
-	Agent    string `json:"agent"`
-	Method   string `json:"method"`
-	Path     string `json:"path"`
-	Model    string `json:"model"`
-	Status   int    `json:"status"`
-	Duration string `json:"duration"`
-	ReqSize  int    `json:"req_size"`
-	RespSize int    `json:"resp_size"`
+	Dedup    dedupStats `json:"dedup"`
+	ID       string     `json:"id"`
+	Time     string     `json:"time"`
+	Agent    string     `json:"agent"`
+	Method   string     `json:"method"`
+	Path     string     `json:"path"`
+	Model    string     `json:"model"`
+	Status   int        `json:"status"`
+	Duration string     `json:"duration"`
+	ReqSize  int        `json:"req_size"`
+	RespSize int        `json:"resp_size"`
 
 	// Full request
 	ReqHeaders map[string]string `json:"req_headers"`
@@ -61,7 +62,7 @@ var (
 
 // startCapture begins a new capture entry, returning its ID.
 // Call finishCapture when the response completes.
-func startCapture(agent, method, path, model string, reqBody []byte, reqHeaders map[string]string, unifiedReq *UnifiedReq) string {
+func startCapture(agent, method, path, model string, reqBody []byte, reqHeaders map[string]string, unifiedReq *UnifiedReq, stats dedupStats) string {
 	captureMu.Lock()
 	defer captureMu.Unlock()
 
@@ -75,6 +76,7 @@ func startCapture(agent, method, path, model string, reqBody []byte, reqHeaders 
 	}
 
 	entry := captureEntry{
+		Dedup:      stats,
 		ID:         id,
 		Time:       time.Now().Format("15:04:05.000"),
 		Agent:      agent,
@@ -195,25 +197,27 @@ func handleCaptureList(w http.ResponseWriter, r *http.Request) {
 	}
 
 	type summary struct {
-		ID               string `json:"id"`
-		Time             string `json:"time"`
-		Agent            string `json:"agent"`
-		Method           string `json:"method"`
-		Path             string `json:"path"`
-		Model            string `json:"model"`
-		Status           int    `json:"status"`
-		Duration         string `json:"duration"`
-		ReqSize          int    `json:"req_size"`
-		RespSize         int    `json:"resp_size"`
-		PromptTokens     int    `json:"prompt_tokens"`
-		CompletionTokens int    `json:"completion_tokens"`
-		CacheReported    bool   `json:"cache_reported"`
-		CacheHitTokens   int    `json:"cache_hit_tokens"`
+		Dedup            dedupStats `json:"dedup"`
+		ID               string     `json:"id"`
+		Time             string     `json:"time"`
+		Agent            string     `json:"agent"`
+		Method           string     `json:"method"`
+		Path             string     `json:"path"`
+		Model            string     `json:"model"`
+		Status           int        `json:"status"`
+		Duration         string     `json:"duration"`
+		ReqSize          int        `json:"req_size"`
+		RespSize         int        `json:"resp_size"`
+		PromptTokens     int        `json:"prompt_tokens"`
+		CompletionTokens int        `json:"completion_tokens"`
+		CacheReported    bool       `json:"cache_reported"`
+		CacheHitTokens   int        `json:"cache_hit_tokens"`
 	}
 	var list []summary
 	for _, e := range entries[start:end] {
 		list = append(list, summary{
-			ID: e.ID, Time: e.Time, Agent: e.Agent, Method: e.Method,
+			Dedup: e.Dedup,
+			ID:    e.ID, Time: e.Time, Agent: e.Agent, Method: e.Method,
 			Path: e.Path, Model: e.Model, Status: e.Status,
 			Duration: e.Duration, ReqSize: e.ReqSize, RespSize: e.RespSize,
 			PromptTokens: e.PromptTokens, CompletionTokens: e.CompletionTokens,
@@ -224,11 +228,12 @@ func handleCaptureList(w http.ResponseWriter, r *http.Request) {
 		list = []summary{}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"captures":    list,
-		"total":       total,
-		"page":        page,
-		"per_page":    perPage,
-		"total_pages": totalPages,
+		"captures":      list,
+		"dedup_enabled": dedupSwitchState() == "on",
+		"total":         total,
+		"page":          page,
+		"per_page":      perPage,
+		"total_pages":   totalPages,
 	})
 }
 
@@ -403,7 +408,7 @@ pre{background:#0d1117;border:1px solid #30363d;border-radius:4px;padding:12px;f
 <p style="font-size:12px;color:#a4b1bf;margin-bottom:8px">最近 200 条请求 · 仅按上报缓存数据的输入 Token 加权</p>
 <div id="cache-summary"></div>
 <table><thead><tr>
-  <th>Time</th><th>Agent</th><th>Method</th><th>Model</th><th>St</th><th class="size">输入 / 输出</th><th class="size">命中 Token</th><th class="size">缓存命中率</th><th class="size">Req</th><th class="size">Resp</th><th></th>
+  <th>Time</th><th>Agent</th><th>Method</th><th>Model</th><th>St</th><th class="size">输入 / 输出</th><th class="size">命中 Token</th><th class="size">缓存命中率</th><th class="size">去重条数</th><th class="size">Req</th><th class="size">Resp</th><th></th>
 </tr></thead><tbody id="list"></tbody></table>
 <div id="pager" style="display:flex;align-items:center;gap:6px;margin-top:10px;font-size:12px;color:#8b949e"></div>
 <div id="mask" onclick="closeDrawer()"></div>
@@ -433,7 +438,10 @@ function reported(c){return c.prompt_tokens>0 && (c.cache_reported===true || c.c
 function rate(hit,total){return total>0?(100*hit/total).toFixed(2)+'%':'未上报'}
 function cacheRate(c){return reported(c)?rate(c.cache_hit_tokens,c.prompt_tokens):c.status===0?'进行中':c.prompt_tokens>0?'未上报':'—'}
 function counter(n){return n.toLocaleString('en-US')}
-function renderCache(rows){
+function savings(d){
+  return counter(d.chars)+' 字符 · 约 '+counter(Math.round(d.chars/2))+' Token';
+}
+function renderCache(rows,enabled){
   const root=document.getElementById('cache-summary');
   root.replaceChildren();
   for(const agent of ['全部','Claude','Codex']){
@@ -451,15 +459,29 @@ function renderCache(rows){
     card.append(value,detail);
     root.append(card);
   }
+  const totals={blocks:0,chars:0};
+  for(const row of rows){
+    if(row.dedup){totals.blocks+=row.dedup.blocks;totals.chars+=row.dedup.chars}
+  }
+  const card=document.createElement('div');
+  card.className='cache-card';
+  card.title='按当前列表逐请求累计，同一历史可能重复计入。按每 2 个字符约 1 Token 粗估。';
+  card.textContent='讨论去重 · '+rows.length+' 次请求';
+  const value=document.createElement('strong');
+  value.textContent=enabled?counter(totals.blocks)+' 条':'已关闭';
+  const detail=document.createElement('small');
+  detail.textContent=enabled?'节省 '+savings(totals):'AIPMC_DEDUP=0';
+  card.append(value,detail);
+  root.append(card);
 }
 function tf(s){if(!s)return '(empty)';try{return JSON.stringify(JSON.parse(s),null,2)}catch(e){return s}}
 async function loadList(){
   const r=await fetch('/__proxy/capture?per_page=200',{cache:'no-store'});
   const d=await r.json();
   const rows=d.captures||[];
-  renderCache(rows);
+  renderCache(rows,d.dedup_enabled);
   document.getElementById('list').innerHTML=rows.map(c=>
-    '<tr><td>'+c.time+'</td><td class="'+ac(c.agent)+'">'+c.agent+'</td><td>'+c.method+'</td><td>'+c.model+'</td><td class="'+sc(c.status)+'">'+c.status+'</td><td class="size">'+(c.prompt_tokens||c.completion_tokens?counter(c.prompt_tokens)+' / '+counter(c.completion_tokens):'—')+'</td><td class="size">'+(reported(c)?counter(c.cache_hit_tokens):'—')+'</td><td class="size hit">'+cacheRate(c)+'</td><td class="size">'+fs(c.req_size)+'</td><td class="size">'+fs(c.resp_size)+'</td><td><button class="btn" onclick="loadDetail(\''+c.id+'\')">View</button></td></tr>'
+    '<tr><td>'+c.time+'</td><td class="'+ac(c.agent)+'">'+c.agent+'</td><td>'+c.method+'</td><td>'+c.model+'</td><td class="'+sc(c.status)+'">'+c.status+'</td><td class="size">'+(c.prompt_tokens||c.completion_tokens?counter(c.prompt_tokens)+' / '+counter(c.completion_tokens):'—')+'</td><td class="size">'+(reported(c)?counter(c.cache_hit_tokens):'—')+'</td><td class="size hit">'+cacheRate(c)+'</td><td class="size">'+(c.dedup?.enabled?counter(c.dedup.blocks):'—')+'</td><td class="size">'+fs(c.req_size)+'</td><td class="size">'+fs(c.resp_size)+'</td><td><button class="btn" onclick="loadDetail(\''+c.id+'\')">View</button></td></tr>'
   ).join('');
 }
 async function loadDetail(id){
@@ -469,6 +491,7 @@ async function loadDetail(id){
   document.getElementById('dmeta').innerHTML='<span>'+c.agent+'</span><span>'+c.time+'</span><span>Model: '+c.model+'</span><span>'+c.duration+'</span><span>Status: '+c.status+'</span>';
   const stat=document.createElement('span');
   stat.textContent='缓存命中率 '+cacheRate(c)+(reported(c)?' · 命中 '+counter(c.cache_hit_tokens)+' · 未命中 '+counter(c.prompt_tokens-c.cache_hit_tokens):'');
+  if(c.dedup?.enabled)stat.textContent+=' · 讨论去重 '+counter(c.dedup.blocks)+' 条 · 节省 '+savings(c.dedup);
   document.getElementById('dmeta').append(stat);
   document.querySelector('#preq pre').textContent=tf(c.req_body);
   document.querySelector('#punified pre').textContent=tf(c.req_unified||'(not captured)');

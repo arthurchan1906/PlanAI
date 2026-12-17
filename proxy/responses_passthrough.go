@@ -56,9 +56,9 @@ func handleResponsesPassthrough(w http.ResponseWriter, r *http.Request, block st
 		body = injectCodex(body, block)
 	}
 	agent := "codex"
-	body = dedupeRequestBody(body, agent)
+	body, stats := dedupeRequestBody(body, agent)
 	sessionID := extractSessionID(body, r.Header)
-	capID := startCapture(agent, r.Method, r.URL.Path, effectiveModelName, desktopCaptureBody(body), copyHeaders(r), nil)
+	capID := startCapture(agent, r.Method, r.URL.Path, effectiveModelName, desktopCaptureBody(body), copyHeaders(r), nil, stats)
 	startTime := time.Now()
 
 	targetURL := loadCfg().upstreamURL + "/responses"
@@ -139,7 +139,6 @@ func isStreamingResponses(body []byte) bool {
 
 // handleResponsesPassthroughStream 字节级 SSE 透传 streaming 响应。
 func handleResponsesPassthroughStream(w http.ResponseWriter, r *http.Request, body []byte, targetURL, apiKey, capID string, model string, startTime time.Time, agent string, aliases codexToolAliases) {
-	body = dedupeRequestBody(body, agent)
 	sessionID := extractSessionID(body, r.Header)
 	proxyReq, err := http.NewRequest(r.Method, targetURL, bytes.NewReader(body))
 	if err != nil {
