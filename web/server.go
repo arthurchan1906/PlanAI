@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io/fs"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 )
@@ -42,7 +44,7 @@ func (s *Server) Listen() error {
 	apiMux := http.NewServeMux()
 
 	apiMux.HandleFunc("/pmai/", func(w http.ResponseWriter, r *http.Request) {
-		CORS(w)
+		CORSFor(w, r)
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(204)
 			return
@@ -60,7 +62,7 @@ func (s *Server) Listen() error {
 
 	wrapper := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/pmai/") || r.URL.Path == "/health" {
-			CORS(w)
+			CORSFor(w, r)
 			if r.Method == http.MethodOptions {
 				w.WriteHeader(204)
 				return
@@ -71,7 +73,7 @@ func (s *Server) Listen() error {
 
 		// Forward /__proxy/* requests to the proxy handler
 		if proxyHandler != nil && strings.HasPrefix(r.URL.Path, "/__proxy/") {
-			CORS(w)
+			CORSFor(w, r)
 			if r.Method == http.MethodOptions {
 				w.WriteHeader(204)
 				return
@@ -128,16 +130,39 @@ func (s *Server) Listen() error {
 
 // ── HTTP helpers ──────────────────────────────────────────────────────
 
-// CORS sets CORS headers on the response.
-func CORS(w http.ResponseWriter) {
-	w.Header().Set("Access-Control-Allow-Origin", "*")
+// CORSFor sets CORS headers on the response for loopback origins only. Local
+// tooling (vite dev server, localhost ports) can call the API cross-origin, but
+// arbitrary websites must not be able to read/write the local project data —
+// especially now that X-AIPM-Project can select any registered project.
+func CORSFor(w http.ResponseWriter, r *http.Request) {
+	if r != nil {
+		if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" && isLoopbackOrigin(origin) {
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Add("Vary", "Origin")
+		}
+	}
 	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
-	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
+	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-AIPM-Project")
+}
+
+func isLoopbackOrigin(origin string) bool {
+	u, err := url.Parse(origin)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return false
+	}
+	host := u.Hostname()
+	if host == "" {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // SendJSON writes v as a JSON response.
 func SendJSON(w http.ResponseWriter, v any) {
-	CORS(w)
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(v)
 }

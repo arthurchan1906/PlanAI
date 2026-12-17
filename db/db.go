@@ -1093,42 +1093,133 @@ func LoadProjects() map[string]ProjectEntry {
 	return projects
 }
 
-// LoadCleanProjects reads the registry and removes entries whose paths no longer
-// exist on disk. Returns projects sorted by last_opened_at descending.
-func LoadCleanProjects() []ProjectEntry {
-	raw := LoadProjects()
-	dirty := false
-	for path := range raw {
-		if _, err := os.Stat(path); os.IsNotExist(err) {
-			delete(raw, path)
-			dirty = true
-		}
+// withProjectsLock serialises read-modify-write of the shared project registry
+// across processes (primary serve + auto-spawned project workers) using an
+// OS-level advisory file lock (flock on Unix, LockFileEx on Windows). The lock
+// is released automatically if a process crashes, and waiting blocks instead
+// of timing out on a leftover lock file.
+func withProjectsLock(fn func() error) error {
+	path := projectsPath()
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		return err
 	}
-	// Convert to slice and sort by last_opened_at descending
+	lock, err := acquireRegistryLock(path + ".lock")
+	if err != nil {
+		return err
+	}
+	defer lock.release()
+	return fn()
+}
+
+// writeProjectsFile replaces projects.json atomically so readers never observe
+// a partially written registry.
+func writeProjectsFile(projects map[string]ProjectEntry) error {
+	path := projectsPath()
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, "projects-*.json.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(u.MustMarshal(projects)); err != nil {
+		tmp.Close()
+		os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpName)
+		return err
+	}
+	if err := os.Chmod(tmpName, 0644); err != nil {
+		os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		os.Remove(tmpName)
+		return err
+	}
+	return nil
+}
+
+func sortedProjects(raw map[string]ProjectEntry, dropMissing bool) []ProjectEntry {
 	list := make([]ProjectEntry, 0, len(raw))
-	for _, e := range raw {
+	for path, e := range raw {
+		if dropMissing {
+			if _, err := os.Stat(path); os.IsNotExist(err) {
+				continue
+			}
+		}
 		list = append(list, e)
 	}
 	sort.Slice(list, func(i, j int) bool {
 		return list[i].LastOpenedAt > list[j].LastOpenedAt
 	})
-	if dirty {
-		m := map[string]ProjectEntry{}
-		for _, e := range list {
-			m[e.Path] = e
+	return list
+}
+
+// LoadCleanProjects reads the registry and removes entries whose paths no longer
+// exist on disk. Returns projects sorted by last_opened_at descending.
+// If the registry lock is unavailable (unexpected filesystem error), it falls
+// back to a read-only view instead of returning an empty list — callers like
+// the web project switcher must not mistake an I/O problem for an empty
+// registry.
+func LoadCleanProjects() []ProjectEntry {
+	var list []ProjectEntry
+	err := withProjectsLock(func() error {
+		raw := LoadProjects()
+		dirty := false
+		for path := range raw {
+			if _, err := os.Stat(path); os.IsNotExist(err) {
+				delete(raw, path)
+				dirty = true
+			}
 		}
-		path := projectsPath()
-		os.MkdirAll(filepath.Dir(path), 0755)
-		os.WriteFile(path, u.MustMarshal(m), 0644)
+		list = sortedProjects(raw, false)
+		if dirty {
+			m := map[string]ProjectEntry{}
+			for _, e := range list {
+				m[e.Path] = e
+			}
+			if err := writeProjectsFile(m); err != nil {
+				u.LogShared("PROJECTS", "clean write err=%v", err)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		u.LogShared("PROJECTS", "registry lock err=%v; read-only fallback", err)
+		list = sortedProjects(LoadProjects(), true)
+	}
+	if list == nil {
+		list = []ProjectEntry{}
 	}
 	return list
 }
 
-// SaveProject registers a project in ~/.aipmc/projects.json.
+// SaveProject registers a project in ~/.aipmc/projects.json. Fields left empty
+// on a partial update (notably LastOpenedAt from api/config.go) preserve the
+// existing entry's values instead of wiping them.
 func SaveProject(entry ProjectEntry) error {
-	projects := LoadProjects()
-	projects[entry.Path] = entry
-	path := projectsPath()
-	os.MkdirAll(filepath.Dir(path), 0755)
-	return os.WriteFile(path, u.MustMarshal(projects), 0644)
+	return withProjectsLock(func() error {
+		projects := LoadProjects()
+		if prev, ok := projects[entry.Path]; ok {
+			if entry.Name == "" {
+				entry.Name = prev.Name
+			}
+			if entry.WebPort == 0 {
+				entry.WebPort = prev.WebPort
+			}
+			if entry.ProxyPort == 0 {
+				entry.ProxyPort = prev.ProxyPort
+			}
+			if entry.LastOpenedAt == "" {
+				entry.LastOpenedAt = prev.LastOpenedAt
+			}
+		}
+		projects[entry.Path] = entry
+		return writeProjectsFile(projects)
+	})
 }

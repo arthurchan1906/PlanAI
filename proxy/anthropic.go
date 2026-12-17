@@ -258,6 +258,11 @@ func convertAnthropicMessage(am AnthropicMessage) []OpenAIMessage {
 			for _, tr := range toolResults {
 				out = append(out, OpenAIMessage{Role: "tool", ToolCallID: tr.ID, Content: tr.Content})
 			}
+			// Claude may append the next user turn after tool results in
+			// the same content array. Preserve it after all tool replies.
+			if len(texts) > 0 && role == "user" {
+				out = append(out, OpenAIMessage{Role: role, Content: strings.Join(texts, "\n")})
+			}
 		} else if len(texts) > 0 {
 			out = append(out, OpenAIMessage{Role: role, Content: strings.Join(texts, "")})
 		}

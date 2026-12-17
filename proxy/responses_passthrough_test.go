@@ -86,6 +86,11 @@ func TestResponsesPassthroughForwardsNativeBody(t *testing.T) {
 	}
 }
 
+func extractResponsesStreamUsage(body string) (int, int, int, int) {
+	v := nativeUsage(body, false)
+	return v.PromptTokens, v.CompletionTokens, v.CacheHitTokens, v.CacheCreationTokens
+}
+
 // TestExtractResponsesStreamUsage 验证从上游 Responses SSE 解析 token 用量。
 // 8/12 起 DeepSeek Responses 返回 input_tokens_details.cached_tokens——
 // 此前按「无 cache 字段」固化断言，导致缓存命中恒 0（E3 cache_hit_rate 失真）。

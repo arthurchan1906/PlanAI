@@ -56,10 +56,11 @@ type UnifiedToolCall struct {
 
 // UnifiedUsage carries token counts including cache.
 type UnifiedUsage struct {
-	PromptTokens      int
-	CompletionTokens  int
-	TotalTokens       int
-	CacheHitTokens    int // prompt_cache_hit_tokens (OpenAI) or cache_read_input_tokens (Anthropic)
+	CacheReported       bool
+	PromptTokens        int
+	CompletionTokens    int
+	TotalTokens         int
+	CacheHitTokens      int // prompt_cache_hit_tokens (OpenAI) or cache_read_input_tokens (Anthropic)
 	CacheCreationTokens int // cache_creation_input_tokens (Anthropic)
 }
 
@@ -72,11 +73,11 @@ type StreamEventType int
 
 const (
 	StreamThinking      StreamEventType = iota // reasoning_content / reasoning delta
-	StreamText                                // content text delta
-	StreamToolCallStart                       // first chunk of a new tool call (has id + name)
-	StreamToolCallDelta                       // subsequent tool call arguments fragment
-	StreamDone                                // [DONE] signal with finish_reason and usage
-	StreamError                               // upstream or parse error
+	StreamText                                 // content text delta
+	StreamToolCallStart                        // first chunk of a new tool call (has id + name)
+	StreamToolCallDelta                        // subsequent tool call arguments fragment
+	StreamDone                                 // [DONE] signal with finish_reason and usage
+	StreamError                                // upstream or parse error
 )
 
 // UnifiedStreamEvent is a single event in the stream pipeline.
@@ -168,18 +169,18 @@ func parseUpstreamSSE(r io.Reader) <-chan UnifiedStreamEvent {
 		scanner.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
 
 		var (
-			modelName         string
+			modelName          string
 			latestFinishReason string
-			latestUsage       *UnifiedUsage
-			seenToolIndices   = map[int]bool{}
+			latestUsage        *UnifiedUsage
+			seenToolIndices    = map[int]bool{}
 		)
 
 		for scanner.Scan() {
 			line := scanner.Text()
-			if !strings.HasPrefix(line, "data: ") {
+			if !strings.HasPrefix(line, "data:") {
 				continue
 			}
-			data := strings.TrimPrefix(line, "data: ")
+			data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
 
 			if data == "[DONE]" {
 				// Emit final usage info if we tracked any
@@ -214,14 +215,11 @@ func parseUpstreamSSE(r io.Reader) <-chan UnifiedStreamEvent {
 
 			// Track usage (including cache)
 			if u, ok := raw["usage"].(map[string]any); ok {
-				pt, _ := u["prompt_tokens"].(float64)
-				ct, _ := u["completion_tokens"].(float64)
-				cht, _ := u["prompt_cache_hit_tokens"].(float64)
-				latestUsage = &UnifiedUsage{
-					PromptTokens:     int(pt),
-					CompletionTokens: int(ct),
-					TotalTokens:      int(pt) + int(ct),
-					CacheHitTokens:   int(cht),
+				b, _ := json.Marshal(u)
+				var usage OpenAIUsage
+				if json.Unmarshal(b, &usage) == nil {
+					v := usage.unifiedUsage()
+					latestUsage = &v
 				}
 			}
 

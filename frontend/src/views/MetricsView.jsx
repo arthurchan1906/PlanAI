@@ -91,7 +91,7 @@ export default function MetricsView() {
     out_tok: fmtTok(c.out_tok),
     avg_lat: c.avg_lat ? `${c.avg_lat.toFixed(1)}s` : "—",
     p95_lat: c.p95_lat ? `${c.p95_lat.toFixed(1)}s` : "—",
-    cache_hit_rate: fmtRate(c.cache_hit_rate),
+    cache_hit_rate: c.cache_reported_input_tokens === 0 ? "未上报" : fmtRate(c.cache_hit_rate),
     injected_rate: fmtRate(c.injected_rate),
   }));
 
@@ -147,7 +147,7 @@ export default function MetricsView() {
           style={{ marginTop: 8 }}
           type="info"
           showIcon
-          message={`cache_hit 字段覆盖率 ${(snap.notes?.cache_hit_coverage * 100).toFixed(1)}%（responses 路径缺口记录在 METRICS_SPEC 备注）`}
+          message={`cache_hit 字段覆盖率 ${(snap.notes?.cache_hit_coverage * 100).toFixed(1)}%（命中率仅统计已上报的请求）`}
         />
       </Card>
     </div>

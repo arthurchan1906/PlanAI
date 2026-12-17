@@ -61,6 +61,11 @@ func getLastUserText(body []byte, agent string) string {
 		if err != nil {
 			return ""
 		}
+		// A Claude tool-only continuation must not replay a command
+		// from an earlier user turn.
+		if agent == "claude" && (len(req.Messages) == 0 || req.Messages[len(req.Messages)-1].Role != "user") {
+			return ""
+		}
 		for i := len(req.Messages) - 1; i >= 0; i-- {
 			if req.Messages[i].Role == "user" {
 				return req.Messages[i].Content

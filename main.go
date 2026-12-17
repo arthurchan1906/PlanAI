@@ -12,9 +12,12 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"aipmc/ai"
@@ -25,6 +28,7 @@ import (
 	"aipmc/cli"
 	pmdb "aipmc/db"
 	"aipmc/eval"
+	"aipmc/gateway"
 	"aipmc/hook"
 	"aipmc/proxy"
 	"aipmc/search"
@@ -654,6 +658,8 @@ func main() {
 			os.Exit(1)
 		}
 		return
+	case "codex":
+		os.Exit(runCodex(os.Args[2:]))
 	case "agent":
 		if len(os.Args) < 3 {
 			fmt.Println("Usage: aipmc agent <claude|gemini|codex>")
@@ -770,21 +776,76 @@ func main() {
 	}
 }
 
-func serveCommand() int {
-	projectFlag := ""
-	for i := 2; i < len(os.Args); i++ {
-		switch os.Args[i] {
+type serveOptions struct {
+	projectFlag string
+	webPort     int
+	worker      bool
+	profile     string
+}
+
+func parseServeOptions(args []string) (serveOptions, error) {
+	var o serveOptions
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
 		case "--project", "-p":
-			if i+1 < len(os.Args) {
-				projectFlag = os.Args[i+1]
+			if i+1 < len(args) {
+				o.projectFlag = args[i+1]
 				i++
 			}
 		case "--profile":
-			if i+1 < len(os.Args) {
-				os.Setenv("AIPMC_CREDENTIALS_PROFILE", os.Args[i+1])
+			if i+1 < len(args) {
+				o.profile = args[i+1]
 				i++
 			}
+		case "--web-port", "--port":
+			if i+1 >= len(args) {
+				return o, fmt.Errorf("%s 需要端口号", args[i])
+			}
+			p, err := strconv.Atoi(args[i+1])
+			if err != nil || p < 1 || p > 65535 {
+				return o, fmt.Errorf("无效端口号: %q", args[i+1])
+			}
+			o.webPort = p
+			i++
+		case "--worker":
+			o.worker = true
 		}
+	}
+	return o, nil
+}
+
+// nextFreePort returns the first port in [start, start+maxScan) that is not in
+// use, or 0 if none is available.
+func nextFreePort(start int, inUse func(int) bool, maxScan int) int {
+	for i := 0; i < maxScan; i++ {
+		p := start + i
+		if p <= 0 || p > 65535 {
+			break
+		}
+		if !inUse(p) {
+			return p
+		}
+	}
+	return 0
+}
+
+func serveCommand() int {
+	opts, err := parseServeOptions(os.Args[2:])
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "serve 参数错误: %v\n", err)
+		return 1
+	}
+	projectFlag := opts.projectFlag
+	if opts.profile != "" {
+		os.Setenv("AIPMC_CREDENTIALS_PROFILE", opts.profile)
+	}
+
+	// Auto-spawned worker: exit when the parent gateway closes our stdin pipe.
+	if opts.worker {
+		go func() {
+			_, _ = io.Copy(io.Discard, os.Stdin)
+			os.Exit(0)
+		}()
 	}
 
 	// Auto-unlock credentials if env vars present (for scripting / automation)
@@ -801,6 +862,9 @@ func serveCommand() int {
 	projectPath := resolveProjectPath(projectFlag, cwd)
 	if projectPath == "" {
 		return 1
+	}
+	if abs, err := filepath.Abs(projectPath); err == nil {
+		projectPath = abs
 	}
 	os.Chdir(projectPath)
 	projectName := filepath.Base(projectPath)
@@ -820,36 +884,50 @@ func serveCommand() int {
 		fmt.Printf("✓ 项目已初始化\n")
 	}
 
-	// Step 2: Determine web port — projects.json > .pmai/config.json > default
+	// Step 2: Determine web port — explicit flag > projects.json > .pmai/config.json > default
 	projects := pmdb.LoadProjects()
-	webPort := 0
-	if entry, ok := projects[projectPath]; ok && entry.WebPort > 0 {
-		webPort = entry.WebPort
-	}
+	webPort := opts.webPort
 	if webPort == 0 {
-		cfg := pmdb.LoadConfig()
-		webPort = cfg.WebPort
-	}
-	if webPort == 0 {
-		webPort = 8720
+		if entry, ok := projects[projectPath]; ok && entry.WebPort > 0 {
+			webPort = entry.WebPort
+		}
+		if webPort == 0 {
+			cfg := pmdb.LoadConfig()
+			webPort = cfg.WebPort
+		}
+		if webPort == 0 {
+			webPort = 8720
+		}
 	}
 
 	// Step 3: Check for existing serve instance
 	if isPortInUse(webPort) {
-		if project, ok := checkExistingInstance(webPort); ok {
-			if project == projectName {
-				fmt.Printf("✓ Web 已运行 → http://127.0.0.1:%d (项目: %s)\n", webPort, project)
+		if inst, ok := checkExistingInstanceAt(webPort); ok {
+			if sameProjectInstance(inst.Path, inst.Project, projectPath, projectName) {
+				fmt.Printf("✓ Web 已运行 → http://127.0.0.1:%d (项目: %s)\n", webPort, inst.Project)
 				return 0
 			}
-			fmt.Fprintf(os.Stderr, "端口 :%d 已被项目 %s 占用，请先停止该项目\n", webPort, project)
+			if opts.webPort > 0 {
+				fmt.Fprintf(os.Stderr, "端口 :%d 已被项目 %s 占用，请先停止该项目\n", webPort, inst.Label())
+				return 1
+			}
+			// Another registered aipmc project holds our preferred port: pick the
+			// next free one so multiple projects can run serve side by side.
+			next := nextFreePort(webPort+1, isPortInUse, 200)
+			if next == 0 {
+				fmt.Fprintf(os.Stderr, "端口 :%d 已被项目 %s 占用，且没有空闲端口可用\n", webPort, inst.Label())
+				return 1
+			}
+			fmt.Printf("→ 端口 :%d 已被项目 %s 占用，改用 :%d\n", webPort, inst.Label(), next)
+			webPort = next
+		} else {
+			if procName := portOwnerProcess(webPort); procName != "" {
+				fmt.Fprintf(os.Stderr, "端口 :%d 被进程 %s 占用\n", webPort, procName)
+			} else {
+				fmt.Fprintf(os.Stderr, "端口 :%d 被占用，如果是刚关闭的 aipmc 进程，等待几秒后重试\n", webPort)
+			}
 			return 1
 		}
-		if procName := portOwnerProcess(webPort); procName != "" {
-			fmt.Fprintf(os.Stderr, "端口 :%d 被进程 %s 占用\n", webPort, procName)
-		} else {
-			fmt.Fprintf(os.Stderr, "端口 :%d 被占用，如果是刚关闭的 aipmc 进程，等待几秒后重试\n", webPort)
-		}
-		return 1
 	}
 
 	// Step 3b: Refuse duplicate instance of the same project on a different port
@@ -859,7 +937,7 @@ func serveCommand() int {
 			continue
 		}
 		if isPortInUse(entry.WebPort) {
-			if project, ok := checkExistingInstance(entry.WebPort); ok && project == projectName {
+			if inst, ok := checkExistingInstanceAt(entry.WebPort); ok && sameProjectInstance(inst.Path, inst.Project, projectPath, projectName) {
 				fmt.Fprintf(os.Stderr, "项目 %s 已在 :%d 运行（http://127.0.0.1:%d），请先停止旧实例再启动，避免多实例并发写日志\n", projectName, entry.WebPort, entry.WebPort)
 				return 1
 			}
@@ -889,14 +967,18 @@ func serveCommand() int {
 		fmt.Printf("⚠ Proxy 未运行 — 运行 `aipmc proxy` 或在 Web UI 中启动\n")
 	}
 
-	// Step 5: Register/update project
-	pmdb.SaveProject(pmdb.ProjectEntry{
-		Path:         projectPath,
-		Name:         projectName,
-		WebPort:      webPort,
-		ProxyPort:    gcfg.ProxyPort,
-		LastOpenedAt: time.Now().UTC().Format(time.RFC3339),
-	})
+	// Step 5: Register/update project. Auto-spawned workers skip this: the
+	// gateway registers the new port only after the worker's /health is ready,
+	// so a failed startup cannot leave a wrong port in projects.json.
+	if !opts.worker {
+		pmdb.SaveProject(pmdb.ProjectEntry{
+			Path:         projectPath,
+			Name:         projectName,
+			WebPort:      webPort,
+			ProxyPort:    gcfg.ProxyPort,
+			LastOpenedAt: time.Now().UTC().Format(time.RFC3339),
+		})
+	}
 
 	// Step 6: Create web server
 	staticFS, err := fs.Sub(uiFS, "frontend/dist")
@@ -912,16 +994,31 @@ func serveCommand() int {
 		LogDir:       gcfg.ProxyLogDir,
 		AnthropicURL: gcfg.AnthropicURL,
 	})
-	srv := web.NewServer(staticFS, newAPIHandler(projectPath), "127.0.0.1", webPort, proxyHandler, projectName, projectPath)
+	gwManager := gateway.NewManager(gateway.ManagerConfig{SelfPath: projectPath})
+	apiHandler := gateway.NewHandler(projectPath, newAPIHandler(projectPath), gwManager)
+	srv := web.NewServer(staticFS, apiHandler, "127.0.0.1", webPort, proxyHandler, projectName, projectPath)
+	defer gwManager.Close()
+
+	// Stop auto-spawned project workers when this serve exits.
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		<-sigCh
+		gwManager.Close()
+		os.Exit(0)
+	}()
 
 	// Step 7: Start web server (blocking)
 	fmt.Printf("✓ Web 启动 :%d → http://127.0.0.1:%d\n", webPort, webPort)
-	fmt.Printf("✓ 项目 %s 已注册\n", projectName)
+	if !opts.worker {
+		fmt.Printf("✓ 项目 %s 已注册\n", projectName)
+	}
 	// Start background session review pipeline (B1→L2→L3 auto-run) across all registered projects.
 	// Each project's L2 summaries use that project's own AI model (its .pmai/config.json),
 	// not the serve instance's home model — so a local model configured for one project
-	// no longer gets used to summarize every project.
-	if application.AI() != nil {
+	// no longer gets used to summarize every project. Auto-spawned workers skip this
+	// to avoid duplicating the primary serve's pipeline across the same projects.
+	if !opts.worker && application.AI() != nil {
 		var otherProjects []string
 		for p := range pmdb.LoadProjects() {
 			if p != projectPath {
@@ -998,23 +1095,60 @@ func isPortInUse(port int) bool {
 	return true
 }
 
-func checkExistingInstance(port int) (project string, ok bool) {
+type existingInstance struct {
+	Project string
+	Path    string
+}
+
+func (e existingInstance) Label() string {
+	if e.Path != "" {
+		return fmt.Sprintf("%s [%s]", e.Project, e.Path)
+	}
+	return e.Project
+}
+
+func checkExistingInstanceAt(port int) (existingInstance, bool) {
 	resp, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/health", port))
 	if err != nil {
-		return "", false
+		return existingInstance{}, false
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
-		return "", false
+		return existingInstance{}, false
 	}
 	var body struct {
 		Project string `json:"project"`
+		Path    string `json:"path"`
 		Status  string `json:"status"`
 	}
-	if json.NewDecoder(resp.Body).Decode(&body) == nil {
-		return body.Project, body.Project != ""
+	if json.NewDecoder(resp.Body).Decode(&body) == nil && body.Project != "" {
+		return existingInstance{Project: body.Project, Path: body.Path}, true
 	}
-	return "", false
+	return existingInstance{}, false
+}
+
+func normalizeInstancePath(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return ""
+	}
+	if abs, err := filepath.Abs(p); err == nil {
+		p = abs
+	}
+	return filepath.Clean(p)
+}
+
+// sameProjectInstance compares /health identity with the local project. Paths
+// are authoritative when both sides have one: two projects with the same
+// directory basename (e.g. company-a/server and company-b/server) are
+// different projects. Legacy serves without path fall back to the name.
+func sameProjectInstance(healthPath, healthProject, projectPath, projectName string) bool {
+	hp := normalizeInstancePath(healthPath)
+	pp := normalizeInstancePath(projectPath)
+	if hp != "" && pp != "" {
+		return hp == pp
+	}
+	return healthProject != "" && healthProject == projectName
 }
 
 func portOwnerProcess(port int) string {

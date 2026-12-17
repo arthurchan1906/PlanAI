@@ -353,6 +353,11 @@ func handler(w http.ResponseWriter, r *http.Request) {
 	// Model command interception (&aipmc-model switch/auto/current/list)
 	body, _ := io.ReadAll(r.Body)
 	r.Body = io.NopCloser(bytes.NewReader(body))
+	if path == "/v1/alpha/search" || path == "/alpha/search" {
+		handleAlphaSearch(rw, r, body)
+		recordTraffic("codex", r.Method, path, rw.status, rw.size)
+		return
+	}
 	var intercepted bool
 	if bytes.Contains(body, []byte("&aipmc-model")) {
 		intercepted = tryModelCommand(rw, r, agent, body, r.URL.Path)
@@ -376,14 +381,11 @@ func handler(w http.ResponseWriter, r *http.Request) {
 		case path == "/v1/messages":
 			router := loadCfg().router
 			if router != nil && router.IsActive() {
-				body, err := io.ReadAll(r.Body)
-				if err != nil {
-					log.Printf("[PROXY] ERROR reading /v1/messages body: %v", err)
-					http.Error(rw, "failed to read request body", http.StatusBadRequest)
-					return
+				// Choose the protocol for the same model the upstream will use.
+				model := loadCurrentModel("claude")
+				if model == "" {
+					model = peekModel(body)
 				}
-				r.Body = io.NopCloser(bytes.NewReader(body))
-				model := peekModel(body)
 				if model != "" && router.ShouldPassthrough(model) {
 					handleAnthropicPassthrough(rw, r)
 				} else {
@@ -608,10 +610,11 @@ type OpenAIChoice struct {
 }
 
 type OpenAIUsage struct {
-	PromptTokens     int `json:"prompt_tokens"`
-	CompletionTokens int `json:"completion_tokens"`
-	TotalTokens      int `json:"total_tokens"`
-	CacheHitTokens   int `json:"prompt_cache_hit_tokens"`
+	PromptTokens     int  `json:"prompt_tokens"`
+	CompletionTokens int  `json:"completion_tokens"`
+	TotalTokens      int  `json:"total_tokens"`
+	CacheReported    bool `json:"-"`
+	CacheHitTokens   int  `json:"prompt_cache_hit_tokens"`
 }
 
 type GeminiResponse struct {
@@ -798,9 +801,14 @@ func handleModelsList(w http.ResponseWriter, r *http.Request) {
 		ExperimentalSupportedTools []string `json:"experimental_supported_tools"`
 	}
 
-	var codexModels []codexModel
+	var codexModels []any
 	for i, m := range upstream.Data {
 		slug := modelIDToSlug(m.ID)
+		if model := DeepSeekCodexModel(slug); model != nil {
+			model["priority"] = i
+			codexModels = append(codexModels, model)
+			continue
+		}
 		cm := codexModel{
 			Slug:                     slug,
 			DisplayName:              slug,
@@ -986,24 +994,7 @@ func handleUnifiedNonStream(w http.ResponseWriter, r *http.Request, adapter Prot
 
 	finishCapture(capID, http.StatusOK, time.Since(startTime), nil, string(responseJSON), "")
 
-	// Record token usage on both ring buffer and capture entry
-	inTok, outTok := 0, 0
-	if openaiResp.Usage != nil {
-		inTok = openaiResp.Usage.PromptTokens
-		outTok = openaiResp.Usage.CompletionTokens
-		RecordTokenUsage(TokenUsageRecord{
-			Agent:            agent,
-			Model:            model,
-			PromptTokens:     openaiResp.Usage.PromptTokens,
-			CompletionTokens: openaiResp.Usage.CompletionTokens,
-			CacheHitTokens:   openaiResp.Usage.CacheHitTokens,
-		})
-		SetCaptureTokens(capID, openaiResp.Usage.PromptTokens, openaiResp.Usage.CompletionTokens)
-		SetCaptureCacheTokens(capID, openaiResp.Usage.CacheHitTokens, 0)
-	}
-	// Log LLM request/response to shared log (always, 0 when usage is nil)
-	u.LogShared("LLM", "agent=%s session=%s model=%s in_tok=%d out_tok=%d injected=%s lat=%.1fs", agent, sessionID, model, inTok, outTok, injectedFlag(r), time.Since(startTime).Seconds())
-
+	recordUsage(r, capID, agent, sessionID, model, startTime, openaiResp.Usage.unifiedUsage())
 }
 
 // handleUnifiedStream handles a streaming request using the unified pipeline:
@@ -1106,10 +1097,7 @@ func handleUnifiedStream(w http.ResponseWriter, r *http.Request, adapter Protoco
 	normalizer := &StreamNormalizer{}
 	var totalTokens int
 	var finishReason string
-	var streamPromptTokens int
-	var streamCompletionTokens int
-	var streamCacheHitTokens int
-	var streamCacheCreationTokens int
+	var streamUsage UnifiedUsage
 	status := http.StatusOK
 	doneCalled := false
 
@@ -1119,10 +1107,7 @@ func handleUnifiedStream(w http.ResponseWriter, r *http.Request, adapter Protoco
 		if event.Type == StreamDone {
 			if event.Usage != nil {
 				totalTokens = event.Usage.TotalTokens
-				streamPromptTokens = event.Usage.PromptTokens
-				streamCompletionTokens = event.Usage.CompletionTokens
-				streamCacheHitTokens = event.Usage.CacheHitTokens
-				streamCacheCreationTokens = event.Usage.CacheCreationTokens
+				streamUsage = *event.Usage
 			}
 			finishReason = event.FinishReason
 		}
@@ -1155,22 +1140,7 @@ func handleUnifiedStream(w http.ResponseWriter, r *http.Request, adapter Protoco
 		detectYieldSignal(streamText, agent)
 	}
 
-	// Record token usage on both ring buffer and capture entry
-	if streamPromptTokens > 0 || streamCompletionTokens > 0 {
-		RecordTokenUsage(TokenUsageRecord{
-			Agent:               agent,
-			Model:               model,
-			PromptTokens:        streamPromptTokens,
-			CompletionTokens:    streamCompletionTokens,
-			CacheHitTokens:      streamCacheHitTokens,
-			CacheCreationTokens: streamCacheCreationTokens,
-		})
-		SetCaptureTokens(capID, streamPromptTokens, streamCompletionTokens)
-		SetCaptureCacheTokens(capID, streamCacheHitTokens, streamCacheCreationTokens)
-	}
-	// Log LLM request/response to shared log
-	u.LogShared("LLM", "agent=%s session=%s model=%s in_tok=%d out_tok=%d cache_hit=%d injected=%s lat=%.1fs", agent, sessionID, model, streamPromptTokens, streamCompletionTokens, streamCacheHitTokens, injectedFlag(r), time.Since(startTime).Seconds())
-
+	recordUsage(r, capID, agent, sessionID, model, startTime, streamUsage)
 }
 
 func injectedFlag(r *http.Request) string {
@@ -1240,23 +1210,8 @@ func handleOpenAIChatPassthrough(w http.ResponseWriter, r *http.Request) {
 		}
 
 		var oai OpenAIResponse
-		// Count tokens and log (always, 0 when usage is nil)
-		oaiInTok, oaiOutTok := 0, 0
-		if json.Unmarshal(respBytes, &oai) == nil && oai.Usage != nil {
-			oaiInTok = oai.Usage.PromptTokens
-			oaiOutTok = oai.Usage.CompletionTokens
-			RecordTokenUsage(TokenUsageRecord{
-				Agent:            agent,
-				Model:            model,
-				PromptTokens:     oai.Usage.PromptTokens,
-				CompletionTokens: oai.Usage.CompletionTokens,
-				CacheHitTokens:   oai.Usage.CacheHitTokens,
-			})
-			SetCaptureTokens(capID, oai.Usage.PromptTokens, oai.Usage.CompletionTokens)
-			SetCaptureCacheTokens(capID, oai.Usage.CacheHitTokens, 0)
-		}
-		u.LogShared("LLM", "agent=%s session=%s model=%s in_tok=%d out_tok=%d injected=%s lat=%.1fs", agent, sessionID, model, oaiInTok, oaiOutTok, injectedFlag(r), time.Since(startTime).Seconds())
-
+		_ = json.Unmarshal(respBytes, &oai)
+		recordUsage(r, capID, agent, sessionID, model, startTime, oai.Usage.unifiedUsage())
 		finishCapture(capID, http.StatusOK, time.Since(startTime), nil, string(respBytes), "")
 
 		w.Header().Set("Content-Type", "application/json")
@@ -1291,8 +1246,8 @@ func handleOpenAIChatPassthrough(w http.ResponseWriter, r *http.Request) {
 			flusher.Flush()
 		}
 
-		if strings.HasPrefix(line, "data: ") {
-			data := strings.TrimPrefix(line, "data: ")
+		if strings.HasPrefix(line, "data:") {
+			data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
 			if data != "[DONE]" {
 				var chunk struct {
 					Usage *OpenAIUsage `json:"usage,omitempty"`
@@ -1308,22 +1263,6 @@ func handleOpenAIChatPassthrough(w http.ResponseWriter, r *http.Request) {
 		log.Printf("[OPENAICHAT] SSE scan error: %v", err)
 	}
 
-	inTok, outTok := 0, 0
-	if lastUsage != nil {
-		inTok = lastUsage.PromptTokens
-		outTok = lastUsage.CompletionTokens
-		RecordTokenUsage(TokenUsageRecord{
-			Agent:            agent,
-			Model:            model,
-			PromptTokens:     lastUsage.PromptTokens,
-			CompletionTokens: lastUsage.CompletionTokens,
-			CacheHitTokens:   lastUsage.CacheHitTokens,
-		})
-		SetCaptureTokens(capID, lastUsage.PromptTokens, lastUsage.CompletionTokens)
-		SetCaptureCacheTokens(capID, lastUsage.CacheHitTokens, 0)
-	}
-	// Log LLM request/response to shared log (always, 0 when usage is nil)
-	u.LogShared("LLM", "agent=%s session=%s model=%s in_tok=%d out_tok=%d injected=%s lat=%.1fs", agent, sessionID, model, inTok, outTok, injectedFlag(r), time.Since(startTime).Seconds())
-
+	recordUsage(r, capID, agent, sessionID, model, startTime, lastUsage.unifiedUsage())
 	finishCapture(capID, http.StatusOK, time.Since(startTime), nil, sseBuf.String(), sseBuf.String())
 }

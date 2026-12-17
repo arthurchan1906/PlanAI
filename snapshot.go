@@ -46,11 +46,12 @@ type snapshotNote struct {
 }
 
 type agentConsumption struct {
+	CacheInput   *int64  `json:"cache_reported_input_tokens,omitempty"`
 	Calls        int     `json:"calls"`
 	InTok        int64   `json:"in_tok"`
 	OutTok       int64   `json:"out_tok"`
-	AvgLat       float64 `json:"avg_lat"`  // 单位：秒（[LLM] 行 lat= 字段）
-	P95Lat       float64 `json:"p95_lat"`  // 单位：秒
+	AvgLat       float64 `json:"avg_lat"` // 单位：秒（[LLM] 行 lat= 字段）
+	P95Lat       float64 `json:"p95_lat"` // 单位：秒
 	CacheHitRate float64 `json:"cache_hit_rate"`
 	InjectedRate float64 `json:"injected_rate"` // 注入尝试率（请求带注入的比例），非到达率
 }
@@ -65,9 +66,9 @@ type snapshotQuality struct {
 }
 
 type snapshotInjection struct {
-	EmergeEventsTotal int     `json:"emerge_events_total"`
-	ActionItems       int     `json:"action_items"`
-	InjectCharsAvg    int     `json:"inject_chars"`
+	EmergeEventsTotal int `json:"emerge_events_total"`
+	ActionItems       int `json:"action_items"`
+	InjectCharsAvg    int `json:"inject_chars"`
 	// InjectReachRate 注入内容实际到达率（8/27 Claude 审核补的对照指标）：
 	// 成功注入行 / (成功注入行 + suppressed 行)。skip（去重）与 no_summary_data
 	// （无数据可注）是设计行为，不计入分母——防 injected_rate 100% 被误读为
@@ -182,16 +183,16 @@ func scanLog(fn func(line string) bool, since, until time.Time) {
 }
 
 // snapshotConsumption 按窗口聚合 [LLM] 行（口径同 metrics.go 消耗参考 + E3）：
-// cache_hit_rate = cache_hit/in_tok（cache_create 上游恒 0 无信号）；injected_rate =
+// cache_hit_rate 只用上报了命中数的输入 token 加权；injected_rate =
 // injected=Y 占比；p95_lat 取窗口内 lat 分布 95 分位。返回 per-agent 聚合与
-// cache_hit 字段覆盖率（responses 路径缺口记入 notes）。
+// cache_hit 字段覆盖率。
 func snapshotConsumption(since, until time.Time) (map[string]*agentConsumption, float64) {
 	type agg struct {
-		calls       int
-		inTok, out  int64
-		cacheHit    int64
-		injectedY   int
-		lats        []float64
+		calls                int
+		inTok, out           int64
+		cacheHit, cacheInput int64
+		injectedY            int
+		lats                 []float64
 	}
 	by := map[string]*agg{}
 	cacheRows, parsedRows := 0, 0
@@ -217,8 +218,10 @@ func snapshotConsumption(since, until time.Time) (map[string]*agentConsumption, 
 		ag.out += int64(atoi(fields["out_tok"]))
 		if v := fields["cache_hit"]; v != "" {
 			ag.cacheHit += int64(atoi(v))
+			ag.cacheInput += int64(atoi(fields["in_tok"]))
 		} else if v := fields["n_hit"]; v != "" {
 			ag.cacheHit += int64(atoi(v))
+			ag.cacheInput += int64(atoi(fields["in_tok"]))
 		}
 		if fields["injected"] == "Y" {
 			ag.injectedY++
@@ -247,8 +250,9 @@ func snapshotConsumption(since, until time.Time) (map[string]*agentConsumption, 
 			}
 			c.P95Lat = p95(ag.lats)
 		}
-		if c.InTok > 0 {
-			c.CacheHitRate = float64(ag.cacheHit) / float64(c.InTok)
+		c.CacheInput = &ag.cacheInput
+		if ag.cacheInput > 0 {
+			c.CacheHitRate = float64(ag.cacheHit) / float64(ag.cacheInput)
 		}
 		out[name] = c
 	}
@@ -406,8 +410,12 @@ func printSnapshotDelta(aPath, bPath string) {
 func consumptionTotalRate(d *snapshotDoc) float64 {
 	var hit, tok int64
 	for _, c := range d.Metrics.Consumption {
-		hit += int64(float64(c.InTok) * c.CacheHitRate)
-		tok += c.InTok
+		input := c.InTok
+		if c.CacheInput != nil {
+			input = *c.CacheInput
+		}
+		hit += int64(float64(input)*c.CacheHitRate + 0.5)
+		tok += input
 	}
 	if tok == 0 {
 		return 0

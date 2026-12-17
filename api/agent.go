@@ -1,6 +1,8 @@
 package api
 
 import (
+	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -11,6 +13,7 @@ import (
 	"time"
 
 	pmdb "aipmc/db"
+	"aipmc/proxy"
 	"aipmc/web"
 )
 
@@ -228,11 +231,11 @@ func (s *Server) handleAgentCmd(w http.ResponseWriter, agentName string) {
 	}
 
 	web.SendJSON(w, map[string]any{
-		"agent":  agentName,
-		"unix":   unixCmd,
-		"win":    winCmd,
+		"agent":   agentName,
+		"unix":    unixCmd,
+		"win":     winCmd,
 		"cmdline": cmdLine,
-		"envs":   envs,
+		"envs":    envs,
 	})
 }
 
@@ -248,8 +251,44 @@ func (s *Server) handleAgentSessions(w http.ResponseWriter) {
 	web.SendJSON(w, map[string]any{"sessions": list})
 }
 
+// SyncCodexProxyProfile refreshes only the proxy profile, leaving the user's
+// default config, hooks and credentials alone.
+func SyncCodexProxyProfile() error {
+	g := pmdb.LoadGlobalConfig()
+	// An empty base config is valid during setup. The writer checks the
+	// current routing override before falling back to the default model.
+	rt, _ := pmdb.ResolveAgentConfig("codex", g, pmdb.LoadConfig())
+	return WriteCodexProxyProfile(fmt.Sprintf("http://127.0.0.1:%d", g.ProxyPort), rt.Model, rt.ReasoningEffort)
+}
+
+// SwitchAgentModel updates the routing override. Existing Codex sessions
+// retain their client-side context budgets until restarted.
+func SwitchAgentModel(agent, model string) error {
+	if err := pmdb.SaveCurrentModel(agent, model); err != nil {
+		return err
+	}
+	if agent == "codex" {
+		if err := SyncCodexProxyProfile(); err != nil {
+			return fmt.Errorf("模型已切换，Codex 代理配置同步失败: %w", err)
+		}
+	}
+	return nil
+}
+
 func codexWriteProxyProfile(proxyURL, model, reasoningEffort string) error {
 	return WriteCodexProxyProfile(proxyURL, model, reasoningEffort)
+}
+
+// CodexHome follows the CLI's profile discovery rules.
+func CodexHome() (string, error) {
+	if dir := os.Getenv("CODEX_HOME"); dir != "" {
+		return filepath.Abs(dir)
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, ".codex"), nil
 }
 
 // WriteCodexProxyProfile updates ~/.codex/proxy.config.toml (the `codex -p proxy`
@@ -265,13 +304,15 @@ func codexWriteProxyProfile(proxyURL, model, reasoningEffort string) error {
 // "invalid transport in mcp_servers.aipm" when writing trust, so the trust can
 // never persist.
 func WriteCodexProxyProfile(proxyURL, model, reasoningEffort string) error {
-	homeDir, err := os.UserHomeDir()
+	codexDir, err := CodexHome()
 	if err != nil {
 		return err
 	}
-	codexDir := filepath.Join(homeDir, ".codex")
 	if err := os.MkdirAll(codexDir, 0755); err != nil {
 		return err
+	}
+	if override := pmdb.LoadCurrentModel("codex"); override != "" {
+		model = override
 	}
 	if model == "" {
 		model = "gpt-5.1"
@@ -281,12 +322,122 @@ func WriteCodexProxyProfile(proxyURL, model, reasoningEffort string) error {
 	}
 
 	profilePath := filepath.Join(codexDir, "proxy.config.toml")
-	existing, _ := os.ReadFile(profilePath)
+	existing, err := os.ReadFile(profilePath)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	deepseek := proxy.DeepSeekCodexModel(model)
+	if deepseek != nil && reasoningEffort == "medium" {
+		reasoningEffort = "high"
+	}
 	merged := mergeCodexProxyProfile(string(existing), model, reasoningEffort, proxyURL)
+	merged = configureAlphaSearch(merged, deepseek != nil)
+	merged, err = configureCodexCatalog(merged, codexDir, deepseek)
+	if err != nil {
+		return err
+	}
 	if merged == string(existing) {
 		return nil
 	}
 	return os.WriteFile(profilePath, []byte(merged), 0644)
+}
+
+// Preserve explicit user choices, including web_search = "disabled".
+// Only remove our own marked defaults when switching away from DeepSeek.
+func configureAlphaSearch(profile string, enabled bool) string {
+	const suffix = " = true # aipmc:alpha"
+	for _, field := range []struct{ section, key string }{
+		{"[model_providers.custom]", "supports_standalone_web_search"},
+		{"[features]", "standalone_web_search"},
+	} {
+		lines := strings.Split(profile, "\n")
+		section := ""
+		at := -1
+		found := false
+		for i, line := range lines {
+			line = strings.TrimSpace(line)
+			if strings.HasPrefix(line, "[") {
+				section, _, _ = strings.Cut(line, "#")
+				section = strings.TrimSpace(section)
+				if section == field.section {
+					at = i + 1
+				}
+			}
+			key, _, ok := strings.Cut(line, "=")
+			if !ok {
+				continue
+			}
+			key = strings.TrimSpace(key)
+			if section == "" && (key == strings.Trim(field.section, "[]")+"."+field.key || key == strings.Trim(field.section, "[]")) {
+				found = true
+			}
+			if section == field.section && key == field.key {
+				found = true
+				if !enabled && line == field.key+suffix {
+					lines = append(lines[:i], lines[i+1:]...)
+				}
+				break
+			}
+		}
+		if enabled && !found {
+			if at < 0 {
+				lines = append(lines, field.section, field.key+suffix, "")
+			} else {
+				lines = insertLines(lines, at, []string{field.key + suffix})
+			}
+		}
+		profile = strings.Join(lines, "\n")
+	}
+	return profile
+}
+
+// Keep the catalog scoped to -p proxy. A top-level model_context_window
+// would also apply to smaller models selected via /model.
+func configureCodexCatalog(profile, dir string, selected map[string]any) (string, error) {
+	path := filepath.Join(dir, "aipmc.models.json")
+	entry := fmt.Sprintf("model_catalog_json = %q", filepath.ToSlash(path))
+	lines := strings.Split(profile, "\n")
+	idx := len(lines)
+	for i, line := range lines {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "[") {
+			idx = i
+			break
+		}
+		key, _, ok := strings.Cut(line, "=")
+		if ok && strings.TrimSpace(key) == "model_catalog_json" {
+			if line != entry {
+				return profile, nil
+			} // user-owned catalog
+			lines = append(lines[:i], lines[i+1:]...)
+			idx = i
+			break
+		}
+	}
+	if selected == nil {
+		return strings.Join(lines, "\n"), nil
+	}
+	models := proxy.NewModelRouter().ListCodexModels()
+	found := false
+	for _, m := range models {
+		if m["slug"] == selected["slug"] {
+			found = true
+			break
+		}
+	}
+	if !found {
+		models = append(models, selected)
+	}
+	data, err := json.MarshalIndent(map[string]any{"models": models}, "", "  ")
+	if err != nil {
+		return "", err
+	}
+	if old, err := os.ReadFile(path); err != nil || string(old) != string(data) {
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			return "", err
+		}
+	}
+	return strings.Join(insertLines(lines, idx, []string{entry}), "\n"), nil
 }
 
 const codexProfileHeader = `# Codex proxy profile — auto-generated by AIPM Agent Launcher
@@ -298,9 +449,9 @@ const codexProfileHeader = `# Codex proxy profile — auto-generated by AIPM Age
 // kept byte-for-byte.
 func mergeCodexProxyProfile(existing, model, reasoningEffort, proxyURL string) string {
 	if strings.TrimSpace(existing) == "" {
-		return fmt.Sprintf(`%smodel = "%s"
+		return fmt.Sprintf(`%smodel = %q
 model_provider = "custom"
-model_reasoning_effort = "%s"
+model_reasoning_effort = %q
 
 [model_providers.custom]
 name = "AIPMC Proxy"
@@ -316,9 +467,13 @@ args = ["mcp"]
 	lines := strings.Split(existing, "\n")
 	out := make([]string, 0, len(lines))
 	inCustom := false
+	topLevel := true
 	sawModel, sawProvider, sawEffort, sawCustom, sawMcpRoot := false, false, false, false, false
 	for _, line := range lines {
 		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "[") {
+			topLevel = false
+		}
 		if trimmed == "[model_providers.custom]" {
 			inCustom = true
 			sawCustom = true
@@ -336,17 +491,18 @@ args = ["mcp"]
 			if trimmed == "" || strings.HasPrefix(trimmed, "[") {
 				inCustom = false
 			}
-		} else if !strings.HasPrefix(line, " ") && !strings.HasPrefix(line, "\t") {
-			switch {
-			case strings.HasPrefix(trimmed, "model_provider "):
+		} else if topLevel {
+			key, _, _ := strings.Cut(trimmed, "=")
+			switch strings.TrimSpace(key) {
+			case "model_provider":
 				out = append(out, `model_provider = "custom"`)
 				sawProvider = true
 				continue
-			case strings.HasPrefix(trimmed, "model_reasoning_effort "):
+			case "model_reasoning_effort":
 				out = append(out, fmt.Sprintf("model_reasoning_effort = %q", reasoningEffort))
 				sawEffort = true
 				continue
-			case strings.HasPrefix(trimmed, "model "):
+			case "model":
 				out = append(out, fmt.Sprintf("model = %q", model))
 				sawModel = true
 				continue

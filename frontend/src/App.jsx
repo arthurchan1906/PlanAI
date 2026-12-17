@@ -6,11 +6,13 @@ import {
   ConfigProvider,
   Layout,
   Menu,
+  Select,
   Space,
   Typography,
 } from "antd";
 import useBootstrap from "./hooks/useBootstrap";
 import {
+  FolderOpenOutlined,
   BookOutlined,
   BugOutlined,
   BulbOutlined,
@@ -32,7 +34,7 @@ import {
 } from "@ant-design/icons";
 
 // 导入工具和常量
-import { api } from "./utils/api";
+import { api, getProjectContext, setProjectContext } from "./utils/api";
 import { todayString, buildCanonPayload, buildCommitPayload, buildBugPayload, buildDocPayload, buildDailyPayload } from "./utils/helpers";
 import { NAV_GROUPS, NAV_ITEMS } from "./constants";
 
@@ -58,17 +60,61 @@ import ChatView from "./views/ChatView";
 const { Header, Sider, Content } = Layout;
 const { Title, Text } = Typography;
 
-function ProjectFooter() {
-  const [path, setPath] = useState("");
+function ProjectFooter({ projectPath }) {
+  const [fallbackPath, setFallbackPath] = useState("");
   useEffect(() => {
+    if (projectPath) return;
     fetch("/health").then(r => r.json()).then(d => {
-      if (d.path) setPath(d.path);
+      if (d.path) setFallbackPath(d.path);
     }).catch(() => {});
-  }, []);
+  }, [projectPath]);
+  const path = projectPath || fallbackPath;
   if (!path) return null;
   return (
-    <div style={{ padding: "8px 16px", borderTop: "1px solid #30363d", color: "#8b949e", fontSize: 11, wordBreak: "break-all" }}>
+    <div title={path} style={{ padding: "8px 16px", borderTop: "1px solid #30363d", color: "#8b949e", fontSize: 11, wordBreak: "break-all" }}>
       {path}
+    </div>
+  );
+}
+
+function ProjectSwitcher({ projectsData, projectsError, selectedPath, onChange, onRetry }) {
+  const options = (projectsData?.projects || []).map(p => ({
+    value: p.path,
+    label: p.name || p.path,
+    status: p.current ? "主服务" : p.running ? "运行中" : "按需启动",
+  }));
+  return (
+    <div className="project-switcher">
+      <label htmlFor="working-directory"><FolderOpenOutlined /> 工作目录</label>
+      {projectsError ? (
+        <Space>
+          <Text type="danger" title={projectsError}>目录加载失败</Text>
+          <Button size="small" onClick={onRetry}>重试</Button>
+        </Space>
+      ) : (
+        <Select
+          id="working-directory"
+          style={{ width: "100%", minWidth: 0 }}
+          value={selectedPath || undefined}
+          placeholder={projectsData ? "选择工作目录" : "加载中…"}
+          loading={!projectsData}
+          options={options}
+          onChange={onChange}
+          showSearch
+          filterOption={(input, option) =>
+            [option.label, option.value].some(v => v.toLowerCase().includes(input.trim().toLowerCase()))
+          }
+          virtual={false}
+          optionRender={({ data }) => (
+            <div>
+              <div>{data.label} <Text type="secondary">（{data.status}）</Text></div>
+              <div className="directory-option-path">{data.value}</div>
+            </div>
+          )}
+          notFoundContent={options.length ? "没有匹配的工作目录" : "暂无已注册项目"}
+        />
+      )}
+      {selectedPath && <div className="directory-path" title={selectedPath}>{selectedPath}</div>}
     </div>
   );
 }
@@ -82,6 +128,40 @@ function getViewFromHash() {
 function ConsoleApp() {
   const { message } = AntdApp.useApp();
   const [view, setViewState] = useState(getViewFromHash);
+  const [projectsData, setProjectsData] = useState(null);
+  const [projectsError, setProjectsError] = useState("");
+
+  function refreshProjects() {
+    setProjectsError("");
+    api("/pmai/projects")
+      .then((d) => {
+        setProjectsData(d);
+        const stored = getProjectContext();
+        const list = d.projects || [];
+        if (stored && !list.some((p) => p.path === stored)) {
+          // 已保存的项目上下文已不在注册表中，回退到当前 serve 项目
+          setProjectContext("");
+          window.location.reload();
+        }
+      })
+      .catch((err) => {
+        setProjectsError(err?.message || "加载项目列表失败");
+      });
+  }
+
+  useEffect(() => {
+    refreshProjects();
+  }, []);
+
+  const storedProject = getProjectContext();
+  const selectedProjectPath = storedProject || projectsData?.current || "";
+  const selectedProject = (projectsData?.projects || []).find((p) => p.path === selectedProjectPath);
+
+  function handleProjectChange(path) {
+    if (!path || path === selectedProjectPath) return;
+    setProjectContext(path === projectsData?.current ? "" : path);
+    window.location.reload();
+  }
 
   function setView(key) {
     setViewState(key);
@@ -306,7 +386,7 @@ function ConsoleApp() {
           }))}
           onClick={({ key }) => { if (key === "proxy") { window.open("http://localhost:19530/__proxy/inspect", "_blank"); } else { setView(key); } }}
         />
-        <ProjectFooter />
+        <ProjectFooter projectPath={selectedProject?.path || selectedProjectPath} />
       </Sider>
       <Layout>
         <Header className="console-header">
@@ -320,6 +400,13 @@ function ConsoleApp() {
             />
             <Title level={3} className="header-title">{NAV_ITEMS.find(i => i.key === view)?.label}</Title>
           </div>
+          <ProjectSwitcher
+            projectsData={projectsData}
+            projectsError={projectsError}
+            selectedPath={selectedProjectPath}
+            onChange={handleProjectChange}
+            onRetry={refreshProjects}
+          />
         </Header>
         <Content className={`console-content${view === "chat" ? " console-content-fill" : ""}`}>
           {view === "planning" && (

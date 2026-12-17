@@ -308,14 +308,7 @@ func setupCodexMCP(binaryPath string) error {
 	// Merges into any existing profile so codex-managed state (hook trust,
 	// mcp_servers tool overrides) is preserved.
 	profilePath := filepath.Join(codexDir, "proxy.config.toml")
-	gcfg := pmdb.LoadGlobalConfig()
-	proxyPort := gcfg.ProxyPort
-	modelName := gcfg.ProxyModel
-	if modelName == "" {
-		modelName = "gpt-5.1"
-	}
-
-	if err := apipkg.WriteCodexProxyProfile(fmt.Sprintf("http://127.0.0.1:%d", proxyPort), modelName, "medium"); err != nil {
+	if err := apipkg.SyncCodexProxyProfile(); err != nil {
 		fmt.Fprintf(os.Stderr, "  ⚠️  Codex proxy profile write failed: %v\n", err)
 	} else {
 		fmt.Printf("  ✅ Codex proxy profile → %s\n", profilePath)

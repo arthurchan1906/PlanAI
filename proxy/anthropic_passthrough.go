@@ -6,8 +6,6 @@ import (
 	"net/http"
 	"strings"
 	"time"
-
-	"aipmc/u"
 )
 
 // handleAnthropicPassthrough forwards Claude Code's Anthropic request directly
@@ -128,20 +126,5 @@ func handleAnthropicPassthrough(w http.ResponseWriter, r *http.Request) {
 	// 11. Complete capture with actual response body
 	finishCapture(capID, resp.StatusCode, time.Since(startTime), nil, captureBuf.String(), "")
 
-	// Record token usage from Anthropic SSE events
-	if inputT, outputT, cacheHit, cacheCreate := extractAnthropicStreamUsage(captureBuf.String()); inputT > 0 || outputT > 0 || cacheHit > 0 {
-		totalPrompt := inputT + cacheHit // Anthropic: input_tokens excludes cache reads
-		RecordTokenUsage(TokenUsageRecord{
-			Agent:              "claude",
-			Model:              effectiveModelName,
-			PromptTokens:       totalPrompt,
-			CompletionTokens:   outputT,
-			CacheHitTokens:     cacheHit,
-			CacheCreationTokens: cacheCreate,
-		})
-		SetCaptureTokens(capID, totalPrompt, outputT)
-		SetCaptureCacheTokens(capID, cacheHit, cacheCreate)
-		// Log LLM request/response to shared log
-		u.LogShared("LLM", "agent=claude session=%s model=%s in_tok=%d out_tok=%d cache_hit=%d cache_create=%d injected=%s lat=%.1fs", sessionID, effectiveModelName, inputT+cacheHit, outputT, cacheHit, cacheCreate, injectedFlag(r), time.Since(startTime).Seconds())
-	}
+	recordUsage(r, capID, agent, sessionID, effectiveModelName, startTime, nativeUsage(captureBuf.String(), true))
 }

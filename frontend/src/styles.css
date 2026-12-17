@@ -1610,3 +1610,36 @@ body {
   vertical-align: text-bottom;
   animation: blink 1s step-end infinite;
 }
+
+.project-switcher {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: 4px 12px;
+  width: min(100%, 420px);
+  line-height: 1.5;
+  color: #28456f;
+}
+
+.project-switcher label {
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.directory-path,
+.directory-option-path {
+  font-size: 12px;
+  color: #49627f;
+}
+
+.directory-path {
+  grid-column: 2;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.directory-option-path {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}

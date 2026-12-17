@@ -11,14 +11,14 @@ import (
 	"aipmc/web"
 )
 
-func (s *Server) handleChatRoutes(w http.ResponseWriter, method, path string, q url.Values, body map[string]any) bool {
+func (s *Server) handleChatRoutes(w http.ResponseWriter, r *http.Request, method, path string, q url.Values, body map[string]any) bool {
 	switch {
 	case method == "GET" && path == "chat/sessions":
 		s.handleChatListSessions(w)
 	case method == "GET" && path == "chat/session":
 		s.handleChatGetSession(w, q.Get("id"))
 	case method == "POST" && path == "chat/send/stream":
-		s.handleChatSendStream(w, body)
+		s.handleChatSendStream(w, r, body)
 	case method == "POST" && path == "chat/send":
 		s.handleChatSend(w, body)
 	default:
@@ -89,7 +89,7 @@ func (s *Server) handleChatSend(w http.ResponseWriter, body map[string]any) {
 	})
 }
 
-func (s *Server) handleChatSendStream(w http.ResponseWriter, body map[string]any) {
+func (s *Server) handleChatSendStream(w http.ResponseWriter, r *http.Request, body map[string]any) {
 	if s.deps.App.AI() == nil || !s.deps.App.AI().Enabled() {
 		web.SendError(w, 503, "AI 未配置。请设置 AI_ENDPOINT 环境变量。")
 		return
@@ -107,7 +107,7 @@ func (s *Server) handleChatSendStream(w http.ResponseWriter, body map[string]any
 		return
 	}
 
-	web.CORS(w)
+	web.CORSFor(w, r)
 	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")

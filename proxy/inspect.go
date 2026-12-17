@@ -45,10 +45,11 @@ type captureEntry struct {
 	RespEvents  string            `json:"resp_events,omitempty"` // SSE events as JSON array
 
 	// Token usage (populated after response completes)
-	PromptTokens        int `json:"prompt_tokens"`
-	CompletionTokens    int `json:"completion_tokens"`
-	CacheHitTokens      int `json:"cache_hit_tokens"`
-	CacheCreationTokens int `json:"cache_creation_tokens"`
+	PromptTokens        int  `json:"prompt_tokens"`
+	CompletionTokens    int  `json:"completion_tokens"`
+	CacheReported       bool `json:"cache_reported"`
+	CacheHitTokens      int  `json:"cache_hit_tokens"`
+	CacheCreationTokens int  `json:"cache_creation_tokens"`
 }
 
 var (
@@ -115,29 +116,21 @@ func persistCaptureBody(id string, body []byte) {
 	u.LogShared("CAPTURE", "persist id=%s bytes=%d path=%s", id, len(body), path)
 }
 
-// SetCaptureTokens sets token usage on an existing capture entry.
-func SetCaptureTokens(id string, promptTokens, completionTokens int) {
+// Update the counters together so polling cannot see a partial result.
+func setCaptureUsage(id string, rec TokenUsageRecord) {
 	captureMu.Lock()
 	defer captureMu.Unlock()
 	for i := range captureLog {
-		if captureLog[i].ID == id {
-			captureLog[i].PromptTokens = promptTokens
-			captureLog[i].CompletionTokens = completionTokens
-			return
+		c := &captureLog[i]
+		if c.ID != id {
+			continue
 		}
-	}
-}
-
-// SetCaptureCacheTokens sets cache token usage on an existing capture entry.
-func SetCaptureCacheTokens(id string, cacheHitTokens, cacheCreationTokens int) {
-	captureMu.Lock()
-	defer captureMu.Unlock()
-	for i := range captureLog {
-		if captureLog[i].ID == id {
-			captureLog[i].CacheHitTokens = cacheHitTokens
-			captureLog[i].CacheCreationTokens = cacheCreationTokens
-			return
-		}
+		c.PromptTokens = rec.PromptTokens
+		c.CompletionTokens = rec.CompletionTokens
+		c.CacheHitTokens = rec.CacheHitTokens
+		c.CacheCreationTokens = rec.CacheCreationTokens
+		c.CacheReported = rec.CacheReported
+		return
 	}
 }
 
@@ -214,6 +207,7 @@ func handleCaptureList(w http.ResponseWriter, r *http.Request) {
 		RespSize         int    `json:"resp_size"`
 		PromptTokens     int    `json:"prompt_tokens"`
 		CompletionTokens int    `json:"completion_tokens"`
+		CacheReported    bool   `json:"cache_reported"`
 		CacheHitTokens   int    `json:"cache_hit_tokens"`
 	}
 	var list []summary
@@ -223,7 +217,7 @@ func handleCaptureList(w http.ResponseWriter, r *http.Request) {
 			Path: e.Path, Model: e.Model, Status: e.Status,
 			Duration: e.Duration, ReqSize: e.ReqSize, RespSize: e.RespSize,
 			PromptTokens: e.PromptTokens, CompletionTokens: e.CompletionTokens,
-			CacheHitTokens: e.CacheHitTokens,
+			CacheHitTokens: e.CacheHitTokens, CacheReported: e.CacheReported,
 		})
 	}
 	if list == nil {
@@ -250,7 +244,8 @@ func handleCaptureDetail(w http.ResponseWriter, r *http.Request) {
 	var entry *captureEntry
 	for i := range captureLog {
 		if captureLog[i].ID == id {
-			entry = &captureLog[i]
+			copy := captureLog[i]
+			entry = &copy
 			break
 		}
 	}
@@ -278,6 +273,7 @@ func handleCaptureClear(w http.ResponseWriter, r *http.Request) {
 
 // handleInspectPage serves the inspector HTML page.
 func handleInspectPage(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Write([]byte(strings.ReplaceAll(inspectHTML, "__AIPMC_PROXY_TOKEN__", proxyToken)))
 }
@@ -388,6 +384,11 @@ pre{background:#0d1117;border:1px solid #30363d;border-radius:4px;padding:12px;f
 .msg-arrow.open{transform:rotate(90deg)}
 .msg-count{font-size:11px;color:#484f58;margin-bottom:6px}
 .meta{display:flex;gap:12px;flex-wrap:wrap;margin-bottom:8px;font-size:12px;color:#8b949e}
+#cache-summary{display:flex;flex-wrap:wrap;gap:10px;margin-bottom:14px}
+.cache-card{padding:12px 16px;background:#161b22;border:1px solid #30363d;border-radius:8px;min-width:230px;flex:1}
+.cache-card strong{font-size:21px;display:block;margin:4px 0;color:#79c0ff}
+.cache-card small{color:#a4b1bf}
+.hit{color:#79c0ff;font-variant-numeric:tabular-nums;white-space:nowrap}
 .controls{display:flex;align-items:center;margin-bottom:12px}
 .close{position:absolute;top:12px;right:16px;cursor:pointer;font-size:20px;color:#8b949e;background:none;border:none}
 .close:hover{color:#f85149}
@@ -399,8 +400,10 @@ pre{background:#0d1117;border:1px solid #30363d;border-radius:4px;padding:12px;f
   <button class="btn" onclick="loadList()">Refresh</button>
   <button class="btn btn-danger" onclick="clearAll()">Clear All</button>
 </div>
+<p style="font-size:12px;color:#a4b1bf;margin-bottom:8px">最近 200 条请求 · 仅按上报缓存数据的输入 Token 加权</p>
+<div id="cache-summary"></div>
 <table><thead><tr>
-  <th>Time</th><th>Agent</th><th>Method</th><th>Model</th><th>St</th><th class="size">Tokens</th><th class="size">Req</th><th class="size">Resp</th><th></th>
+  <th>Time</th><th>Agent</th><th>Method</th><th>Model</th><th>St</th><th class="size">输入 / 输出</th><th class="size">命中 Token</th><th class="size">缓存命中率</th><th class="size">Req</th><th class="size">Resp</th><th></th>
 </tr></thead><tbody id="list"></tbody></table>
 <div id="pager" style="display:flex;align-items:center;gap:6px;margin-top:10px;font-size:12px;color:#8b949e"></div>
 <div id="mask" onclick="closeDrawer()"></div>
@@ -426,13 +429,37 @@ let auto=setInterval(loadList,3000);
 function sc(s){return s<400?'s-ok':'s-err'}
 function ac(a){return 'a-'+(a||'unknown')}
 function fs(n){return n>1024?(n/1024).toFixed(1)+'KB':n+'B'}
-function tk(p,c,h){if(!p&&!c)return'';var s=p+'/'+c;if(h){var r=p>0?(h/p*100).toFixed(2):0;return s+'<span style="color:#58a6ff;font-size:11px">·⚡'+h+' ('+r+'%)</span>'}return s}
+function reported(c){return c.prompt_tokens>0 && (c.cache_reported===true || c.cache_hit_tokens>0)}
+function rate(hit,total){return total>0?(100*hit/total).toFixed(2)+'%':'未上报'}
+function cacheRate(c){return reported(c)?rate(c.cache_hit_tokens,c.prompt_tokens):c.status===0?'进行中':c.prompt_tokens>0?'未上报':'—'}
+function counter(n){return n.toLocaleString('en-US')}
+function renderCache(rows){
+  const root=document.getElementById('cache-summary');
+  root.replaceChildren();
+  for(const agent of ['全部','Claude','Codex']){
+    const group=rows.filter(c=>c.prompt_tokens>0 && (agent==='全部'||c.agent===agent.toLowerCase()));
+    const known=group.filter(reported);
+    const input=known.reduce((n,c)=>n+c.prompt_tokens,0);
+    const hit=known.reduce((n,c)=>n+c.cache_hit_tokens,0);
+    const card=document.createElement('div');
+    card.className='cache-card';
+    card.textContent=agent+' · 缓存命中率';
+    const value=document.createElement('strong');
+    value.textContent=group.length?rate(hit,input):'暂无数据';
+    const detail=document.createElement('small');
+    detail.textContent=(input?counter(hit)+' / '+counter(input)+' 输入 Token · ':'')+'已上报 '+known.length+' / '+group.length+' 次';
+    card.append(value,detail);
+    root.append(card);
+  }
+}
 function tf(s){if(!s)return '(empty)';try{return JSON.stringify(JSON.parse(s),null,2)}catch(e){return s}}
 async function loadList(){
-  const r=await fetch('/__proxy/capture');
+  const r=await fetch('/__proxy/capture?per_page=200',{cache:'no-store'});
   const d=await r.json();
-  document.getElementById('list').innerHTML=(d.captures||[]).map(c=>
-    '<tr><td>'+c.time+'</td><td class="'+ac(c.agent)+'">'+c.agent+'</td><td>'+c.method+'</td><td>'+c.model+'</td><td class="'+sc(c.status)+'">'+c.status+'</td><td class="size">'+tk(c.prompt_tokens,c.completion_tokens,c.cache_hit_tokens)+'</td><td class="size">'+fs(c.req_size)+'</td><td class="size">'+fs(c.resp_size)+'</td><td><button class="btn" onclick="loadDetail(\''+c.id+'\')">View</button></td></tr>'
+  const rows=d.captures||[];
+  renderCache(rows);
+  document.getElementById('list').innerHTML=rows.map(c=>
+    '<tr><td>'+c.time+'</td><td class="'+ac(c.agent)+'">'+c.agent+'</td><td>'+c.method+'</td><td>'+c.model+'</td><td class="'+sc(c.status)+'">'+c.status+'</td><td class="size">'+(c.prompt_tokens||c.completion_tokens?counter(c.prompt_tokens)+' / '+counter(c.completion_tokens):'—')+'</td><td class="size">'+(reported(c)?counter(c.cache_hit_tokens):'—')+'</td><td class="size hit">'+cacheRate(c)+'</td><td class="size">'+fs(c.req_size)+'</td><td class="size">'+fs(c.resp_size)+'</td><td><button class="btn" onclick="loadDetail(\''+c.id+'\')">View</button></td></tr>'
   ).join('');
 }
 async function loadDetail(id){
@@ -440,6 +467,9 @@ async function loadDetail(id){
   const c=await r.json();
   document.getElementById('dtitle').textContent=c.method+' '+c.path;
   document.getElementById('dmeta').innerHTML='<span>'+c.agent+'</span><span>'+c.time+'</span><span>Model: '+c.model+'</span><span>'+c.duration+'</span><span>Status: '+c.status+'</span>';
+  const stat=document.createElement('span');
+  stat.textContent='缓存命中率 '+cacheRate(c)+(reported(c)?' · 命中 '+counter(c.cache_hit_tokens)+' · 未命中 '+counter(c.prompt_tokens-c.cache_hit_tokens):'');
+  document.getElementById('dmeta').append(stat);
   document.querySelector('#preq pre').textContent=tf(c.req_body);
   document.querySelector('#punified pre').textContent=tf(c.req_unified||'(not captured)');
   document.querySelector('#presp pre').textContent=tf(c.resp_body);

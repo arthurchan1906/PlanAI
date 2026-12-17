@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"aipmc/ai"
+	"aipmc/api"
 	"aipmc/cli"
 	"aipmc/mcp"
 	pmdb "aipmc/db"
@@ -643,6 +644,13 @@ func dispatchModels(subcmd string, args *cli.Args) {
 			}
 		}
 
+	case "sync-codex":
+		if err := api.SyncCodexProxyProfile(); err != nil {
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Println("Updated ~/.codex/proxy.config.toml for codex -p proxy")
+
 	case "switch":
 		modelID := ""
 		agent := ""
@@ -667,14 +675,14 @@ func dispatchModels(subcmd string, args *cli.Args) {
 			os.Exit(1)
 		}
 		if modelID == "--auto" {
-			if err := pmdb.SaveCurrentModel(agent, ""); err != nil {
+			if err := api.SwitchAgentModel(agent, ""); err != nil {
 				fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 				os.Exit(1)
 			}
 			fmt.Printf("Switched %s to Auto\n", agent)
 			return
 		}
-		if err := pmdb.SaveCurrentModel(agent, modelID); err != nil {
+		if err := api.SwitchAgentModel(agent, modelID); err != nil {
 			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 			os.Exit(1)
 		}

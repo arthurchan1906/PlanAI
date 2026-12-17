@@ -305,9 +305,9 @@ func dispatchMetrics(args *cli.Args) {
 	defer f.Close()
 
 	type llm struct {
-		calls, inTok, outTok, cacheHit, cacheCreate, injectedY, injectedN int
-		latSum                                                            float64
-		latMax                                                            float64
+		calls, inTok, outTok, cacheInput, cacheHit, cacheCreate, injectedY, injectedN int
+		latSum                                                                        float64
+		latMax                                                                        float64
 	}
 	byAgent := map[string]*llm{}
 	var agentHookErr, postCommitErr, faOK, faErr int
@@ -364,8 +364,10 @@ func dispatchMetrics(args *cli.Args) {
 			// responses 路径打 n_hit=/n_create=——统一归一化，字段名变更不破坏指标。
 			if v := fields["cache_hit"]; v != "" {
 				ag.cacheHit += atoi(v)
+				ag.cacheInput += atoi(fields["in_tok"])
 			} else if v := fields["n_hit"]; v != "" {
 				ag.cacheHit += atoi(v)
+				ag.cacheInput += atoi(fields["in_tok"])
 			}
 			if v := fields["cache_create"]; v != "" {
 				ag.cacheCreate += atoi(v)
@@ -642,13 +644,15 @@ func dispatchMetrics(args *cli.Args) {
 	var tCacheHit, tInTokAll int
 	for _, a := range byAgent {
 		tCacheHit += a.cacheHit
-		tInTokAll += a.inTok
+		tInTokAll += a.cacheInput
 	}
 	cacheHitRate := 0.0
+	cacheText := "未上报"
 	if tInTokAll > 0 {
 		cacheHitRate = float64(tCacheHit) / float64(tInTokAll)
+		cacheText = pct(cacheHitRate) + " (" + comma(tCacheHit) + "/" + comma(tInTokAll) + " tok)"
 	}
-	printRow("E3  cache_hit_rate", pct(cacheHitRate)+" ("+comma(tCacheHit)+"/"+comma(tInTokAll)+" tok)", "≥90%", cacheHitRate >= 0.90)
+	printRow("E3  cache_hit_rate", cacheText, "≥90%", cacheHitRate >= 0.90)
 	fmt.Println()
 
 	// Self-check: if there were [LLM] lines but nothing parsed, the log format
@@ -666,12 +670,12 @@ func dispatchMetrics(args *cli.Args) {
 		if a == nil || a.calls == 0 {
 			continue
 		}
-		cr := 0.0
-		if a.inTok > 0 {
-			cr = float64(a.cacheHit) / float64(a.inTok)
+		cr := "—"
+		if a.cacheInput > 0 {
+			cr = pct(float64(a.cacheHit) / float64(a.cacheInput))
 		}
 		avg := a.latSum / float64(a.calls)
-		fmt.Printf("%-8s %7d %12s %12s %8.1fs %10s\n", ag, a.calls, comma(a.inTok), comma(a.outTok), avg, pct(cr))
+		fmt.Printf("%-8s %7d %12s %12s %8.1fs %10s\n", ag, a.calls, comma(a.inTok), comma(a.outTok), avg, cr)
 		tCalls += a.calls
 		tIn += a.inTok
 		tOut += a.outTok

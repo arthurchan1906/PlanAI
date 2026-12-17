@@ -1,9 +1,53 @@
 // API 请求封装
 
+const PROJECT_CONTEXT_KEY = "aipmc.projectContext";
+
+// 使用 sessionStorage：每个标签页独立的项目上下文（多标签页可同时操作不同项目），
+// 同一标签页内刷新（切换项目触发 reload）仍保留。
+let projectContext = "";
+try {
+  projectContext = sessionStorage.getItem(PROJECT_CONTEXT_KEY) || "";
+  if (!projectContext) {
+    const legacy = localStorage.getItem(PROJECT_CONTEXT_KEY) || "";
+    if (legacy) {
+      projectContext = legacy;
+      sessionStorage.setItem(PROJECT_CONTEXT_KEY, legacy);
+      localStorage.removeItem(PROJECT_CONTEXT_KEY);
+    }
+  }
+} catch {
+  projectContext = "";
+}
+
+export function getProjectContext() {
+  return projectContext;
+}
+
+export function setProjectContext(path) {
+  projectContext = path || "";
+  try {
+    if (projectContext) sessionStorage.setItem(PROJECT_CONTEXT_KEY, projectContext);
+    else sessionStorage.removeItem(PROJECT_CONTEXT_KEY);
+  } catch {
+    // storage unavailable — memory value still works for this tab
+  }
+}
+
+function projectHeaders() {
+  if (!projectContext) return {};
+  // HTTP header values must be ByteString; encode non-ASCII paths (e.g. /项目/加密软件).
+  return { "X-AIPM-Project": "enc:" + encodeURIComponent(projectContext) };
+}
+
 export async function api(path, options = {}) {
+  const { headers, ...rest } = options;
   const response = await fetch(path, {
-    headers: { "Content-Type": "application/json" },
-    ...options,
+    ...rest,
+    headers: {
+      "Content-Type": "application/json",
+      ...projectHeaders(),
+      ...(headers || {}),
+    },
   });
   if (!response.ok) {
     const text = await response.text();
@@ -17,7 +61,7 @@ export async function chatSendStream(message, sessionId, handlers = {}) {
   console.log("[chatSendStream] calling /pmai/chat/send/stream");
   const response = await fetch("/pmai/chat/send/stream", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...projectHeaders() },
     body: JSON.stringify({ message, session_id: sessionId }),
   });
   if (!response.ok) {

@@ -1,6 +1,11 @@
 package main
 
-import "testing"
+import (
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+)
 
 // deltaMark 必须按数值比较而非字符串——"9.1%" 与 "42.4%" 字符串比较会误判
 // （"9" > "4"），这是修复过的真实缺陷。
@@ -10,9 +15,9 @@ func TestSnapshotDeltaMarkNumericCompare(t *testing.T) {
 		upGood        bool
 		want          string
 	}{
-		{0.091, 0.424, true, "✅ 改善"},  // 9.1% → 42.4%，字符串比较会误判为恶化
+		{0.091, 0.424, true, "✅ 改善"}, // 9.1% → 42.4%，字符串比较会误判为恶化
 		{0.424, 0.091, true, "❌ 恶化"},
-		{7, 1, false, "✅ 改善"},         // action_items 越小越好
+		{7, 1, false, "✅ 改善"}, // action_items 越小越好
 		{0.391566, 0.391566, true, "⚪ 未变"},
 	}
 	for _, c := range cases {
@@ -47,5 +52,26 @@ func TestParseSnapshotTime(t *testing.T) {
 func TestSnapshotConsumptionTotalRateZero(t *testing.T) {
 	if got := consumptionTotalRate(&snapshotDoc{}); got != 0 {
 		t.Errorf("空快照 consumptionTotalRate = %v, want 0", got)
+	}
+}
+
+func TestSnapshotCacheExcludesUnknown(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	dir := filepath.Join(home, ".aipmc", "logs")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	lines := `[2026-12-16 11:21:45] [LLM] agent=codex in_tok=100 out_tok=3 cache_hit=90
+[2026-12-16 11:21:46] [LLM] agent=codex in_tok=200 out_tok=3
+[2026-12-16 11:21:47] [LLM] agent=codex in_tok=50 out_tok=3 cache_hit=0
+[2026-12-16 11:21:48] [LLM] agent=claude in_tok=150 out_tok=3
+`
+	if err := os.WriteFile(filepath.Join(dir, "aipmc.log"), []byte(lines), 0600); err != nil {
+		t.Fatal(err)
+	}
+	got, coverage := snapshotConsumption(time.Time{}, time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC))
+	if coverage != .5 || got["codex"].CacheHitRate != .6 || got["codex"].InTok != 350 || *got["claude"].CacheInput != 0 {
+		t.Fatalf("%v coverage=%f", got, coverage)
 	}
 }

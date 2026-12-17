@@ -195,7 +195,7 @@ func (s *Server) handleMutateRoutes(w http.ResponseWriter, method, path string, 
 			web.SendError(w, 400, "agent is required (claude, codex, opencode, gemini, cursor)")
 			return true
 		}
-		if err := pmdb.SaveCurrentModel(agent, model); err != nil {
+		if err := SwitchAgentModel(agent, model); err != nil {
 			web.SendError(w, 400, err.Error())
 			return true
 		}

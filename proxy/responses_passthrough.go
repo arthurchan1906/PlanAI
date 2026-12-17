@@ -1,14 +1,13 @@
 package proxy
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"io"
 	"net/http"
 	"strings"
 	"time"
-
-	"aipmc/u"
 )
 
 // buildResponsesPassthrough 构造透传目标 URL（{baseURL}/responses）并替换 body 的 model 字段。
@@ -40,7 +39,10 @@ func handleResponsesPassthrough(w http.ResponseWriter, r *http.Request) {
 		body = replaceModelInBody(body, loadCfg().proxyModel)
 	}
 
-	effectiveModelName := route.RealModel
+	effectiveModelName := ""
+	if route != nil {
+		effectiveModelName = route.RealModel
+	}
 	if effectiveModelName == "" {
 		effectiveModelName = loadCfg().proxyModel
 	}
@@ -51,7 +53,7 @@ func handleResponsesPassthrough(w http.ResponseWriter, r *http.Request) {
 	agent := "codex"
 	body = dedupeRequestBody(body, agent)
 	sessionID := extractSessionID(body, r.Header)
-	capID := startCapture(agent, r.Method, r.URL.Path, effectiveModelName, body, copyHeaders(r), nil)
+	capID := startCapture(agent, r.Method, r.URL.Path, effectiveModelName, desktopCaptureBody(body), copyHeaders(r), nil)
 	startTime := time.Now()
 
 	targetURL := loadCfg().upstreamURL + "/responses"
@@ -63,9 +65,13 @@ func handleResponsesPassthrough(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// 支持 streaming：优先字节级透传（上游 SSE → 下游 Codex 原样）
+	var aliases codexToolAliases
+	if route != nil && DeepSeekCodexModel(route.RealModel) != nil {
+		body, aliases = prepareCodexTools(body)
+	}
+
 	if isStreamingResponses(body) {
-		handleResponsesPassthroughStream(w, r, body, targetURL, apiKey, capID, effectiveModelName, startTime, agent)
+		handleResponsesPassthroughStream(w, r, body, targetURL, apiKey, capID, effectiveModelName, startTime, agent, aliases)
 		return
 	}
 
@@ -76,6 +82,9 @@ func handleResponsesPassthrough(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	proxyReq.Header = r.Header.Clone()
+	if len(aliases) > 0 {
+		proxyReq.Header.Set("Accept-Encoding", "identity")
+	}
 	if apiKey != "" {
 		proxyReq.Header.Del("X-Api-Key")
 		proxyReq.Header.Del("Authorization")
@@ -101,23 +110,15 @@ func handleResponsesPassthrough(w http.ResponseWriter, r *http.Request) {
 			w.Header().Add(k, v)
 		}
 	}
+	if len(aliases) > 0 {
+		respBody = aliases.restore(respBody)
+		w.Header().Del("Content-Length")
+	}
 	w.WriteHeader(resp.StatusCode)
 	w.Write(respBody)
 	finishCapture(capID, resp.StatusCode, time.Since(startTime), nil, string(respBody), "")
 
-	if in, out, cacheHit, cacheCreate := extractResponsesStreamUsage(string(respBody)); in > 0 || out > 0 {
-		RecordTokenUsage(TokenUsageRecord{
-			Agent:            agent,
-			Model:            effectiveModelName,
-			PromptTokens:     in,
-			CompletionTokens: out,
-			CacheHitTokens:      cacheHit,
-			CacheCreationTokens: cacheCreate,
-		})
-		SetCaptureTokens(capID, in, out)
-		SetCaptureCacheTokens(capID, cacheHit, cacheCreate)
-		u.LogShared("LLM", "agent=codex session=%s model=%s in_tok=%d out_tok=%d cache_hit=%d cache_create=%d injected=%s lat=%.1fs", sessionID, effectiveModelName, in, out, cacheHit, cacheCreate, injectedFlag(r), time.Since(startTime).Seconds())
-	}
+	recordUsage(r, capID, agent, sessionID, effectiveModelName, startTime, nativeUsage(string(respBody), false))
 }
 
 // isStreamingResponses 从 body 判断是否 streaming。
@@ -132,7 +133,7 @@ func isStreamingResponses(body []byte) bool {
 }
 
 // handleResponsesPassthroughStream 字节级 SSE 透传 streaming 响应。
-func handleResponsesPassthroughStream(w http.ResponseWriter, r *http.Request, body []byte, targetURL, apiKey, capID string, model string, startTime time.Time, agent string) {
+func handleResponsesPassthroughStream(w http.ResponseWriter, r *http.Request, body []byte, targetURL, apiKey, capID string, model string, startTime time.Time, agent string, aliases codexToolAliases) {
 	body = dedupeRequestBody(body, agent)
 	sessionID := extractSessionID(body, r.Header)
 	proxyReq, err := http.NewRequest(r.Method, targetURL, bytes.NewReader(body))
@@ -142,6 +143,9 @@ func handleResponsesPassthroughStream(w http.ResponseWriter, r *http.Request, bo
 		return
 	}
 	proxyReq.Header = r.Header.Clone()
+	if len(aliases) > 0 {
+		proxyReq.Header.Set("Accept-Encoding", "identity")
+	}
 	if apiKey != "" {
 		proxyReq.Header.Del("X-Api-Key")
 		proxyReq.Header.Del("Authorization")
@@ -159,39 +163,53 @@ func handleResponsesPassthroughStream(w http.ResponseWriter, r *http.Request, bo
 			w.Header().Add(k, v)
 		}
 	}
+	if len(aliases) > 0 {
+		w.Header().Del("Content-Length")
+	}
 	w.WriteHeader(resp.StatusCode)
 
 	flusher, _ := w.(http.Flusher)
 	var captureBuf bytes.Buffer
-	tee := io.TeeReader(resp.Body, &captureBuf)
-	buf := make([]byte, 4096)
-	for {
-		n, err := tee.Read(buf)
-		if n > 0 {
-			if _, werr := w.Write(buf[:n]); werr != nil {
-				// Client went away — stop reading the upstream stream.
+	if len(aliases) > 0 && strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream") {
+		reader := bufio.NewReader(resp.Body)
+		for {
+			line, err := reader.ReadBytes('\n')
+			if bytes.HasPrefix(line, []byte("data:")) {
+				raw := bytes.TrimSpace(line[5:])
+				if fixed := aliases.restore(raw); !bytes.Equal(fixed, raw) {
+					line = bytes.Replace(line, raw, fixed, 1)
+				}
+			}
+			captureBuf.Write(line)
+			if _, werr := w.Write(line); werr != nil {
 				break
 			}
-			if flusher != nil {
+			if flusher != nil && len(bytes.TrimSpace(line)) == 0 {
 				flusher.Flush()
 			}
+			if err != nil {
+				break
+			}
 		}
-		if err != nil {
-			break
+	} else {
+		tee := io.TeeReader(resp.Body, &captureBuf)
+		buf := make([]byte, 4096)
+		for {
+			n, err := tee.Read(buf)
+			if n > 0 {
+				if _, werr := w.Write(buf[:n]); werr != nil {
+					// Client went away — stop reading the upstream stream.
+					break
+				}
+				if flusher != nil {
+					flusher.Flush()
+				}
+			}
+			if err != nil {
+				break
+			}
 		}
 	}
 	finishCapture(capID, resp.StatusCode, time.Since(startTime), nil, captureBuf.String(), "")
-	if in, out, cacheHit, cacheCreate := extractResponsesStreamUsage(captureBuf.String()); in > 0 || out > 0 {
-		RecordTokenUsage(TokenUsageRecord{
-			Agent:            agent,
-			Model:            model,
-			PromptTokens:     in,
-			CompletionTokens: out,
-			CacheHitTokens:      cacheHit,
-			CacheCreationTokens: cacheCreate,
-		})
-		SetCaptureTokens(capID, in, out)
-		SetCaptureCacheTokens(capID, cacheHit, cacheCreate)
-		u.LogShared("LLM", "agent=codex session=%s model=%s in_tok=%d out_tok=%d cache_hit=%d cache_create=%d injected=%s lat=%.1fs", sessionID, model, in, out, cacheHit, cacheCreate, injectedFlag(r), time.Since(startTime).Seconds())
-	}
+	recordUsage(r, capID, agent, sessionID, model, startTime, nativeUsage(captureBuf.String(), false))
 }

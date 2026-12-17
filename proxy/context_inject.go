@@ -1190,25 +1190,21 @@ func injectAnthropic(body []byte, block string) []byte {
 	if len(messages) == 0 {
 		return body
 	}
-	for i, m := range messages {
-		msg, ok := m.(map[string]any)
-		if !ok {
-			continue
-		}
-		if msg["role"] == "system" {
-			content, _ := msg["content"].(string)
-			messages[i] = map[string]any{
-				"role":    "system",
-				"content": content + block,
-			}
-			raw["messages"] = messages
-			b, _ := json.Marshal(raw)
-			return b
-		}
+	// Anthropic Messages keeps system instructions outside the turn list.
+	switch system := raw["system"].(type) {
+	case nil:
+		raw["system"] = block
+	case string:
+		raw["system"] = system + "\n" + block
+	case []any:
+		raw["system"] = append(system, map[string]any{"type": "text", "text": block})
+	default:
+		return body
 	}
-	messages = append([]any{map[string]any{"role": "system", "content": block}}, messages...)
-	raw["messages"] = messages
-	b, _ := json.Marshal(raw)
+	b, err := json.Marshal(raw)
+	if err != nil {
+		return body
+	}
 	return b
 }
 

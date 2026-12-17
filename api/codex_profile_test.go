@@ -108,6 +108,7 @@ trusted_hash = "sha256:abc"
 func TestWriteCodexProxyProfile_EndToEnd(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("CODEX_HOME", home+"/.codex")
 	codexDir := home + "/.codex"
 	if err := os.MkdirAll(codexDir, 0755); err != nil {
 		t.Fatal(err)
@@ -142,5 +143,61 @@ approval_mode = "approve"
 		if !strings.Contains(got, want) {
 			t.Errorf("repaired profile missing %q:\n%s", want, got)
 		}
+	}
+}
+
+func TestDeepSeekCatalogProfile(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("CODEX_HOME", home+"/.codex")
+	t.Setenv("USERPROFILE", home)
+	dir := home + "/.codex/"
+	write := func(model string) string {
+		t.Helper()
+		if err := WriteCodexProxyProfile("http://127.0.0.1:19530", model, "medium"); err != nil {
+			t.Fatal(err)
+		}
+		b, err := os.ReadFile(dir + "proxy.config.toml")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	p := write("deepseek-v4-flash-vision-exp")
+	if !strings.Contains(p, `model_reasoning_effort = "high"`) || strings.Count(p, "model_catalog_json") != 1 || strings.Index(p, "model_catalog_json") > strings.Index(p, "[model_providers") || p != write("deepseek-v4-flash-vision-exp") {
+		t.Fatal(p)
+	}
+	data, err := os.ReadFile(dir + "aipmc.models.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), `"context_window": 1048576`) {
+		t.Fatal(string(data))
+	}
+	if p := write("local-model"); strings.Contains(p, "model_catalog_json") || !strings.Contains(p, `model_reasoning_effort = "medium"`) {
+		t.Fatal(p)
+	}
+}
+
+func TestCodexCatalogRespectsCustomSettings(t *testing.T) {
+	p := "model_catalog_json='mine.json'\n[custom]\nmodel = \"nested\"\n"
+	got, err := configureCodexCatalog(p, t.TempDir(), map[string]any{"slug": "deepseek-flash"})
+	if err != nil || got != p {
+		t.Fatal(got, err)
+	}
+	if !strings.Contains(mergeCodexProxyProfile(p, "deepseek-flash", "high", "http://localhost"), `model = "nested"`) {
+		t.Fatal("changed nested model")
+	}
+}
+
+func TestAlphaProfileRoundTrip(t *testing.T) {
+	base := "[model_providers.custom]\nname='local'\n[features]\nother=true\n"
+	got := configureAlphaSearch(base, true)
+	if got != configureAlphaSearch(got, true) || strings.Count(got, "standalone_web_search = true") != 2 || configureAlphaSearch(got, false) != base {
+		t.Fatal(got)
+	}
+	manual := base + "standalone_web_search = false\n"
+	if s := configureAlphaSearch(manual, true); !strings.Contains(s, "standalone_web_search = false") || strings.Count(s, "standalone_web_search") != 2 {
+		t.Fatal(s)
 	}
 }

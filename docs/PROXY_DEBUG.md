@@ -148,6 +148,49 @@ codex -p proxy exec "prompt"         # 非交互模式
 
 ---
 
+### DeepSeek 与 Codex 的上下文窗口
+
+执行 `aipmc models sync-codex` 可单独刷新 `~/.codex/proxy.config.toml`，再用 `codex -p proxy` 新建会话。Web 和 `aipmc models switch` 切换 Codex 模型时也会刷新配置。已打开的会话不会自动更新窗口。
+
+选中 `deepseek-flash`、`deepseek-v4-flash`、`deepseek-v4-flash-vision-exp` 或 `deepseek-v4-pro` 时，代理配置引用 `~/.codex/aipmc.models.json`。这些模型声明 1,048,576 token，按 95% 计算可用约 996,147 token。自动压缩沿用 Codex 默认策略。工具输出的单次截断上限为 10,000 token，和会话窗口分别计算。
+
+若数值仍偏小，检查自定义 `model_catalog_json`、`model_context_window` 和 `model_auto_compact_token_limit`。同步命令会保留这些用户设置。通过代理聊天指令切换上游后也可用同步命令刷新客户端配置。
+
+### Alpha Search 和 MCP 工具按需加载
+
+运行 `aipmc models sync-codex`，启动新版 `aipmc proxy` 并新开 `aipmc codex` 会话。Flash 和 Pro 的代理配置会启用独立搜索。Codex 0.178.0 将此功能标为开发中，启动时可能提示警告。搜索与网页获取按成功请求单独收费，详见 [DeepSeek 官方集成说明](https://api-docs.deepseek.com/quick_start/agent_integrations/codex/)。要停用联网搜索，在代理配置首个表之前写入 `web_search = "disabled"` 并重新打开会话。
+
+Codex 通过 `/v1/alpha/search` 提交查询、打开网页和页内查找。代理使用 Codex 当前模型的 Responses 路由和凭据，转到对应上游的 `/alpha/search`。请求可能包含对话上下文。代理不会给这个端点额外注入项目资料或记录请求正文。
+
+Flash 客户端可通过 `tool_search` 发现需要的 MCP 工具。代理在 `tool_search_output` 中将命名空间展开成函数，在模型调用时还原，保留 Codex 的本地执行和审批机制。Pro 不启用延迟加载。参考 [DeepSeek 工具调用文档](https://api-docs.deepseek.com/guides/tool_calls/)。
+
+### Claude Code 回答了上一轮问题
+
+在一次工具调用结束时，Claude Code 可能把工具结果和新输入放进同一个 user 消息。新版代理先按当前 Claude 模型选择协议，原生 Anthropic 请求把项目背景放在顶层 system。走 Chat Completions 转换时先写入工具结果，再保留本轮用户文字。只有工具结果时，命令检测不再回读旧指令。可运行 `go test ./proxy -run 'TestClaude(Mixed|Native)Turn' -count=1` 验证。
+
+### Computer Use 与 DeepSeek Flash
+
+先在一个终端运行 `aipmc proxy`。在项目目录的另一个终端执行以下命令。
+
+```shell
+aipmc codex --computer-use --check
+aipmc codex --computer-use
+```
+
+`--check` 只检查 Codex、桌面客户端和代理配置的路径，不启动服务或测试系统权限。若缺少代理配置，运行 `aipmc models sync-codex`。启动命令会在配置缺失时自动创建它，优先使用 `CODEX_HOME`。普通 `aipmc codex` 不额外加载桌面工具。旧的 macOS 脚本仍可调用同一入口。
+
+- macOS 使用官方 `~/.codex/computer-use/Codex Computer Use.app` 中的 MCP 客户端。自定义 `CODEX_HOME` 时，组件也应位于该目录的 `computer-use` 下。
+- Windows 使用第三方 [Windows-MCP](https://github.com/CursorTouch/Windows-MCP)。在 Windows 终端使用 `uv tool install windows-mcp` 安装支持 `serve --tools` 的版本，确保 `windows-mcp.exe` 在 PATH 中。也可以设置 `$env:AIPMC_WINDOWS_MCP = 'C:\Users\用户名\.local\bin\windows-mcp.exe'`。下载的 AIPM 程序若未改名，用 `.\aipmc-windows-amd64.exe` 替代命令中的 `aipmc`。
+- WSL 使用 Linux 版 AIPM 和 Codex CLI，Windows 端安装 Windows-MCP。需启用 WSL 的 Windows 程序互操作。若 PATH 中找不到客户端，运行 `export AIPMC_WINDOWS_MCP='/mnt/c/Users/用户名/.local/bin/windows-mcp.exe'`。保持 Windows 桌面处于活动状态。
+
+Windows 和 WSL 仅请求 Screenshot、Snapshot、Click、Type、Scroll、Move、Shortcut 七个工具。请在交互模式使用，默认逐次确认，`codex exec` 无法弹出审批。启动器不会自动安装组件或修改系统权限。
+
+当 Codex 已经加载 Computer Use MCP 并通过 Responses 路由使用 Flash 时，AIPM 会把客户端声明的 `mcp__computer_use` 命名空间展开为普通函数，并在 JSON 或 SSE 响应中还原工具名和命名空间。只有当次请求声明的工具才会还原。此转换不会启动桌面服务，也不授予任何系统权限。
+
+工具返回的截图和窗口文字会随下一轮请求发往模型供应商。包含该命名空间和函数结果的 Responses 透传请求会在代理检查页和可选请求抓包文件中省略正文。测试时请只打开允许模型看到的内容。
+
+可运行 `go test ./proxy -run 'Test(ResponsesComputerUse|ComputerUse|DesktopCapture)'` 核对转换和抓包行为。这些测试使用模拟上游，无法判断桌面服务是否已获得 macOS 授权。
+
 ### Cursor
 
 在 Settings → Models → OpenAI API 中设置：

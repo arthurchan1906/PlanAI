@@ -28,17 +28,15 @@ func (a *ClaudeAdapter) ParseRequest(r *http.Request) (*UnifiedReq, error) {
 		return nil, err
 	}
 
-	
-
 	return a.toUnified(&req), nil
 }
 
 func (a *ClaudeAdapter) toUnified(req *AnthropicRequest) *UnifiedReq {
 	chat := &UnifiedReq{
 		VirtualModel: req.Model,
-		Model:    effectiveModel(req.Model),
-		Stream:   req.Stream,
-		MaxTokens: &req.MaxTokens,
+		Model:        effectiveModel(req.Model),
+		Stream:       req.Stream,
+		MaxTokens:    &req.MaxTokens,
 	}
 
 	var messages []UnifiedMsg
@@ -205,7 +203,7 @@ func convertClaudeMessage(am AnthropicMessage) []UnifiedMsg {
 
 	case []any:
 		var texts []string
-			var thinking string
+		var thinking string
 		var toolCalls []UnifiedToolCall
 		var toolResults []struct {
 			ID      string
@@ -273,6 +271,11 @@ func convertClaudeMessage(am AnthropicMessage) []UnifiedMsg {
 		} else if len(toolResults) > 0 {
 			for _, tr := range toolResults {
 				out = append(out, UnifiedMsg{Role: "tool", ToolCallID: tr.ID, Content: tr.Content})
+			}
+			// Claude may append the next user turn after tool results in
+			// the same content array. Preserve it after all tool replies.
+			if len(texts) > 0 && role == "user" {
+				out = append(out, UnifiedMsg{Role: role, Content: strings.Join(texts, "\n")})
 			}
 		} else if len(texts) > 0 {
 			out = append(out, UnifiedMsg{Role: role, Content: strings.Join(texts, ""), Thinking: thinking})

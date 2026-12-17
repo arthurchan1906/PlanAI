@@ -291,9 +291,15 @@ func (r *ModelRouter) ListCodexModels() []map[string]any {
 		if display == "" {
 			display = slug
 		}
+		if model := DeepSeekCodexModel(slug); model != nil {
+			model["display_name"] = display
+			model["priority"] = vm.Priority
+			models = append(models, model)
+			continue
+		}
 		shellType := "local"
 
-		var reasonLevels []map[string]string
+		reasonLevels := []map[string]string{}
 		if vm.Tags != nil {
 			for _, t := range vm.Tags {
 				if t == "reasoning" {

@@ -12,9 +12,9 @@ import (
 
 // Server is the HTTP API handler for /pmai/* routes.
 type Server struct {
-	deps      Deps
-	sessions  []agentSession
-	sessionsMu sync.Mutex
+	deps         Deps
+	sessions     []agentSession
+	sessionsMu   sync.Mutex
 	sessionsInit sync.Once
 }
 
@@ -44,7 +44,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	r.Body = io.NopCloser(strings.NewReader(string(rawBody))) // rewind for readBody
 	body := readBody(r)
 
-	if s.handleChatRoutes(w, method, path, q, body) {
+	if s.handleChatRoutes(w, r, method, path, q, body) {
 		return
 	}
 	if s.handleWebRoutes(w, method, path, rawBody) {

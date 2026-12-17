@@ -34,7 +34,10 @@ aipmc serve       # 一条命令：Web UI (:8720) + 代理 (:19530) + 后台 pip
 aipmc proxy                       # 只启动协议代理（供 aipmc agent 等单独使用）
 aipmc serve --project <路径>      # 指定项目目录
 aipmc serve --profile <name>      # 指定凭据 profile（见第 4 节）
+aipmc serve --web-port <端口>     # 指定 Web 端口（未指定且端口被其他已注册项目占用时自动顺延）
 ```
+
+Web 右上角「工作目录」可按名称或路径搜索并切换已注册项目（来自 `~/.aipmc/projects.json`）：选择仅在当前标签页生效，刷新后保留。切换后项目页面、写操作、Chat 都作用于所选项目；选中尚未启动的项目时，后台会自动拉起该项目的 worker serve（日志在 `~/.aipmc/logs/serve-worker-*.log`），主 serve 退出时自动回收。
 
 ## 3. Agent 接入（核心路径：Claude Code / Codex CLI）
 
@@ -47,6 +50,8 @@ aipmc setup codex
 aipmc agent claude
 aipmc agent codex
 ```
+
+需要桌面操作时可用 `aipmc codex --computer-use` 启动。先用 `aipmc codex --computer-use --check` 检查依赖，参见 [macOS、Windows 和 WSL 配置](PROXY_DEBUG.md#computer-use-与-deepseek-flash)。
 
 > 其他平台（gemini / cursor / opencode / windsurf / cline / roo）也有 `aipmc setup` 入口，但未经过真实流量打磨，边界可能有毛刺。
 

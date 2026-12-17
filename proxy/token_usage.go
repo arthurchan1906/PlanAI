@@ -2,37 +2,44 @@ package proxy
 
 import (
 	"encoding/json"
+	"fmt"
+	"net/http"
 	"strings"
 	"sync"
 	"time"
+
+	"aipmc/u"
 )
 
 // TokenUsageRecord captures token consumption for a single LLM API call.
 type TokenUsageRecord struct {
-	Time              string `json:"time"`
-	Agent             string `json:"agent"`
-	Model             string `json:"model"`
-	PromptTokens      int    `json:"prompt_tokens"`
-	CompletionTokens  int    `json:"completion_tokens"`
-	CacheHitTokens    int    `json:"cache_hit_tokens"`
-	CacheCreationTokens int  `json:"cache_creation_tokens"`
+	Time                string `json:"time"`
+	Agent               string `json:"agent"`
+	Model               string `json:"model"`
+	PromptTokens        int    `json:"prompt_tokens"`
+	CompletionTokens    int    `json:"completion_tokens"`
+	CacheReported       bool   `json:"cache_reported"`
+	CacheHitTokens      int    `json:"cache_hit_tokens"`
+	CacheCreationTokens int    `json:"cache_creation_tokens"`
 }
 
 // In-memory ring buffer — same pattern as captureLog in inspect.go.
 var (
-	tokenUsageMu   sync.Mutex
-	tokenUsageLog  []TokenUsageRecord
-	maxTokenUsage  = 5000
-	tokenUsageAgg  TokenUsageAggregate
+	tokenUsageMu  sync.Mutex
+	tokenUsageLog []TokenUsageRecord
+	maxTokenUsage = 5000
+	tokenUsageAgg TokenUsageAggregate
 )
 
 // TokenUsageAggregate holds running totals.
 type TokenUsageAggregate struct {
-	TotalPromptTokens      int `json:"total_prompt_tokens"`
-	TotalCompletionTokens  int `json:"total_completion_tokens"`
-	TotalCacheHitTokens    int `json:"total_cache_hit_tokens"`
+	CacheReportedCalls       int `json:"cache_reported_calls"`
+	CacheReportedInput       int `json:"cache_reported_input_tokens"`
+	TotalPromptTokens        int `json:"total_prompt_tokens"`
+	TotalCompletionTokens    int `json:"total_completion_tokens"`
+	TotalCacheHitTokens      int `json:"total_cache_hit_tokens"`
 	TotalCacheCreationTokens int `json:"total_cache_creation_tokens"`
-	TotalCalls             int `json:"total_calls"`
+	TotalCalls               int `json:"total_calls"`
 }
 
 // RecordTokenUsage appends a token usage record to the in-memory ring buffer.
@@ -54,6 +61,10 @@ func RecordTokenUsage(r TokenUsageRecord) {
 	tokenUsageAgg.TotalCompletionTokens += r.CompletionTokens
 	tokenUsageAgg.TotalCacheHitTokens += r.CacheHitTokens
 	tokenUsageAgg.TotalCacheCreationTokens += r.CacheCreationTokens
+	if r.CacheReported {
+		tokenUsageAgg.CacheReportedCalls++
+		tokenUsageAgg.CacheReportedInput += r.PromptTokens
+	}
 	tokenUsageAgg.TotalCalls++
 }
 
@@ -68,128 +79,118 @@ func TokenUsageSnapshot() ([]TokenUsageRecord, TokenUsageAggregate) {
 	return entries, agg
 }
 
-// extractAnthropicStreamUsage scans an Anthropic Messages API SSE stream body
-// and extracts token usage from all events that carry usage information.
-//
-// Anthropic SSE format:
-//	message_start  → usage.input_tokens
-//	message_delta  → usage.output_tokens
-//	message_stop   → no usage
-//
-// This scans every data: line and accumulates the highest seen value for each
-// token type, so it is robust regardless of which event carries the usage or
-// which implementation quirks the upstream has.
-func extractAnthropicStreamUsage(body string) (inputTokens, outputTokens, cacheHitTokens, cacheCreationTokens int) {
-	lines := strings.Split(body, "\n")
-	for _, line := range lines {
-		line = strings.TrimRight(line, "\r")
-		if !strings.HasPrefix(line, "data: ") {
-			continue
-		}
-		data := strings.TrimPrefix(line, "data: ")
-		var event struct {
-			Usage struct {
-				InputTokens              int `json:"input_tokens"`
-				OutputTokens             int `json:"output_tokens"`
-				CacheReadInputTokens     int `json:"cache_read_input_tokens"`
-				CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
-			} `json:"usage"`
-		}
-		if json.Unmarshal([]byte(data), &event) != nil {
-			continue
-		}
-		if event.Usage.InputTokens > 0 {
-			inputTokens = event.Usage.InputTokens
-		}
-		if event.Usage.OutputTokens > 0 {
-			outputTokens = event.Usage.OutputTokens
-		}
-		if event.Usage.CacheReadInputTokens > 0 {
-			cacheHitTokens = event.Usage.CacheReadInputTokens
-		}
-		if event.Usage.CacheCreationInputTokens > 0 {
-			cacheCreationTokens = event.Usage.CacheCreationInputTokens
-		}
-	}
-	return
-}
-
-// responsesUsage mirrors the usage object in both positions where DeepSeek
-// Responses can carry it: top-level (non-stream JSON) and nested inside the
-// response object (SSE response.completed — the actual wire shape, 8/13 实测).
-type responsesUsage struct {
-	InputTokens              int `json:"input_tokens"`
-	OutputTokens             int `json:"output_tokens"`
-	CacheReadInputTokens     int `json:"cache_read_input_tokens"`
-	CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
-	InputTokensDetails       struct {
-		CachedTokens int `json:"cached_tokens"`
+// Preserve explicit zeros: absence of a cache field does not mean a miss.
+type wireUsage struct {
+	Input   *int `json:"input_tokens"`
+	Output  *int `json:"output_tokens"`
+	Created *int `json:"cache_creation_input_tokens"`
+	Read    *int `json:"cache_read_input_tokens"`
+	Hit     *int `json:"prompt_cache_hit_tokens"`
+	Details struct {
+		Cached *int `json:"cached_tokens"`
 	} `json:"input_tokens_details"`
+	PromptDetails struct {
+		Cached *int `json:"cached_tokens"`
+	} `json:"prompt_tokens_details"`
 }
 
-// extractResponsesStreamUsage 从上游 Responses API 响应中解析 token 用量。
-// 支持三种形态：
-//   - 纯 JSON（非流式）：整个 body 是 response 对象，usage 在顶层
-//   - SSE data: 行：usage 可能在顶层（网关兼容），也可能在 response.usage
-//     （DeepSeek 8/12 起真实形态——response.completed 事件内）
-// 缓存命中两种字段都认：usage.input_tokens_details.cached_tokens（规范）
-// 与 usage.cache_read_input_tokens（网关兼容），优先 cached_tokens。
-func extractResponsesStreamUsage(body string) (inputTokens, outputTokens, cacheHitTokens, cacheCreationTokens int) {
-	// 纯 JSON（非流式）：单次解析整个 body。
-	var plain struct {
-		Usage responsesUsage `json:"usage"`
-	}
-	if json.Unmarshal([]byte(body), &plain) == nil && (plain.Usage.InputTokens > 0 || plain.Usage.OutputTokens > 0) {
-		return usageToTokens(plain.Usage)
-	}
-
-	lines := strings.Split(body, "\n")
-	for _, line := range lines {
-		line = strings.TrimRight(line, "\r")
-		if !strings.HasPrefix(line, "data: ") {
-			continue
+func (w wireUsage) cached() (int, bool) {
+	for _, n := range []*int{w.Details.Cached, w.Hit, w.PromptDetails.Cached, w.Read} {
+		if n != nil {
+			return *n, true
 		}
-		data := strings.TrimPrefix(line, "data: ")
+	}
+	return 0, false
+}
+
+// Native Messages reports uncached input, reads and writes separately.
+// Responses includes cache hits in input_tokens. Prefer the final reported value of each field, so
+// merge fields across events without adding successive message_delta totals.
+func nativeUsage(body string, anthropic bool) UnifiedUsage {
+	var result UnifiedUsage
+	parse := func(data string) {
+		if !strings.Contains(data, `"usage"`) {
+			return
+		}
 		var event struct {
-			Type     string        `json:"type"`
-			Usage    responsesUsage `json:"usage"`
+			Usage   *wireUsage `json:"usage"`
+			Message struct {
+				Usage *wireUsage `json:"usage"`
+			} `json:"message"`
 			Response struct {
-				Usage responsesUsage `json:"usage"`
+				Usage *wireUsage `json:"usage"`
 			} `json:"response"`
 		}
 		if json.Unmarshal([]byte(data), &event) != nil {
-			continue
+			return
 		}
-		// Top-level usage first, then response.usage (DeepSeek wire shape).
-		u := event.Usage
-		if u.InputTokens == 0 && u.OutputTokens == 0 {
-			u = event.Response.Usage
-		}
-		if event.Type == "response.completed" || u.InputTokens > 0 || u.OutputTokens > 0 {
-			in, out, hit, create := usageToTokens(u)
-			if in > 0 {
-				inputTokens = in
+		for _, v := range []*wireUsage{event.Message.Usage, event.Response.Usage, event.Usage} {
+			if v == nil {
+				continue
 			}
-			if out > 0 {
-				outputTokens = out
+			if v.Input != nil {
+				result.PromptTokens = *v.Input
 			}
-			if hit > 0 {
-				cacheHitTokens = hit
+			if v.Output != nil {
+				result.CompletionTokens = *v.Output
 			}
-			if create > 0 {
-				cacheCreationTokens = create
+			if v.Created != nil {
+				result.CacheCreationTokens = *v.Created
+			}
+			if n, ok := v.cached(); ok {
+				result.CacheReported = true
+				result.CacheHitTokens = n
 			}
 		}
 	}
-	return
+	body = strings.TrimSpace(body)
+	if strings.HasPrefix(body, "{") {
+		parse(body)
+	} else {
+		for line := range strings.SplitSeq(body, "\n") {
+			if data, ok := strings.CutPrefix(line, "data:"); ok {
+				parse(strings.TrimSpace(data))
+			}
+		}
+	}
+	if anthropic {
+		result.PromptTokens += result.CacheHitTokens + result.CacheCreationTokens
+	}
+	return result
 }
 
-// usageToTokens normalizes a responsesUsage into the four token counters,
-// preferring cached_tokens over the gateway cache_read_input_tokens field.
-func usageToTokens(u responsesUsage) (in, out, hit, create int) {
-	hit = u.InputTokensDetails.CachedTokens
-	if hit == 0 {
-		hit = u.CacheReadInputTokens
+func (o *OpenAIUsage) UnmarshalJSON(b []byte) error {
+	var v struct {
+		Prompt     int `json:"prompt_tokens"`
+		Completion int `json:"completion_tokens"`
+		Total      int `json:"total_tokens"`
+		wireUsage
 	}
-	return u.InputTokens, u.OutputTokens, hit, u.CacheCreationInputTokens
+	if err := json.Unmarshal(b, &v); err != nil {
+		return err
+	}
+	*o = OpenAIUsage{PromptTokens: v.Prompt, CompletionTokens: v.Completion, TotalTokens: v.Total}
+	o.CacheHitTokens, o.CacheReported = v.cached()
+	return nil
+}
+
+func (o *OpenAIUsage) unifiedUsage() UnifiedUsage {
+	if o == nil {
+		return UnifiedUsage{}
+	}
+	return UnifiedUsage{PromptTokens: o.PromptTokens, CompletionTokens: o.CompletionTokens, TotalTokens: o.PromptTokens + o.CompletionTokens, CacheHitTokens: o.CacheHitTokens, CacheReported: o.CacheReported}
+}
+
+// All proxy protocols publish the same counters to capture, tokens and logs.
+func recordUsage(r *http.Request, capID, agent, sessionID, model string, start time.Time, v UnifiedUsage) {
+	known := v.CacheReported && v.PromptTokens > 0 && v.CacheHitTokens >= 0 && v.CacheHitTokens <= v.PromptTokens
+	rec := TokenUsageRecord{Agent: agent, Model: model, PromptTokens: v.PromptTokens, CompletionTokens: v.CompletionTokens, CacheCreationTokens: v.CacheCreationTokens, CacheReported: known}
+	extra := ""
+	if known {
+		rec.CacheHitTokens = v.CacheHitTokens
+		extra = fmt.Sprintf(" cache_hit=%d cache_create=%d", v.CacheHitTokens, v.CacheCreationTokens)
+	}
+	RecordTokenUsage(rec)
+	setCaptureUsage(capID, rec)
+	u.LogShared("LLM", "agent=%s session=%s model=%s in_tok=%d out_tok=%d%s injected=%s lat=%.1fs", agent, sessionID, model, v.PromptTokens, v.CompletionTokens, extra, injectedFlag(r), time.Since(start).Seconds())
 }
