@@ -217,3 +217,11 @@ Windows 和 WSL 仅请求 Screenshot、Snapshot、Click、Type、Scroll、Move�
 - llama-server: stdout，`--reasoning off` 是否生效看 `init: chat template, thinking = 0`
 - Gemini CLI hooks: `~/.gemini/tmp/aipmc/` 下 hook 输出
 - Codex hooks: `~/.codex/hooks/` 下 hook 输出
+
+### DeepSeek 上下文缓存
+
+当路由后的模型名以 `deepseek-` 开头时，代理默认稳定工具列表中连续的普通函数顺序。内置工具和命名空间保留原位，含重复函数名或显式缓存边界的列表保持原顺序。
+
+Codex 原生 Responses 请求会将 AIPM 项目上下文作为独立的 `system` 消息放在最后一条用户消息之前。项目资料更新时，之前的对话仍可作为公共前缀。新用户轮次会移动注入位置，因此上一轮的部分内容可能需要重新计算。字符串输入、缺少用户消息的常规请求沿用 `instructions` 注入。Claude 保留顶层 `system`。
+
+用 `AIPMC_DEEPSEEK_PREFIX=0 aipmc proxy` 启动代理可关闭上述优化，便于对照。对比时固定模型和任务，查看代理页中已上报请求的缓存命中 token 数与输入 token 数之比。首次请求和切换策略后的请求可能需要重新建立缓存。

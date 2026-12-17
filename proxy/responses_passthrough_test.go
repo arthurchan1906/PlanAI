@@ -70,7 +70,7 @@ func TestResponsesPassthroughForwardsNativeBody(t *testing.T) {
 	// 端到端驱动 handler，断言上游真正收到替换后的原生 body。
 	req := httptest.NewRequest("POST", "/v1/responses", strings.NewReader(string(body)))
 	rec := httptest.NewRecorder()
-	handleResponsesPassthrough(rec, req)
+	handleResponsesPassthrough(rec, req, "")
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status: got %d want 200", rec.Code)
@@ -83,6 +83,16 @@ func TestResponsesPassthroughForwardsNativeBody(t *testing.T) {
 	}
 	if strings.Contains(string(gotBody), `"deepseek-v4-flash"`) {
 		t.Fatalf("virtual model leaked upstream: %s", gotBody)
+	}
+	for _, enabled := range []string{"1", "0"} {
+		t.Setenv("AIPMC_DEEPSEEK_PREFIX", enabled)
+		req := httptest.NewRequest("POST", "/responses", strings.NewReader(string(body)))
+		rec := httptest.NewRecorder()
+		handleResponsesPassthrough(rec, req, "project-note")
+		got := string(gotBody)
+		if rec.Code != 200 || strings.Count(got, "project-note") != 1 || !strings.Contains(got, `"content":"hi"`) || strings.Contains(got, `"role":"system"`) != (enabled == "1") || strings.Contains(got, `"instructions":"project-note"`) != (enabled == "0") {
+			t.Fatalf("prefix=%s status=%d got %s", enabled, rec.Code, got)
+		}
 	}
 }
 

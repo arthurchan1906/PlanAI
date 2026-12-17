@@ -51,6 +51,9 @@ func handleAnthropicPassthrough(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 5. Start capture recording
+	if useDeepSeekPrefix(effectiveModelName) {
+		body = deepSeekPrefix(body, "")
+	}
 	agent := "claude"
 	body = dedupeRequestBody(body, agent)
 	sessionID := extractSessionID(body, r.Header)

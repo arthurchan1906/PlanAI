@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -142,11 +143,19 @@ func copyUpstreamHeaders(dst http.Header, src http.Header, apiKey string) {
 	}
 }
 
+func prepareChatUpstream(virtualModel, endpoint, agent string, body any, apiKey *string) (string, []byte) {
+	bodyJSON, _ := json.Marshal(body)
+	url, bodyJSON := resolveVirtualRoute(virtualModel, endpoint, agent, bodyJSON, apiKey)
+	if bytes.Contains(bodyJSON, []byte(`"tools"`)) && useDeepSeekPrefix(peekModel(bodyJSON)) {
+		bodyJSON = deepSeekPrefix(bodyJSON, "")
+	}
+	return url, bodyJSON
+}
+
 // forwardToUpstream sends a non-streaming POST request to the upstream endpoint.
 // origReq is the original agent request, used to copy relevant headers.
 func forwardToUpstream(endpoint string, body any, apiKey string, virtualModel, agent string, origReq *http.Request) ([]byte, error) {
-	bodyJSON, _ := json.Marshal(body)
-	url, bodyJSON := resolveVirtualRoute(virtualModel, endpoint, agent, bodyJSON, &apiKey)
+	url, bodyJSON := prepareChatUpstream(virtualModel, endpoint, agent, body, &apiKey)
 
 	req, _ := http.NewRequest("POST", url, strings.NewReader(string(bodyJSON)))
 	copyUpstreamHeaders(req.Header, origReq.Header, apiKey)
@@ -172,8 +181,7 @@ func forwardToUpstream(endpoint string, body any, apiKey string, virtualModel, a
 // The caller MUST close the returned body when done.
 // origReq is the original agent request, used to copy relevant headers.
 func forwardToUpstreamStream(endpoint string, body any, apiKey string, virtualModel, agent string, origReq *http.Request) (io.ReadCloser, error) {
-	bodyJSON, _ := json.Marshal(body)
-	url, bodyJSON := resolveVirtualRoute(virtualModel, endpoint, agent, bodyJSON, &apiKey)
+	url, bodyJSON := prepareChatUpstream(virtualModel, endpoint, agent, body, &apiKey)
 
 	req, _ := http.NewRequest("POST", url, strings.NewReader(string(bodyJSON)))
 	copyUpstreamHeaders(req.Header, origReq.Header, apiKey)

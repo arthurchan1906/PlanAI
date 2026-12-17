@@ -189,22 +189,24 @@ func requestProjectRoots(body []byte) (string, bool) {
 	return root, false
 }
 
-// InjectSessionContext prepends recent session goals into the system message
-// of a proxy request. One injection per agent per unique content (content-hash
-// based deduplication). Content is capped at maxInjectChars.
-// If the request body contains file paths (from code context), file→task
-// associations are added to help the agent understand which PM entities
-// are related to the files it's working on.
+// InjectSessionContext applies fresh project context on every request.
 func InjectSessionContext(body []byte, agent string, header http.Header) []byte {
+	if block := sessionContextBlock(body, agent, header); block != "" {
+		return injectIntoPrompt(body, block, agent)
+	}
+	return body
+}
+
+func sessionContextBlock(body []byte, agent string, header http.Header) string {
 	// A/B 开关（8/17 实验）：AIPMC_INJECT=0 关闭注入，默认开启（生产不变）。
 	// 关闭用于隔离「注入 SP 抖动」对 deepseek prefix cache 的独立影响。
 	if os.Getenv("AIPMC_INJECT") == "0" {
-		return body
+		return ""
 	}
 	proj := injectProjectForRequest(body)
 	if proj == "" || proj != currentInjectProject() {
 		u.LogShared("INJECT", "skip agent=%s reason=project_mismatch", agent)
-		return body
+		return ""
 	}
 	goals, warnings, actionItems, blockHash := getCachedContext(proj)
 	guidelines := loadGuidelines(proj)
@@ -225,7 +227,7 @@ func InjectSessionContext(body []byte, agent string, header http.Header) []byte 
 	}
 	if len(goals) == 0 && len(fileAssoc) == 0 && len(anchor) == 0 && len(guidelines) == 0 {
 		u.LogShared("INJECT", "skip project=%s agent=%s session=%s req=%s reason=no_summary_data", proj, agent, sessionID, reqID)
-		return body
+		return ""
 	}
 
 	// Include fileAssoc in the content hash so file-context changes
@@ -241,9 +243,9 @@ func InjectSessionContext(body []byte, agent string, header http.Header) []byte 
 	// block（排序后内容逐字节稳定），SP 全程一致、缓存连续。shouldInject 仅
 	// 保留 same_content 观测点，跳过 tracker 更新与 inject 明细日志。
 	sameContent := !shouldInject(agent, sessionID, reqID, fullHash, proj)
-	result := injectIntoPrompt(body, block, agent)
+
 	if sameContent {
-		return result
+		return block
 	}
 	injectTracker.Store(agent, injectState{lastAt: time.Now(), contentHash: fullHash})
 	u.LogShared("INJECT", "agent=%s project=%s session=%s req=%s hash=%s goals=%d warnings=%d actions=%d file_total=%d anchor=%d guidelines=%d guide_del=%d chars=%d",
@@ -263,7 +265,7 @@ func InjectSessionContext(body []byte, agent string, header http.Header) []byte 
 		source = "guidelines_only"
 	}
 	writeInjectLog(proj, agent, sessionID, reqID, source, fullHash, len(block), sc.total() > 0, goals, warnings, actionItems, fileAssoc, anchor, guidelines)
-	return result
+	return block
 }
 
 // writeInjectLog records one actual injection into inject_log. Failure must

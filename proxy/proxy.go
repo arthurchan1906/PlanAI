@@ -203,7 +203,7 @@ func detectAgent(path string) string {
 	switch {
 	case strings.Contains(path, ":generateContent") || strings.Contains(path, ":streamGenerateContent"):
 		return "gemini"
-	case strings.Contains(path, "/v1/responses"):
+	case path == "/responses" || strings.Contains(path, "/v1/responses"):
 		return "codex"
 	case strings.Contains(path, "/chat/completions"):
 		return "opencode"
@@ -364,9 +364,11 @@ func handler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if !intercepted {
-		origLen := len(body)
-		body = InjectSessionContext(body, agent, r.Header)
-		if len(body) != origLen {
+		block := sessionContextBlock(body, agent, r.Header)
+		if block != "" {
+			if path != "/responses" && path != "/v1/responses" {
+				body = injectIntoPrompt(body, block, agent)
+			}
 			r = r.WithContext(context.WithValue(r.Context(), ctxInjected, true))
 		}
 		r.Body = io.NopCloser(bytes.NewReader(body))
@@ -415,8 +417,11 @@ func handler(w http.ResponseWriter, r *http.Request) {
 				model = cm
 			}
 			if model != "" && router.ShouldPassthroughResponses(model) {
-				handleResponsesPassthrough(rw, r)
+				handleResponsesPassthrough(rw, r, block)
 			} else {
+				if block != "" {
+					r.Body = io.NopCloser(bytes.NewReader(injectCodex(body, block)))
+				}
 				handleCodexUnified(rw, r)
 			}
 		case path == "/v1/chat/completions":

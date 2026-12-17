@@ -53,7 +53,7 @@ func TestResponsesComputerUseImageRoundTrip(t *testing.T) {
 	}
 	storeCfg(&proxyCfg{router: &ModelRouter{registry: reg}})
 	rec := httptest.NewRecorder()
-	handleResponsesPassthrough(rec, httptest.NewRequest("POST", "/v1/responses", strings.NewReader(body)))
+	handleResponsesPassthrough(rec, httptest.NewRequest("POST", "/v1/responses", strings.NewReader(body)), "")
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "resp_cu") {
 		t.Fatalf("proxy response %d: %s", rec.Code, rec.Body.String())
 	}

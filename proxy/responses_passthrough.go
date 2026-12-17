@@ -17,7 +17,7 @@ func buildResponsesPassthrough(baseURL, realModel string, body []byte) (string, 
 
 // handleResponsesPassthrough 把 Codex 的原生 Responses body 直接转发到
 // provider 的 {ResponsesURL}/responses 端点，字节级 SSE 透传，不做协议翻译。
-func handleResponsesPassthrough(w http.ResponseWriter, r *http.Request) {
+func handleResponsesPassthrough(w http.ResponseWriter, r *http.Request, block string) {
 	body, _ := io.ReadAll(r.Body)
 	r.Body.Close()
 
@@ -50,6 +50,11 @@ func handleResponsesPassthrough(w http.ResponseWriter, r *http.Request) {
 		effectiveModelName = peekedModel
 	}
 
+	if useDeepSeekPrefix(effectiveModelName) {
+		body = deepSeekPrefix(body, block)
+	} else if block != "" {
+		body = injectCodex(body, block)
+	}
 	agent := "codex"
 	body = dedupeRequestBody(body, agent)
 	sessionID := extractSessionID(body, r.Header)
