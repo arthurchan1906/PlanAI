@@ -24,18 +24,88 @@ func prepareCodexTools(body []byte) ([]byte, codexToolAliases) {
 		return body, nil
 	}
 	names := codexToolAliases{}
-	reserved := map[string]bool{}
-	flatten := func(container map[string]any) bool {
+	// Upstream rejects requests whose tool names repeat. Codex's repeated
+	// tool_search_output items re-declare previously loaded tools, so keep
+	// the first declaration of each name and drop the later copies.
+	seen := map[string]bool{}
+	if tools, ok := req["tools"].([]any); ok {
+		for _, raw := range tools {
+			t, _ := raw.(map[string]any)
+			if t["type"] == "namespace" {
+				continue
+			}
+			if n, _ := t["name"].(string); n != "" {
+				seen[n] = true
+			}
+		}
+	}
+	// Non-flattened namespaces (e.g. goals) are merged into their first
+	// declaration so repeated tool_search_output entries do not duplicate
+	// the namespace block either.
+	mergedNamespaces := map[string]map[string]any{}
+	flatten := func(container map[string]any, nested bool) bool {
 		tools, ok := container["tools"].([]any)
 		if !ok {
 			return true
 		}
-		var flat []any
+		flat := make([]any, 0, len(tools))
 		for _, raw := range tools {
 			t, _ := raw.(map[string]any)
 			ns, _ := t["name"].(string)
 			if t["type"] != "namespace" || (ns != "web" && !strings.HasPrefix(ns, "mcp__")) {
-				reserved[ns] = true
+				if t["type"] == "namespace" && ns != "" {
+					children, _ := t["tools"].([]any)
+					first, exists := mergedNamespaces[ns]
+					if exists {
+						if !nested {
+							return false
+						}
+						firstChildren, _ := first["tools"].([]any)
+						for _, v := range children {
+							child, _ := v.(map[string]any)
+							name, _ := child["name"].(string)
+							key := ns + "__" + name
+							if name == "" || seen[key] {
+								continue
+							}
+							seen[key] = true
+							firstChildren = append(firstChildren, v)
+						}
+						first["tools"] = firstChildren
+						continue
+					}
+					kept := make([]any, 0, len(children))
+					for _, v := range children {
+						child, _ := v.(map[string]any)
+						name, _ := child["name"].(string)
+						key := ns + "__" + name
+						if name != "" && seen[key] {
+							if !nested {
+								return false
+							}
+							continue
+						}
+						if name != "" {
+							seen[key] = true
+						}
+						kept = append(kept, v)
+					}
+					if len(children) > 0 && len(kept) == 0 {
+						continue
+					}
+					if len(children) > 0 {
+						t["tools"] = kept
+					}
+					mergedNamespaces[ns] = t
+					flat = append(flat, raw)
+					continue
+				}
+				if ns != "" {
+					if seen[ns] && nested {
+						continue
+					}
+					seen[ns] = true
+				}
 				flat = append(flat, raw)
 				continue
 			}
@@ -51,33 +121,33 @@ func prepareCodexTools(body []byte) ([]byte, codexToolAliases) {
 				if old, exists := names[alias]; exists && old != pair {
 					return false
 				}
+				if seen[alias] {
+					if !nested {
+						return false
+					}
+					continue
+				}
 				names[alias] = pair
+				seen[alias] = true
 				fn["name"] = alias
 				flat = append(flat, fn)
 			}
 		}
-		if len(flat) > 0 {
-			container["tools"] = flat
-		}
+		container["tools"] = flat
 		return true
 	}
-	if !flatten(req) {
+	if !flatten(req, false) {
 		return body, nil
 	}
 	input, _ := req["input"].([]any)
 	for _, raw := range input {
 		item, _ := raw.(map[string]any)
-		if item["type"] == "tool_search_output" && !flatten(item) {
+		if item["type"] == "tool_search_output" && !flatten(item, true) {
 			return body, nil
 		}
 	}
 	if len(names) == 0 {
 		return body, nil
-	}
-	for alias := range names {
-		if reserved[alias] {
-			return body, nil
-		}
 	}
 	for _, raw := range input {
 		item, _ := raw.(map[string]any)
