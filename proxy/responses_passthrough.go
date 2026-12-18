@@ -87,9 +87,8 @@ func handleResponsesPassthrough(w http.ResponseWriter, r *http.Request, block st
 		return
 	}
 	proxyReq.Header = r.Header.Clone()
-	if len(aliases) > 0 {
-		proxyReq.Header.Set("Accept-Encoding", "identity")
-	}
+	// Keep upstream responses uncompressed so SSE capture and usage parsing see plaintext.
+	proxyReq.Header.Set("Accept-Encoding", "identity")
 	if apiKey != "" {
 		proxyReq.Header.Del("X-Api-Key")
 		proxyReq.Header.Del("Authorization")

@@ -2,9 +2,55 @@ package proxy
 
 import (
 	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 )
+
+func TestAnthropicPassthroughRequestsIdentityEncoding(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("AIPMC_INJECT", "0")
+
+	var acceptEncoding string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		acceptEncoding = r.Header.Get("Accept-Encoding")
+		io.WriteString(w, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10,\"cache_read_input_tokens\":80,\"cache_creation_input_tokens\":10,\"output_tokens\":1}}}\n\n")
+		io.WriteString(w, "event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"input_tokens\":10,\"cache_read_input_tokens\":80,\"cache_creation_input_tokens\":10,\"output_tokens\":25}}\n\n")
+		io.WriteString(w, "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+	}))
+	defer srv.Close()
+	defer storeCfg(loadCfg())
+	storeCfg(&proxyCfg{upstreamAnthropicURL: srv.URL})
+
+	req := httptest.NewRequest("POST", "/v1/messages", strings.NewReader(`{"model":"deepseek-v4-flash[1m]","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Accept-Encoding", "gzip, deflate, br, zstd")
+	rec := httptest.NewRecorder()
+	handler(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if acceptEncoding != "identity" {
+		t.Fatalf("upstream Accept-Encoding = %q, want identity", acceptEncoding)
+	}
+
+	captureMu.Lock()
+	defer captureMu.Unlock()
+	for i := len(captureLog) - 1; i >= 0; i-- {
+		c := captureLog[i]
+		if c.Path != "/v1/messages" {
+			continue
+		}
+		if c.PromptTokens != 100 || c.CompletionTokens != 25 || c.CacheHitTokens != 80 || !c.CacheReported {
+			t.Fatalf("capture usage = %+v", c)
+		}
+		return
+	}
+	t.Fatal("no /v1/messages capture recorded")
+}
 
 func TestClaudeCacheNested(t *testing.T) {
 	body := "event: message_start\ndata: " + `{"type":"message_start","message":{"usage":{"input_tokens":10,"cache_read_input_tokens":80,"cache_creation_input_tokens":10,"output_tokens":1}}}` + "\r\n\ndata:" + `{"type":"message_delta","usage":{"output_tokens":25}}`

@@ -82,6 +82,11 @@ func handleAnthropicPassthrough(w http.ResponseWriter, r *http.Request) {
 	// key, keep the original headers unchanged (the user may have set a real key
 	// directly in the agent's environment).
 	proxyReq.Header = r.Header.Clone()
+	// Never let the client negotiate compressed responses: Go's Transport only
+	// auto-decompresses when it sets Accept-Encoding itself. Forwarding Claude
+	// Code's "gzip, deflate, br, zstd" makes upstream return zstd-compressed SSE,
+	// so capture records binary garbage and usage parsing reads 0 tokens.
+	proxyReq.Header.Set("Accept-Encoding", "identity")
 	if apiKey != "" {
 		proxyReq.Header.Del("X-Api-Key")
 		proxyReq.Header.Del("Authorization")
