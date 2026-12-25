@@ -494,31 +494,109 @@ func (r ReviewResult) EntityRefsJSON() string {
 
 
 // countFileEdits counts how many times each file was edited (📝/🆕) in a session.
-// Edit messages have content like "📝 /path/to/file.swift" or "🆕 /path/to/file.swift".
+// Structured hook metadata (rel_paths / rel_path / file_path) is authoritative;
+// display text is only a fallback. The old parser cut the display text at the
+// first space, so a multi-file "📝 apply_patch (a, b)" was counted as a file
+// named "apply_patch" (12/24 SecurityMailQt: 636/655 injected blocks carried
+// the bogus "apply_patch=N_edits_no_commit" warning) and paths containing
+// spaces were truncated.
 func countFileEdits(messages []map[string]any) map[string]int {
 	counts := map[string]int{}
 	for _, m := range messages {
 		content := u.Str(m["content"])
-		var rest string
-		if strings.HasPrefix(content, "📝") {
-			rest = strings.TrimSpace(content[len("📝"):])
-		} else if strings.HasPrefix(content, "🆕") {
-			rest = strings.TrimSpace(content[len("🆕"):])
-		} else {
+		if !strings.HasPrefix(content, "📝") && !strings.HasPrefix(content, "🆕") {
 			continue
 		}
-		if idx := strings.IndexByte(rest, ' '); idx > 0 {
-			rest = rest[:idx]
-		}
-		if idx := strings.IndexByte(rest, '\n'); idx > 0 {
-			rest = rest[:idx]
-		}
-		if rest != "" {
-			counts[rest]++
+		for _, file := range editedFiles(m, content) {
+			counts[file]++
 		}
 	}
 	if len(counts) == 0 {
 		return nil
 	}
 	return counts
+}
+
+// editedFiles returns the deduplicated file paths an edit message touches.
+func editedFiles(m map[string]any, content string) []string {
+	if paths := metaEditedPaths(m); len(paths) > 0 {
+		return paths
+	}
+	var rest string
+	if strings.HasPrefix(content, "📝") {
+		rest = strings.TrimSpace(content[len("📝"):])
+	} else {
+		rest = strings.TrimSpace(content[len("🆕"):])
+	}
+	if i := strings.IndexByte(rest, '\n'); i >= 0 {
+		rest = strings.TrimSpace(rest[:i])
+	}
+	// Multi-file patch display without metadata: "apply_patch (a.go, b.go)".
+	if strings.HasPrefix(rest, "apply_patch (") && strings.HasSuffix(rest, ")") {
+		inner := rest[len("apply_patch (") : len(rest)-1]
+		var out []string
+		for _, p := range strings.Split(inner, ", ") {
+			if p = strings.TrimSpace(p); looksLikeFilePath(p) {
+				out = append(out, p)
+			}
+		}
+		return dedupeStrings(out)
+	}
+	// Tool-name placeholders ("📝 apply_patch", "📝 write_file") and
+	// ambiguous display text (paths with whitespace, shell commands) are not
+	// files — never guess.
+	if !looksLikeFilePath(rest) {
+		return nil
+	}
+	return []string{rest}
+}
+
+// metaEditedPaths reads structured file paths from hook metadata JSON.
+func metaEditedPaths(m map[string]any) []string {
+	raw := u.Str(m["metadata"])
+	if raw == "" {
+		return nil
+	}
+	var meta map[string]any
+	if json.Unmarshal([]byte(raw), &meta) != nil {
+		return nil
+	}
+	for _, key := range []string{"rel_paths", "rel_path", "file_path"} {
+		switch t := meta[key].(type) {
+		case string:
+			if s := strings.TrimSpace(t); s != "" {
+				return []string{s}
+			}
+		case []any:
+			var out []string
+			for _, x := range t {
+				if s, ok := x.(string); ok && strings.TrimSpace(s) != "" {
+					out = append(out, strings.TrimSpace(s))
+				}
+			}
+			if out = dedupeStrings(out); len(out) > 0 {
+				return out
+			}
+		}
+	}
+	return nil
+}
+
+func looksLikeFilePath(s string) bool {
+	return s != "" && !strings.ContainsAny(s, " \t") && strings.ContainsAny(s, "/\\.")
+}
+
+func dedupeStrings(in []string) []string {
+	if len(in) < 2 {
+		return in
+	}
+	seen := make(map[string]bool, len(in))
+	out := in[:0]
+	for _, s := range in {
+		if !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	return out
 }

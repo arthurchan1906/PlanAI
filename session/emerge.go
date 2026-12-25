@@ -27,6 +27,14 @@ func commitOrphans(projectPath string) {
 	if err != nil {
 		return
 	}
+	tasks, err := store.ListTasksFor(projectPath, "", "")
+	if err != nil {
+		return
+	}
+	taskIDs := make(map[string]bool, len(tasks))
+	for _, t := range tasks {
+		taskIDs[t.ID] = true
+	}
 	count := 0
 	for _, c := range commits {
 		if count >= maxEmergPerRule {
@@ -46,6 +54,16 @@ func commitOrphans(projectPath string) {
 			}
 			if hasTask {
 				break
+			}
+		}
+		// Task ownership can also be recorded on the commit row itself
+		// (commits.task_id) without a links row. Count it only when the task
+		// still exists; a dangling task_id remains actionable.
+		// 12/24 SecurityMailQt: 10/96 commit_orphan events were on commits
+		// with a valid task_id and no links row.
+		if !hasTask {
+			if tid := u.Str(c["task_id"]); tid != "" && taskIDs[tid] {
+				hasTask = true
 			}
 		}
 		if hasTask || dupEvent(projectPath, "commit_orphan", "commit", cid) {

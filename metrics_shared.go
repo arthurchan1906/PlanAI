@@ -142,11 +142,19 @@ func eventStillActionable(db *sql.DB, typ, entityType, entityID, createdAt strin
 			return false
 		}
 		var taskID sql.NullString
-		// commit 已被删除 → 视为已解决；task_id 仍为空 → 仍是孤儿，可行动。
+		// commit 已被删除 → 视为已解决；task_id 为空或指向已不存在的任务
+		// → 仍是孤儿，可行动。
 		if err := db.QueryRow("SELECT task_id FROM commits WHERE id = ?", entityID).Scan(&taskID); err != nil {
 			return false
 		}
-		return taskID.String == ""
+		if taskID.String == "" {
+			return true
+		}
+		var exists int
+		if err := db.QueryRow("SELECT 1 FROM tasks WHERE id = ?", taskID.String).Scan(&exists); err != nil {
+			return true
+		}
+		return false
 	case "mcp_error", "hotspot_untracked":
 		t, err := time.ParseInLocation("2006-01-02T15:04:05", createdAt, time.Local)
 		if err != nil {

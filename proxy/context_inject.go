@@ -35,7 +35,6 @@ const (
 	sessionTTL       = 48 * time.Hour // ignore sessions older than this
 	actionItemCeil   = 10             // 2.1: safety ceiling for formatted action items
 	perTypeCap       = 5              // 2.1: max individual items per event type
-	warnActReserve   = 200            // E 线（8/27）：warnings+actionItems 保留预算（字节）
 	guidelinesMin    = 200            // 段优先级治理（8/31）：guidelines 保底——P0 ② 工具直映射关键句可达（Claude 8/31 补充）
 )
 
@@ -43,9 +42,10 @@ const (
 // 8/27 当日 1047/1047 次注入被 char_limit 裁剪（0 次完整注入），段裁剪条数
 // file_cut=9404 / warn=7631 / act=4800 / goals=3113 / guide=1017——guidelines(600B)
 // 与 fileAssoc 把 written 顶过 750 后，warnings/actionItems 的 guard 恒真、全被挤掉。
-// 预算重排：buildContextBlock 计算 guidelines 可用预算时扣除 warnActReserve，
-// 高优段（warnings+actionItems）稳定获得 ≈180B（≈2-3 条）到达空间，不被规范文本挤占。
-// 对齐 v1.13 §4 验收：guidelines 满 600 时高优段不被挤掉。
+// 8/31 起改为段优先级治理：warnings/actionItems 在 buildContextBlock 中先于 guidelines
+// 写入，guidelines 只用剩余预算（保底 guidelinesMin）。原计划在 guidelines 预算中扣除
+// warnActReserve(200B) 的预留写法在该顺序下已无对象；该常量此前只剩声明与注释、代码
+// 从未使用，已删除。对齐 v1.13 §4 验收：guidelines 满 600 时高优段不被挤掉。
 
 // isEmergeEvent checks if an event type should be surfaced as an actionable item.
 func isEmergeEvent(typ string) bool {
@@ -81,9 +81,9 @@ var (
 )
 
 // segCounts 按 source_segment 统计被 cap 裁剪的条目数（W1 8/13，F2 数据源）。
-// 实际写序：fileAssoc → guidelines → warnings → actionItems → goals（Vision tip 最后）。
-// E 线（8/27）：guidelines 计算 avail 时扣除 warnActReserve，warn/act 稳定获得保留空间；
-// 裁剪仍应集中在 goals/guidelines（低优先），伤及 warn/act/fileAssoc 才是问题。
+// 实际写序：fileAssoc → anchor → warnings → actionItems → guidelines → goals（Vision tip 最后）。
+// 8/31 段优先级治理后 warnings/actionItems 先于 guidelines 写入，guidelines 只用剩余
+// 预算；裁剪仍应集中在 goals/guidelines（低优先），伤及 warn/act/fileAssoc 才是问题。
 type segCounts struct {
 	fileAssoc     int
 	anchor        int
