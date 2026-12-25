@@ -1,0 +1,6 @@
+# Local project snapshots, labels and replay output
+/intent/
+/reports/
+/policies/
+/oracle_cases.json
+*.jsonl
