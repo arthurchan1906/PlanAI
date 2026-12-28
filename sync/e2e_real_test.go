@@ -12,11 +12,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
+	stdsync "sync"
 	"testing"
 	"time"
 
 	pmdb "aipmc/db"
+	"aipmc/store"
 )
 
 // TestRealServerThreeDeviceE2E is the M2a acceptance test: it builds and
@@ -752,6 +755,135 @@ func TestRealBacklogSyncDrill(t *testing.T) {
 	if st, _ := LocalStateOf(dbA); st.Cursor == 0 {
 		t.Fatalf("A cursor not advanced: %+v", st)
 	}
+}
+
+// TestRealPullLatencyWithForegroundWrites measures foreground write latency on
+// device B while a background PullOnce loop replays 2,000 remote changes in
+// 50-row batches with a 10ms pause (SPIKE-ATTRIBUTION defaults), repeated for
+// 3 rounds (M2c spike re-test).
+func TestRealPullLatencyWithForegroundWrites(t *testing.T) {
+	if os.Getenv("AIPMC_REAL_E2E") != "1" {
+		t.Skip("set AIPMC_REAL_E2E=1 to run the real aipmc-server E2E")
+	}
+	if testing.Short() {
+		t.Skip("real E2E skipped in -short mode")
+	}
+	baseURL, _ := startRealServer(t)
+	const (
+		token     = "e2e-token-20261228"
+		projectID = "prj_latency"
+		rows      = 2000
+		rounds    = 3
+		fgWrites  = 200
+	)
+	ctx := context.Background()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	client := NewClient(baseURL, token)
+
+	rootA := filepath.Join(home, "projA")
+	t.Setenv("PMAI_HOME", filepath.Join(rootA, ".pmai"))
+	if _, err := pmdb.Bootstrap(); err != nil {
+		t.Fatal(err)
+	}
+	dbPathA, err := pmdb.FindPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dbA, err := pmdb.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := EnableSync(ctx, EnableOptions{
+		DB: dbA, DBPath: dbPathA, ProjectRoot: rootA,
+		ServerURL: baseURL, Token: token,
+		ProjectID: projectID, DeviceID: "dev_a", ProjectName: "Latency",
+	}); err != nil {
+		t.Fatalf("EnableSync: %v", err)
+	}
+	engA := &Engine{DB: dbA, ProjectID: projectID, Client: client}
+
+	rootB := filepath.Join(home, "projB")
+	t.Setenv("PMAI_HOME", filepath.Join(rootB, ".pmai"))
+	dbPathB := filepath.Join(rootB, ".pmai", "data", "pmai.db")
+	if _, err := Bind(ctx, BindOptions{
+		ProjectRoot: rootB, DBPath: dbPathB,
+		ServerURL: baseURL, Token: token, ProjectID: projectID, DeviceID: "dev_b",
+	}); err != nil {
+		t.Fatalf("Bind: %v", err)
+	}
+	dbB, err := pmdb.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	engB := &Engine{DB: dbB, ProjectID: projectID, Client: client}
+
+	var latencies []time.Duration
+	for round := 0; round < rounds; round++ {
+		tx, err := dbA.Begin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < rows; i++ {
+			if _, err := tx.Exec(`INSERT INTO discussion_log (id, session_id, role, source, content, created_at) VALUES (?, 's1', 'user', 'claude-code', 'latency', '2026-12-28T00:00:00Z')`,
+				fmt.Sprintf("lat-%d-%04d", round, i)); err != nil {
+				tx.Rollback()
+				t.Fatal(err)
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		for {
+			sum, err := engA.PushOnce(ctx, 200)
+			if err != nil {
+				t.Fatalf("round %d push: %v", round, err)
+			}
+			if sum.Accepted+sum.Duplicate == 0 {
+				break
+			}
+		}
+
+		var wg stdsync.WaitGroup
+		pullErr := make(chan error, 1)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				sum, err := engB.PullOnce(ctx, 50)
+				if err != nil {
+					pullErr <- err
+					return
+				}
+				if !sum.HasMore || sum.Fetched == 0 {
+					return
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+		}()
+		for i := 0; i < fgWrites; i++ {
+			start := time.Now()
+			if _, err := store.LogDiscussion("lat-sess", "user", "fixture", fmt.Sprintf("round %d write %d", round, i), "{}"); err != nil {
+				t.Fatalf("round %d foreground write %d: %v", round, i, err)
+			}
+			latencies = append(latencies, time.Since(start))
+		}
+		wg.Wait()
+		select {
+		case err := <-pullErr:
+			t.Fatalf("round %d pull: %v", round, err)
+		default:
+		}
+	}
+	sort.Slice(latencies, func(i, j int) bool { return latencies[i] < latencies[j] })
+	n := len(latencies)
+	t.Logf("foreground writes n=%d p50=%s p95=%s p99=%s max=%s", n,
+		latencies[n/2].Round(time.Microsecond),
+		latencies[n*95/100].Round(time.Microsecond),
+		latencies[n*99/100].Round(time.Microsecond),
+		latencies[n-1].Round(time.Microsecond))
+	assertCount(t, dbB, "SELECT COUNT(*) FROM discussion_log WHERE id LIKE 'lat-%'", rounds*rows)
+	assertCount(t, dbB, "SELECT COUNT(*) FROM discussion_log WHERE source='fixture'", rounds*fgWrites)
 }
 
 func waitForHealth(t *testing.T, baseURL string) {
