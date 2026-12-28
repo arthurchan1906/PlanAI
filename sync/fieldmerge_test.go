@@ -419,3 +419,84 @@ func TestTaskNotesSyncAppendOnly(t *testing.T) {
 		t.Fatalf("task_notes update/delete captured %d outbox rows, want 0", st.Outbox)
 	}
 }
+
+// TestResolveFieldSelectErrors covers Claude 17:35 #7: invalid choices, unknown
+// fields and partial selections must be rejected without touching the conflict.
+func TestResolveFieldSelectErrors(t *testing.T) {
+	ctx := context.Background()
+	f := newFakeServer()
+	d := newTestDB(t)
+	execT(t, d, `INSERT INTO tasks (id, title, status, priority, phase, acceptance_json, related_docs_json, related_decisions_json, last_note, updated_at, roadmap_id, plan_id, created_at) VALUES ('t1','Task 1','todo','P1','phase1','[]','[]','[]','','2026-12-28T00:00:00Z',NULL,'plan-1','2026-12-28T00:00:00Z')`)
+	if err := InitLocal(d, 1); err != nil {
+		t.Fatal(err)
+	}
+	baseJSON := taskJSON(t, d)
+	remoteJSON := strings.Replace(baseJSON, `"title":"Task 1"`, `"title":"Remote Title"`, 1)
+	remoteJSON = strings.Replace(remoteJSON, `"status":"todo"`, `"status":"done"`, 1)
+	f.seed("tasks", `["t1"]`, strp(baseJSON))
+	f.mu.Lock()
+	f.head = 2
+	f.revs[`tasks|["t1"]`] = 2
+	f.cur[`tasks|["t1"]`] = strp(remoteJSON)
+	f.mu.Unlock()
+	execT(t, d, `UPDATE tasks SET title='Local Title', status='in_progress' WHERE id='t1'`)
+	eng := newTestEngine(d, f)
+	if sum, err := eng.PushOnce(ctx, 0); err != nil || sum.Conflict != 1 {
+		t.Fatalf("conflict push: %+v %v", sum, err)
+	}
+	list, _ := ListConflicts(d)
+	if len(list) != 1 {
+		t.Fatalf("conflicts = %+v", list)
+	}
+	id := list[0].ID
+	for name, choices := range map[string]map[string]string{
+		"bad choice":    {"title": "both", "status": "local"},
+		"unknown field": {"title": "remote", "status": "local", "bogus": "local"},
+		"missing field": {"title": "remote"}, // no choice for status
+		"empty":         {},
+	} {
+		if err := ResolveConflictSelect(d, id, choices); err == nil {
+			t.Fatalf("%s: ResolveConflictSelect unexpectedly succeeded", name)
+		}
+	}
+	if l, _ := ListConflicts(d); len(l) != 1 {
+		t.Fatalf("failed selections modified conflicts: %+v", l)
+	}
+}
+
+// TestResolveFieldSelectRejectsInvalidRow covers Claude 17:35 #1: an explicit
+// selection must pass the same task-constraint check as automatic merge.
+func TestResolveFieldSelectRejectsInvalidRow(t *testing.T) {
+	ctx := context.Background()
+	f := newFakeServer()
+	d := newTestDB(t)
+	execT(t, d, `INSERT INTO tasks (id, title, status, priority, phase, acceptance_json, related_docs_json, related_decisions_json, last_note, updated_at, roadmap_id, plan_id, created_at) VALUES ('t1','Task 1','todo','P1','phase1','[]','[]','[]','','2026-12-28T00:00:00Z',NULL,'plan-1','2026-12-28T00:00:00Z')`)
+	if err := InitLocal(d, 1); err != nil {
+		t.Fatal(err)
+	}
+	baseJSON := taskJSON(t, d)
+	remoteJSON := strings.Replace(baseJSON, `"priority":"P1"`, `"priority":"P9"`, 1)
+	f.seed("tasks", `["t1"]`, strp(baseJSON))
+	f.mu.Lock()
+	f.head = 2
+	f.revs[`tasks|["t1"]`] = 2
+	f.cur[`tasks|["t1"]`] = strp(remoteJSON)
+	f.mu.Unlock()
+	execT(t, d, `UPDATE tasks SET priority='P8' WHERE id='t1'`)
+	eng := newTestEngine(d, f)
+	if sum, err := eng.PushOnce(ctx, 0); err != nil || sum.Conflict != 1 || sum.Merged != 0 {
+		t.Fatalf("conflict push: %+v %v", sum, err)
+	}
+	list, _ := ListConflicts(d)
+	if len(list) != 1 || list[0].Note != `["priority"]` {
+		t.Fatalf("conflicts = %+v", list)
+	}
+	for _, side := range []string{"local", "remote"} {
+		if err := ResolveConflictSelect(d, list[0].ID, map[string]string{"priority": side}); err == nil || !strings.Contains(err.Error(), "constraint") {
+			t.Fatalf("select %s: err = %v, want constraint error", side, err)
+		}
+	}
+	if l, _ := ListConflicts(d); len(l) != 1 {
+		t.Fatalf("failed select modified conflicts: %+v", l)
+	}
+}

@@ -328,6 +328,12 @@ func ResolveConflictSelect(db *sql.DB, conflictID string, choices map[string]str
 			mergedMap[f] = localMap[f]
 		}
 	}
+	// Same lightweight business-constraint check as auto-merge: an explicit
+	// field_select must not land an invalid task row (empty title, priority
+	// outside P0/P1/P2, empty status).
+	if bad := validateMergedRow(spec.name, mergedMap); len(bad) > 0 {
+		return fmt.Errorf("field_select result violates task constraints on %v; choose valid local/remote values", bad)
+	}
 	b, err := json.Marshal(mergedMap)
 	if err != nil {
 		return err

@@ -26,7 +26,7 @@ var syncedTables = []tableSpec{
 	{name: "discussion_log", pk: []string{"id"}, capture: "key", conflict: "lww"},
 	{name: "links", pk: []string{"source_type", "source_id", "relation", "target_type", "target_id"}, capture: "full", conflict: "lww", allowDelete: true},
 	{name: "tasks", pk: []string{"id"}, capture: "full", conflict: "field3", allowDelete: true},
-	{name: "task_notes", pk: []string{"id"}, capture: "key", conflict: "lww"},
+	{name: "task_notes", pk: []string{"id"}, capture: "key", conflict: "append"},
 }
 
 func specFor(table string) (tableSpec, bool) {
