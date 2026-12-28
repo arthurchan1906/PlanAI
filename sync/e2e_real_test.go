@@ -1,0 +1,588 @@
+//go:build !windows
+
+package sync
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	pmdb "aipmc/db"
+)
+
+// TestRealServerThreeDeviceE2E is the M2a acceptance test: it builds and
+// launches the real sibling aipmc-server binary, then drives three SQLite
+// databases (master A, bound device B, confirmed-bind device C) plus the
+// server's own state DB through the real client.
+//
+// Opt-in (builds ../aipmc-server and binds a localhost port):
+//
+//	AIPMC_REAL_E2E=1 go test -count=1 -v -run TestRealServerThreeDeviceE2E ./sync
+func TestRealServerThreeDeviceE2E(t *testing.T) {
+	if os.Getenv("AIPMC_REAL_E2E") != "1" {
+		t.Skip("set AIPMC_REAL_E2E=1 to run the real aipmc-server E2E")
+	}
+	if testing.Short() {
+		t.Skip("real E2E skipped in -short mode")
+	}
+	baseURL, dataDir := startRealServer(t)
+	const (
+		token     = "e2e-token-20261228"
+		projectID = "prj_e2e"
+	)
+	ctx := context.Background()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	client := NewClient(baseURL, token)
+	workerOpts := func(db *sql.DB) WorkerOptions {
+		return WorkerOptions{DB: db, ProjectID: projectID, Client: client, Pause: 5 * time.Millisecond}
+	}
+
+	// ---- Device A: master, enables sync with a seeded baseline ----
+	rootA := filepath.Join(home, "projA")
+	t.Setenv("PMAI_HOME", filepath.Join(rootA, ".pmai"))
+	if _, err := pmdb.Bootstrap(); err != nil {
+		t.Fatal(err)
+	}
+	dbPathA, err := pmdb.FindPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dbA, err := pmdb.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	execT(t, dbA, `INSERT INTO discussion_log (id, session_id, role, source, content, created_at) VALUES ('d0','s0','user','claude-code','baseline','2026-12-28T00:00:00Z')`)
+	execT(t, dbA, `INSERT INTO links (id, source_type, source_id, relation, target_type, target_id, note, created_at) VALUES ('link-0','task','t0','rel','idea','i0','n0','2026-12-28T00:00:00Z')`)
+	enableRes, err := EnableSync(ctx, EnableOptions{
+		DB: dbA, DBPath: dbPathA, ProjectRoot: rootA,
+		ServerURL: baseURL, Token: token,
+		ProjectID: projectID, DeviceID: "dev_a", ProjectName: "E2E",
+	})
+	if err != nil {
+		t.Fatalf("EnableSync: %v", err)
+	}
+	if enableRes.BaselineSeq != 1 || enableRes.Counts["discussion_log"] != 1 || enableRes.Counts["links"] != 1 {
+		t.Fatalf("enable result: %+v", enableRes)
+	}
+	if err := dbA.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// ---- Device B: fresh, bind (no confirmation needed) ----
+	rootB := filepath.Join(home, "projB")
+	t.Setenv("PMAI_HOME", filepath.Join(rootB, ".pmai"))
+	dbPathB := filepath.Join(rootB, ".pmai", "data", "pmai.db")
+	bindB, err := Bind(ctx, BindOptions{
+		ProjectRoot: rootB, DBPath: dbPathB,
+		ServerURL: baseURL, Token: token, ProjectID: projectID, DeviceID: "dev_b",
+	})
+	if err != nil {
+		t.Fatalf("Bind fresh B: %v", err)
+	}
+	if bindB.LocalHadData || bindB.ArchivedTo != "" {
+		t.Fatalf("fresh bind result: %+v", bindB)
+	}
+	dbB, err := pmdb.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertState(t, dbB, 1, true)
+	assertRow(t, dbB, "SELECT content FROM discussion_log WHERE id='d0'", "baseline")
+	if got := pmdb.LoadProjects()[rootB].ProjectID; got != projectID {
+		t.Fatalf("B project_id binding = %q", got)
+	}
+
+	// ---- Device C: has local data → confirm error, then --yes soft-discard ----
+	rootC := filepath.Join(home, "projC")
+	t.Setenv("PMAI_HOME", filepath.Join(rootC, ".pmai"))
+	if _, err := pmdb.Bootstrap(); err != nil {
+		t.Fatal(err)
+	}
+	dbPathC, err := pmdb.FindPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dbC, err := pmdb.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	execT(t, dbC, `INSERT INTO discussion_log (id, session_id, role, source, content, created_at) VALUES ('local-c','s9','user','codex-cli','only-local','2026-12-28T00:00:02Z')`)
+	// A second device with local history must NOT be allowed to adopt the
+	// baseline via `sync enable`; it must use bind.
+	if _, err := EnableSync(ctx, EnableOptions{
+		DB: dbC, DBPath: dbPathC, ProjectRoot: rootC,
+		ServerURL: baseURL, Token: token, ProjectID: projectID, DeviceID: "dev_c",
+	}); err == nil || !strings.Contains(err.Error(), "sync bind") {
+		t.Fatalf("EnableSync on foreign device err = %v, want sync bind guidance", err)
+	}
+	_ = dbC.Close()
+
+	_, err = Bind(ctx, BindOptions{
+		ProjectRoot: rootC, DBPath: dbPathC,
+		ServerURL: baseURL, Token: token, ProjectID: projectID, DeviceID: "dev_c",
+	})
+	var ce *ConfirmError
+	if !errors.As(err, &ce) {
+		t.Fatalf("Bind without --yes err = %v, want *ConfirmError", err)
+	}
+	if ce.Local["discussion_log"] != 1 || ce.Baseline["discussion_log"] != 1 || ce.Baseline["links"] != 1 {
+		t.Fatalf("confirm counts: local=%v baseline=%v", ce.Local, ce.Baseline)
+	}
+	resC, err := Bind(ctx, BindOptions{
+		ProjectRoot: rootC, DBPath: dbPathC,
+		ServerURL: baseURL, Token: token, ProjectID: projectID, DeviceID: "dev_c",
+		AllowDiscard: true,
+	})
+	if err != nil {
+		t.Fatalf("Bind with --yes: %v", err)
+	}
+	if resC.ArchivedTo == "" {
+		t.Fatal("C was not archived")
+	}
+	if _, err := os.Stat(resC.ArchivedTo); err != nil {
+		t.Fatalf("C archive missing: %v", err)
+	}
+	dbC, err = pmdb.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertRow(t, dbC, "SELECT content FROM discussion_log WHERE id='d0'", "baseline")
+	assertCount(t, dbC, "SELECT COUNT(*) FROM discussion_log WHERE id='local-c'", 0)
+	_ = dbC.Close()
+
+	// ---- A writes (insert + link update + link insert); B pulls ----
+	t.Setenv("PMAI_HOME", filepath.Join(rootA, ".pmai"))
+	dbA, err = pmdb.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	execT(t, dbA, `INSERT INTO discussion_log (id, session_id, role, source, content, created_at) VALUES ('d1','s1','user','claude-code','from A','2026-12-28T01:00:00Z')`)
+	execT(t, dbA, `UPDATE links SET note='n0-a' WHERE source_id='t0'`)
+	execT(t, dbA, `INSERT INTO links (id, source_type, source_id, relation, target_type, target_id, note, created_at) VALUES ('link-1','task','t1','rel','idea','i1','n1','2026-12-28T01:00:00Z')`)
+	stA, err := SyncOnce(ctx, workerOpts(dbA))
+	if err != nil || stA.Pushed != 3 || stA.Accepted != 3 {
+		t.Fatalf("A write push: %+v %v", stA, err)
+	}
+	t.Setenv("PMAI_HOME", filepath.Join(rootB, ".pmai"))
+	stB, err := SyncOnce(ctx, workerOpts(dbB))
+	if err != nil || stB.Pulled != 3 || stB.Applied != 3 {
+		t.Fatalf("B pull: %+v %v", stB, err)
+	}
+	assertRow(t, dbB, "SELECT content FROM discussion_log WHERE id='d1'", "from A")
+	assertRow(t, dbB, "SELECT note FROM links WHERE source_id='t0'", "n0-a")
+	assertRow(t, dbB, "SELECT note FROM links WHERE source_id='t1'", "n1")
+
+	// ---- B writes; A pulls ----
+	execT(t, dbB, `INSERT INTO discussion_log (id, session_id, role, source, content, created_at) VALUES ('d2','s2','assistant','claude-code','from B','2026-12-28T02:00:00Z')`)
+	if st, err := SyncOnce(ctx, workerOpts(dbB)); err != nil || st.Pushed != 1 || st.Accepted != 1 {
+		t.Fatalf("B write push: %+v %v", st, err)
+	}
+	t.Setenv("PMAI_HOME", filepath.Join(rootA, ".pmai"))
+	if stA, err := SyncOnce(ctx, workerOpts(dbA)); err != nil || stA.Pulled != 1 || stA.Applied != 1 {
+		t.Fatalf("A pull from B: %+v %v", stA, err)
+	}
+	assertRow(t, dbA, "SELECT content FROM discussion_log WHERE id='d2'", "from B")
+
+	// ---- Conflict: A and B both edit the same link ----
+	execT(t, dbA, `UPDATE links SET note='from A conflict' WHERE source_id='t1'`)
+	if st, err := SyncOnce(ctx, workerOpts(dbA)); err != nil || st.Accepted != 1 {
+		t.Fatalf("A conflict write: %+v %v", st, err)
+	}
+	t.Setenv("PMAI_HOME", filepath.Join(rootB, ".pmai"))
+	execT(t, dbB, `UPDATE links SET note='from B conflict' WHERE source_id='t1'`)
+	stB, err = SyncOnce(ctx, workerOpts(dbB))
+	if err != nil || stB.Conflicts != 1 {
+		t.Fatalf("B conflict push: %+v %v", stB, err)
+	}
+	list, err := ListConflicts(dbB)
+	if err != nil || len(list) != 1 {
+		t.Fatalf("B conflicts: %+v %v", list, err)
+	}
+	if err := ResolveConflict(dbB, list[0].ID, ResolveAcceptRemote); err != nil {
+		t.Fatalf("resolve accept_remote: %v", err)
+	}
+	assertRow(t, dbB, "SELECT note FROM links WHERE source_id='t1'", "from A conflict")
+	if st, err := SyncOnce(ctx, workerOpts(dbB)); err != nil || st.Pushed != 0 {
+		t.Fatalf("B sync after resolve: %+v %v", st, err)
+	}
+	// B edits and pushes; A pulls the resolved value.
+	execT(t, dbB, `UPDATE links SET note='from B after resolve' WHERE source_id='t1'`)
+	if st, err := SyncOnce(ctx, workerOpts(dbB)); err != nil || st.Accepted != 1 {
+		t.Fatalf("B post-resolve push: %+v %v", st, err)
+	}
+	t.Setenv("PMAI_HOME", filepath.Join(rootA, ".pmai"))
+	if st, err := SyncOnce(ctx, workerOpts(dbA)); err != nil || st.Pulled != 1 || st.Applied != 1 {
+		t.Fatalf("A pull post-resolve: %+v %v", st, err)
+	}
+	assertRow(t, dbA, "SELECT note FROM links WHERE source_id='t1'", "from B after resolve")
+
+	// ---- M2b: tasks field-level three-way merge ----
+	execT(t, dbA, `INSERT INTO tasks (id, title, status, priority, phase, acceptance_json, related_docs_json, related_decisions_json, last_note, updated_at, roadmap_id, plan_id, created_at) VALUES ('task-e2e','Task E2E','todo','P1','p','[]','[]','[]','','2026-12-28T03:00:00Z',NULL,'plan-1','2026-12-28T03:00:00Z')`)
+	if st, err := SyncOnce(ctx, workerOpts(dbA)); err != nil || st.Accepted != 1 {
+		t.Fatalf("A task insert push: %+v %v", st, err)
+	}
+	t.Setenv("PMAI_HOME", filepath.Join(rootB, ".pmai"))
+	if st, err := SyncOnce(ctx, workerOpts(dbB)); err != nil || st.Pulled != 1 || st.Applied != 1 {
+		t.Fatalf("B task pull: %+v %v", st, err)
+	}
+	assertRow(t, dbB, "SELECT title FROM tasks WHERE id='task-e2e'", "Task E2E")
+
+	// A changes status; B changes title (from the old base) → auto field merge.
+	t.Setenv("PMAI_HOME", filepath.Join(rootA, ".pmai"))
+	execT(t, dbA, `UPDATE tasks SET status='in_progress', updated_at='2026-12-28T04:00:00Z' WHERE id='task-e2e'`)
+	if st, err := SyncOnce(ctx, workerOpts(dbA)); err != nil || st.Accepted != 1 {
+		t.Fatalf("A task status push: %+v %v", st, err)
+	}
+	t.Setenv("PMAI_HOME", filepath.Join(rootB, ".pmai"))
+	execT(t, dbB, `UPDATE tasks SET title='Task by B', updated_at='2026-12-28T05:00:00Z' WHERE id='task-e2e'`)
+	stB, err = SyncOnce(ctx, workerOpts(dbB))
+	// One SyncOnce cycle merges and then drains the rebased op in the same
+	// cycle (Merged + Accepted), so no follow-up push is needed.
+	if err != nil || stB.Conflicts != 1 || stB.Merged != 1 || stB.Accepted != 1 {
+		t.Fatalf("B task auto-merge + push: %+v %v", stB, err)
+	}
+	if list, _ := ListConflicts(dbB); len(list) != 0 {
+		t.Fatalf("auto-merged task left a conflict: %+v", list)
+	}
+	t.Setenv("PMAI_HOME", filepath.Join(rootA, ".pmai"))
+	if st, err := SyncOnce(ctx, workerOpts(dbA)); err != nil || st.Pulled != 1 || st.Applied != 1 {
+		t.Fatalf("A task pull merged: %+v %v", st, err)
+	}
+	assertRow(t, dbA, "SELECT title FROM tasks WHERE id='task-e2e'", "Task by B")
+	assertRow(t, dbA, "SELECT status FROM tasks WHERE id='task-e2e'", "in_progress")
+
+	// ---- M2b: task_notes append-only sync ----
+	execT(t, dbA, `INSERT INTO task_notes (id, task_id, content, mode, created_at) VALUES ('tn-e2e','task-e2e','note from A','append','2026-12-28T06:00:00Z')`)
+	if st, err := SyncOnce(ctx, workerOpts(dbA)); err != nil || st.Accepted != 1 {
+		t.Fatalf("A task note push: %+v %v", st, err)
+	}
+	t.Setenv("PMAI_HOME", filepath.Join(rootB, ".pmai"))
+	if st, err := SyncOnce(ctx, workerOpts(dbB)); err != nil || st.Pulled != 1 || st.Applied != 1 {
+		t.Fatalf("B task note pull: %+v %v", st, err)
+	}
+	assertRow(t, dbB, "SELECT content FROM task_notes WHERE id='tn-e2e'", "note from A")
+
+	// ---- Verify the server's own state DB (third database) ----
+	statePath := filepath.Join(dataDir, "projects", projectID, "sync", "state.db")
+	sdb, err := sql.Open("sqlite", statePath+"?mode=ro")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sdb.Close()
+	var baseline, head int64
+	if err := sdb.QueryRow("SELECT baseline_seq, head_seq FROM _aipmc_server_meta WHERE id=1").Scan(&baseline, &head); err != nil {
+		t.Fatalf("server meta: %v", err)
+	}
+	if baseline != 1 || head < 11 {
+		t.Fatalf("server meta baseline=%d head=%d, want baseline=1 head>=11", baseline, head)
+	}
+	var payload string
+	if err := sdb.QueryRow(`SELECT payload_json FROM _aipmc_server_current WHERE table_name='discussion_log' AND record_key='["d1"]'`).Scan(&payload); err != nil {
+		t.Fatalf("server current d1: %v", err)
+	}
+	if !strings.Contains(payload, `"content":"from A"`) {
+		t.Fatalf("server current d1 payload = %s", payload)
+	}
+	var linkNote string
+	if err := sdb.QueryRow(`SELECT payload_json FROM _aipmc_server_current WHERE table_name='links' AND record_key='["task","t1","rel","idea","i1"]'`).Scan(&linkNote); err != nil {
+		t.Fatalf("server current link t1: %v", err)
+	}
+	if !strings.Contains(linkNote, `"note":"from B after resolve"`) {
+		t.Fatalf("server current link t1 = %s", linkNote)
+	}
+	var taskPayload string
+	if err := sdb.QueryRow(`SELECT payload_json FROM _aipmc_server_current WHERE table_name='tasks' AND record_key='["task-e2e"]'`).Scan(&taskPayload); err != nil {
+		t.Fatalf("server current task: %v", err)
+	}
+	if !strings.Contains(taskPayload, `"title":"Task by B"`) || !strings.Contains(taskPayload, `"status":"in_progress"`) {
+		t.Fatalf("server current task payload = %s", taskPayload)
+	}
+}
+
+// startRealServer builds and launches the sibling aipmc-server binary on a
+// free localhost port and waits for /healthz. It returns the base URL and the
+// server data dir.
+func startRealServer(t *testing.T) (baseURL, dataDir string) {
+	t.Helper()
+	serverDir, err := filepath.Abs(filepath.Join("..", "..", "aipmc-server"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(serverDir, "go.mod")); err != nil {
+		t.Skipf("aipmc-server not found at %s: %v", serverDir, err)
+	}
+	bin := filepath.Join(t.TempDir(), "aipmc-server")
+	build := exec.Command("go", "build", "-o", bin, ".")
+	build.Dir = serverDir
+	build.Env = append(os.Environ(), "CGO_ENABLED=0")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build aipmc-server: %v\n%s", err, out)
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("allocate port: %v", err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+
+	dataDir = t.TempDir()
+	const (
+		token = "e2e-token-20261228"
+	)
+	var srvLog strings.Builder
+	cmd := exec.Command(bin, "serve", "--data-dir", dataDir, "--token", token, "--addr", addr)
+	cmd.Stdout = &srvLog
+	cmd.Stderr = &srvLog
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start server: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		_, _ = cmd.Process.Wait()
+		if t.Failed() {
+			t.Logf("aipmc-server log:\n%s", srvLog.String())
+		}
+	})
+	baseURL = "http://" + addr
+	waitForHealth(t, baseURL)
+	return baseURL, dataDir
+}
+
+// TestRealLargeDBSyncDrill is the M2a full-scale acceptance drill: it copies
+// a real v10 database (~170MB, 45k discussions + 2.3k links), runs
+// enable → bind → two-way writes → pull against a real aipmc-server and
+// verifies convergence and canonical link ids.
+//
+// Opt-in:
+//
+//	AIPMC_SYNC_DRILL_DB=/tmp/m1a-drill/m2src.db go test -count=1 -v -run TestRealLargeDBSyncDrill ./sync
+func TestRealLargeDBSyncDrill(t *testing.T) {
+	src := os.Getenv("AIPMC_SYNC_DRILL_DB")
+	if src == "" {
+		t.Skip("set AIPMC_SYNC_DRILL_DB=/path/to/v10/pmai.db to run the real large-DB drill")
+	}
+	if testing.Short() {
+		t.Skip("large-DB drill skipped in -short mode")
+	}
+	baseURL, dataDir := startRealServer(t)
+	const (
+		token     = "e2e-token-20261228"
+		projectID = "prj_drill"
+	)
+	ctx := context.Background()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	client := NewClient(baseURL, token)
+	workerOpts := func(db *sql.DB) WorkerOptions {
+		return WorkerOptions{DB: db, ProjectID: projectID, Client: client, Pause: 10 * time.Millisecond}
+	}
+
+	// Device A: copy the source DB into a project layout. pmdb.Open() repairs
+	// a v10 DB that is missing the sync tables (m2src.db is exactly that case)
+	// and canonicalizes legacy link ids.
+	rootA := filepath.Join(home, "projA")
+	dbPathA := filepath.Join(rootA, ".pmai", "data", "pmai.db")
+	if err := os.MkdirAll(filepath.Dir(dbPathA), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := copyFileSync(src, dbPathA); err != nil {
+		t.Fatalf("copy drill db: %v", err)
+	}
+	t.Setenv("PMAI_HOME", filepath.Join(rootA, ".pmai"))
+	dbA, err := pmdb.Open()
+	if err != nil {
+		t.Fatalf("open drill db: %v", err)
+	}
+	var rowsA, linksA, nonCanon int
+	if err := dbA.QueryRow("SELECT COUNT(*) FROM discussion_log").Scan(&rowsA); err != nil {
+		t.Fatal(err)
+	}
+	if err := dbA.QueryRow("SELECT COUNT(*) FROM links").Scan(&linksA); err != nil {
+		t.Fatal(err)
+	}
+	var tasksA int
+	if err := dbA.QueryRow("SELECT COUNT(*) FROM tasks").Scan(&tasksA); err != nil {
+		t.Fatal(err)
+	}
+	var notesA int
+	if err := dbA.QueryRow("SELECT COUNT(*) FROM task_notes").Scan(&notesA); err != nil {
+		t.Fatal(err)
+	}
+	linkRows, err := dbA.Query(`SELECT id, json_array(source_type, source_id, relation, target_type, target_id) FROM links`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for linkRows.Next() {
+		var id, key string
+		if err := linkRows.Scan(&id, &key); err != nil {
+			linkRows.Close()
+			t.Fatal(err)
+		}
+		if id != pmdb.CanonicalLinkID(key) {
+			nonCanon++
+		}
+	}
+	if err := linkRows.Err(); err != nil {
+		linkRows.Close()
+		t.Fatal(err)
+	}
+	linkRows.Close()
+	if nonCanon != 0 {
+		t.Fatalf("%d/%d links are not canonical after repair", nonCanon, linksA)
+	}
+	t.Logf("device A: %d discussion_log, %d links (all canonical)", rowsA, linksA)
+
+	start := time.Now()
+	enableRes, err := EnableSync(ctx, EnableOptions{
+		DB: dbA, DBPath: dbPathA, ProjectRoot: rootA,
+		ServerURL: baseURL, Token: token,
+		ProjectID: projectID, DeviceID: "dev_a", ProjectName: "Drill",
+	})
+	if err != nil {
+		t.Fatalf("EnableSync: %v", err)
+	}
+	t.Logf("EnableSync (snapshot + upload + bootstrap): %s (baseline_seq=%d counts=%v)",
+		time.Since(start).Round(time.Millisecond), enableRes.BaselineSeq, enableRes.Counts)
+	if enableRes.BaselineSeq != 1 || enableRes.Counts["discussion_log"] != rowsA || enableRes.Counts["links"] != linksA {
+		t.Fatalf("enable result: %+v", enableRes)
+	}
+
+	// Device B: fresh bind — downloads the large clean baseline.
+	rootB := filepath.Join(home, "projB")
+	t.Setenv("PMAI_HOME", filepath.Join(rootB, ".pmai"))
+	dbPathB := filepath.Join(rootB, ".pmai", "data", "pmai.db")
+	start = time.Now()
+	bindRes, err := Bind(ctx, BindOptions{
+		ProjectRoot: rootB, DBPath: dbPathB,
+		ServerURL: baseURL, Token: token, ProjectID: projectID, DeviceID: "dev_b",
+	})
+	if err != nil {
+		t.Fatalf("Bind: %v", err)
+	}
+	t.Logf("Bind (download + verify + install baseline): %s (local_total=%d baseline_total=%d)",
+		time.Since(start).Round(time.Millisecond), bindRes.LocalTotal, bindRes.BaselineTotal)
+	dbB, err := pmdb.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertState(t, dbB, 1, true)
+	assertCount(t, dbB, "SELECT COUNT(*) FROM discussion_log", rowsA)
+	assertCount(t, dbB, "SELECT COUNT(*) FROM links", linksA)
+
+	// A writes one row + one link; B pulls.
+	execT(t, dbA, `INSERT INTO discussion_log (id, session_id, role, source, content, created_at) VALUES ('drill-a','s-drill','user','codex-cli','from large A','2026-12-28T05:00:00Z')`)
+	execT(t, dbA, `INSERT INTO links (id, source_type, source_id, relation, target_type, target_id, note, created_at) VALUES ('link-drill-a','task','drill-t1','relates_to','idea','drill-i1','drill-note','2026-12-28T05:00:00Z')`)
+	start = time.Now()
+	stA, err := SyncOnce(ctx, workerOpts(dbA))
+	if err != nil || stA.Accepted != 2 {
+		t.Fatalf("A push: %+v %v", stA, err)
+	}
+	t.Logf("A SyncOnce (push %d + pull own): %s", stA.Accepted, time.Since(start).Round(time.Millisecond))
+	start = time.Now()
+	stB, err := SyncOnce(ctx, workerOpts(dbB))
+	if err != nil || stB.Pulled != 2 || stB.Applied != 2 {
+		t.Fatalf("B pull: %+v %v", stB, err)
+	}
+	t.Logf("B SyncOnce (pull %d applied): %s", stB.Applied, time.Since(start).Round(time.Millisecond))
+	assertRow(t, dbB, "SELECT content FROM discussion_log WHERE id='drill-a'", "from large A")
+	assertRow(t, dbB, "SELECT note FROM links WHERE source_id='drill-t1'", "drill-note")
+
+	// B writes; A pulls.
+	execT(t, dbB, `INSERT INTO discussion_log (id, session_id, role, source, content, created_at) VALUES ('drill-b','s-drill','assistant','claude-code','from large B','2026-12-28T06:00:00Z')`)
+	if st, err := SyncOnce(ctx, workerOpts(dbB)); err != nil || st.Accepted != 1 {
+		t.Fatalf("B push: %+v %v", st, err)
+	}
+	start = time.Now()
+	stA2, err := SyncOnce(ctx, workerOpts(dbA))
+	if err != nil || stA2.Pulled != 1 || stA2.Applied != 1 {
+		t.Fatalf("A pull from B: %+v %v", stA2, err)
+	}
+	t.Logf("A SyncOnce (pull %d from B): %s", stA2.Applied, time.Since(start).Round(time.Millisecond))
+	assertRow(t, dbA, "SELECT content FROM discussion_log WHERE id='drill-b'", "from large B")
+
+	// Server state: head advanced and revisions cover baseline + 3 new rows.
+	statePath := filepath.Join(dataDir, "projects", projectID, "sync", "state.db")
+	sdb, err := sql.Open("sqlite", statePath+"?mode=ro")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sdb.Close()
+	var head, revCount int64
+	if err := sdb.QueryRow("SELECT head_seq FROM _aipmc_server_meta WHERE id=1").Scan(&head); err != nil {
+		t.Fatal(err)
+	}
+	if err := sdb.QueryRow("SELECT COUNT(*) FROM _aipmc_server_revisions").Scan(&revCount); err != nil {
+		t.Fatal(err)
+	}
+	if head != 4 {
+		t.Fatalf("server head_seq = %d, want 4", head)
+	}
+	if want := int64(rowsA + linksA + tasksA + notesA + 3); revCount != want {
+		t.Fatalf("server revisions = %d, want %d", revCount, want)
+	}
+}
+
+func waitForHealth(t *testing.T, baseURL string) {
+	t.Helper()
+	hc := &http.Client{Timeout: 500 * time.Millisecond}
+	deadline := time.Now().Add(10 * time.Second)
+	var last error
+	for time.Now().Before(deadline) {
+		resp, err := hc.Get(baseURL + "/healthz")
+		if err == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				return
+			}
+			last = fmt.Errorf("healthz status %d", resp.StatusCode)
+		} else {
+			last = err
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("aipmc-server not healthy at %s: %v", baseURL, last)
+}
+
+func assertState(t *testing.T, db *sql.DB, cursor int64, enabled bool) {
+	t.Helper()
+	st, err := LocalStateOf(db)
+	if err != nil {
+		t.Fatalf("LocalStateOf: %v", err)
+	}
+	if st.Cursor != cursor || st.Enabled != enabled {
+		t.Fatalf("sync state = %+v, want cursor=%d enabled=%v", st, cursor, enabled)
+	}
+}
+
+func assertRow(t *testing.T, db *sql.DB, query, want string) {
+	t.Helper()
+	var got string
+	if err := db.QueryRow(query).Scan(&got); err != nil {
+		t.Fatalf("%s: %v", query, err)
+	}
+	if got != want {
+		t.Fatalf("%s = %q, want %q", query, got, want)
+	}
+}
+
+func assertCount(t *testing.T, db *sql.DB, query string, want int) {
+	t.Helper()
+	var got int
+	if err := db.QueryRow(query).Scan(&got); err != nil {
+		t.Fatalf("%s: %v", query, err)
+	}
+	if got != want {
+		t.Fatalf("%s = %d, want %d", query, got, want)
+	}
+}

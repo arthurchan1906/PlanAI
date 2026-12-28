@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"database/sql"
 	"embed"
 	"encoding/json"
@@ -34,6 +35,7 @@ import (
 	"aipmc/search"
 	"aipmc/session"
 	"aipmc/store"
+	syncpkg "aipmc/sync"
 	"aipmc/u"
 	"aipmc/web"
 )
@@ -65,10 +67,16 @@ func main() {
 		if err := writeSkillFile(pmdb.ProjectRoot(path)); err != nil {
 			fmt.Fprintf(os.Stderr, "note: install aipm-resume skill: %v\n", err)
 		}
+		_, _ = pmdb.BackfillProjectIDs()
 		fmt.Printf("Initialized .pmai at %s\n", filepath.Dir(filepath.Dir(path)))
 		// Auto-install post-commit hook (non-fatal if not in git repo)
 		if err := hook.InstallPostCommitHook(); err != nil {
 			fmt.Fprintf(os.Stderr, "note: post-commit hook skipped (%v)\n", err)
+		}
+		return
+	case "sync":
+		if code := syncCommand(os.Args[2:]); code != 0 {
+			os.Exit(code)
 		}
 		return
 	case "help":
@@ -971,6 +979,7 @@ func serveCommand() int {
 	// gateway registers the new port only after the worker's /health is ready,
 	// so a failed startup cannot leave a wrong port in projects.json.
 	if !opts.worker {
+		_, _ = pmdb.BackfillProjectIDs()
 		pmdb.SaveProject(pmdb.ProjectEntry{
 			Path:         projectPath,
 			Name:         projectName,
@@ -1000,10 +1009,17 @@ func serveCommand() int {
 	defer gwManager.Close()
 
 	// Stop auto-spawned project workers when this serve exits.
+	stopSync := startSyncWorker()
+	if stopSync != nil {
+		defer stopSync()
+	}
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 	go func() {
 		<-sigCh
+		if stopSync != nil {
+			stopSync()
+		}
 		gwManager.Close()
 		os.Exit(0)
 	}()
@@ -1035,6 +1051,46 @@ func serveCommand() int {
 		return 1
 	}
 	return 0
+}
+
+// startSyncWorker launches the M2a background push/pull loop for the current
+// project when `.pmai/sync.json` has sync enabled and a token is available
+// (AIPMC_SYNC_TOKEN or the interim config field). It returns a cancel func,
+// or nil when sync is not configured.
+func startSyncWorker() context.CancelFunc {
+	dbPath, err := pmdb.FindPath()
+	if err != nil {
+		return nil
+	}
+	root := pmdb.ProjectRoot(dbPath)
+	cfg, err := syncpkg.LoadConfig(root)
+	if err != nil || !cfg.Enabled || cfg.ServerURL == "" || cfg.ProjectID == "" {
+		return nil
+	}
+	token := syncpkg.ResolveToken(cfg)
+	if token == "" {
+		u.LogShared("SYNC", "worker skipped: no token (set AIPMC_SYNC_TOKEN or `aipmc key set aipmc-sync <token>`)")
+		return nil
+	}
+	db, err := pmdb.Open()
+	if err != nil {
+		u.LogShared("SYNC", "worker skipped: open db err=%v", err)
+		return nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	client := syncpkg.NewClient(cfg.ServerURL, token)
+	go func() {
+		defer db.Close()
+		u.LogShared("SYNC", "worker started project=%s server=%s", cfg.ProjectID, cfg.ServerURL)
+		err := syncpkg.RunWorker(ctx, syncpkg.WorkerOptions{
+			DB: db, ProjectID: cfg.ProjectID, Client: client,
+			OnError: func(e error) { u.LogShared("SYNC", "worker cycle err=%v", e) },
+		})
+		if err != nil && ctx.Err() == nil {
+			u.LogShared("SYNC", "worker exited: %v", err)
+		}
+	}()
+	return cancel
 }
 
 func resolveProjectPath(projectFlag, cwd string) string {

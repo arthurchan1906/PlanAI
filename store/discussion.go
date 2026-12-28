@@ -66,7 +66,7 @@ func LogDiscussion(sessionID, role, source, content, metadataJSON string) (map[s
 		if err == nil {
 			return result, nil
 		}
-		if !isSQLiteBusy(err) {
+		if !pmdb.IsBusy(err) {
 			return nil, err
 		}
 		lastErr = err
@@ -266,7 +266,7 @@ func flushDiscussionSpool() error {
 				e.ID, e.SessionID, e.Role, e.Source, e.Content, e.Metadata, e.CreatedAt)
 			if ierr == nil {
 				_ = pmdb.SyncFTS5Entity(db, "discussion", e.ID, "["+e.Role+"]["+e.Source+"] "+previewSpool(e.Content), e.Content)
-			} else if isSQLiteBusy(ierr) {
+			} else if pmdb.IsBusy(ierr) {
 				// 锁竞争持续：保留剩余全部，下次再试
 				pending = append(pending, entries[i:]...)
 				break
@@ -380,15 +380,6 @@ func logDiscussionOnce(sessionID, role, source, content, metadataJSON, now strin
 	return map[string]any{"id": id, "status": "created"}, nil
 }
 
-func isSQLiteBusy(err error) bool {
-	if err == nil {
-		return false
-	}
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "database is locked") ||
-		strings.Contains(msg, "sqlite_busy")
-}
-
 // touchAgentStatus upserts the session's current status. Auto updates (from
 // user prompts) never overwrite an explicit declaration; explicit updates
 // (aipm_update_status) always win.
@@ -453,7 +444,7 @@ func UpdateAgentStatus(source, sessionID, status, projectPath string) error {
 		if lastErr == nil {
 			return nil
 		}
-		if !isSQLiteBusy(lastErr) {
+		if !pmdb.IsBusy(lastErr) {
 			return lastErr
 		}
 	}

@@ -3,10 +3,12 @@ package u
 
 import (
 	"crypto/rand"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 )
@@ -22,10 +24,26 @@ func Today() string { return time.Now().Format("2006-01-02") }
 // ── ID generation ─────────────────────────────────────────────────────
 
 // Slug generates a unique ID with the given prefix.
+var (
+	slugSeq  atomic.Uint32
+	slugSeed = func() uint32 {
+		var b [4]byte
+		_, _ = rand.Read(b[:])
+		return binary.BigEndian.Uint32(b[:])
+	}()
+)
+
 func Slug(prefix string) string {
-	b := make([]byte, 3)
-	rand.Read(b)
-	return fmt.Sprintf("%s-%s-%s", prefix, time.Now().Format("20060102-150405"), hex.EncodeToString(b))
+	// Mix in a process-local monotonic counter: 3 hex bytes alone give a ~1%
+	// birthday collision rate for 600 inserts in the same second (observed as
+	// flaky UNIQUE discussion_log.id in m05 TestPressure). The counter makes
+	// per-process bursts collision-free (odd multiplier is a bijection mod
+	// 2^24), while the per-process random seed keeps cross-process ids random.
+	// Keeps the historical prefix-YYYYMMDD-HHMMSS-<6hex> format (regex
+	// consumers rely on it).
+	v := slugSeed ^ (slugSeq.Add(1) * 0x9E3779B1)
+	h := [3]byte{byte(v >> 16), byte(v >> 8), byte(v)}
+	return fmt.Sprintf("%s-%s-%s", prefix, time.Now().Format("20060102-150405"), hex.EncodeToString(h[:]))
 }
 
 // ── JSON ──────────────────────────────────────────────────────────────

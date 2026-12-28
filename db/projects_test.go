@@ -1,9 +1,11 @@
 package db
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -49,6 +51,100 @@ func TestSaveProjectPartialUpdatePreservesExistingFields(t *testing.T) {
 	}
 	if got.ProxyPort != 19530 {
 		t.Fatalf("ProxyPort = %d, want preserved 19530", got.ProxyPort)
+	}
+}
+
+func TestEnsureProjectIDStableAndPreserved(t *testing.T) {
+	home := isolateHome(t)
+	proj := filepath.Join(home, "projA")
+	if err := os.MkdirAll(proj, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	id1, err := EnsureProjectID(proj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(id1, "prj_") || len(id1) != len("prj_")+16 {
+		t.Fatalf("unexpected project id %q", id1)
+	}
+	id2, err := EnsureProjectID(proj)
+	if err != nil || id2 != id1 {
+		t.Fatalf("project id not stable: %q vs %q (%v)", id1, id2, err)
+	}
+	// Partial updates (api/config.go style) must not wipe project_id.
+	if err := SaveProject(ProjectEntry{Path: proj, WebPort: 9001}); err != nil {
+		t.Fatal(err)
+	}
+	got := LoadProjects()[proj]
+	if got.ProjectID != id1 {
+		t.Fatalf("SaveProject wiped project_id: %q", got.ProjectID)
+	}
+	if got.WebPort != 9001 {
+		t.Fatalf("WebPort = %d, want 9001", got.WebPort)
+	}
+	other, err := EnsureProjectID(filepath.Join(home, "projB"))
+	if err != nil || other == id1 {
+		t.Fatalf("different project reused project id: %q (%v)", other, err)
+	}
+}
+
+func TestSaveProjectAutoAssignsProjectID(t *testing.T) {
+	home := isolateHome(t)
+	proj := filepath.Join(home, "projAuto")
+	if err := SaveProject(ProjectEntry{Path: proj, Name: "projAuto", WebPort: 8720}); err != nil {
+		t.Fatal(err)
+	}
+	first := LoadProjects()[proj].ProjectID
+	if !strings.HasPrefix(first, "prj_") || len(first) != len("prj_")+16 {
+		t.Fatalf("SaveProject did not auto-assign project_id: %q", first)
+	}
+	if err := SaveProject(ProjectEntry{Path: proj, WebPort: 8721}); err != nil {
+		t.Fatal(err)
+	}
+	if got := LoadProjects()[proj].ProjectID; got != first {
+		t.Fatalf("project_id changed on partial save: %q -> %q", first, got)
+	}
+}
+
+func TestBackfillProjectIDs(t *testing.T) {
+	home := isolateHome(t)
+	proj := filepath.Join(home, "legacy")
+	legacy := map[string]map[string]any{
+		proj: {"path": proj, "name": "legacy", "web_port": 8720, "proxy_port": 19530, "last_opened_at": ""},
+	}
+	b, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(home, ".aipmc"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, ".aipmc", "projects.json"), b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	n, err := BackfillProjectIDs()
+	if err != nil || n != 1 {
+		t.Fatalf("backfill = %d, %v", n, err)
+	}
+	if id := LoadProjects()[proj].ProjectID; !strings.HasPrefix(id, "prj_") {
+		t.Fatalf("legacy entry not backfilled: %q", id)
+	}
+	if n, err := BackfillProjectIDs(); err != nil || n != 0 {
+		t.Fatalf("second backfill = %d, %v", n, err)
+	}
+}
+
+func TestSetProjectIDExplicitBinding(t *testing.T) {
+	home := isolateHome(t)
+	proj := filepath.Join(home, "projBind")
+	if err := SetProjectID(proj, "prj_master0000000001"); err != nil {
+		t.Fatal(err)
+	}
+	if got := LoadProjects()[proj].ProjectID; got != "prj_master0000000001" {
+		t.Fatalf("bound project_id = %q", got)
+	}
+	if err := SetProjectID(proj, "  "); err == nil {
+		t.Fatal("blank project_id must be rejected")
 	}
 }
 

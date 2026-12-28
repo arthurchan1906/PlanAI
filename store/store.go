@@ -95,7 +95,63 @@ func GetTaskSimple(id string) (map[string]any, error) {
 	return readTaskSimple(db, id)
 }
 
-func readTaskSimple(db *sql.DB, id string) (map[string]any, error) {
+// Retry the entire transaction, including reads that informed the writes.
+// Callbacks must not publish side effects outside tx.
+func writeTx(db *sql.DB, fn func(*sql.Tx) error) error {
+	txnID := u.Slug("txn")
+	return retryOnBusy(func() error {
+		tx, err := db.Begin()
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		if err := setSyncTxnID(tx, txnID); err != nil {
+			return err
+		}
+		if err := fn(tx); err != nil {
+			return err
+		}
+		// Reset before commit so later single-statement writes (LogDiscussion
+		// etc.) do not inherit this txn_id.
+		if err := setSyncTxnID(tx, ""); err != nil {
+			return err
+		}
+		return tx.Commit()
+	})
+}
+
+// setSyncTxnID records the transaction-group id read by the sync triggers.
+// No-op on databases without the M2a sync schema, and when capture is
+// disabled (enabled=0) — keeping the deferred read-then-write behavior of
+// writeTx untouched until sync is turned on.
+func setSyncTxnID(tx *sql.Tx, txnID string) error {
+	var enabled int
+	err := tx.QueryRow("SELECT enabled FROM _aipmc_sync_state WHERE id = 1").Scan(&enabled)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		if strings.Contains(err.Error(), "no such table") {
+			return nil
+		}
+		return err
+	}
+	if enabled == 0 {
+		return nil
+	}
+	_, err = tx.Exec("UPDATE _aipmc_sync_state SET txn_id = ? WHERE id = 1", txnID)
+	return err
+}
+
+// Preserve errors.Is(err, sql.ErrNoRows) without exposing driver text.
+type missingTarget struct{ kind, id string }
+
+func (e missingTarget) Error() string { return fmt.Sprintf("%s %q not found", e.kind, e.id) }
+func (e missingTarget) Unwrap() error { return sql.ErrNoRows }
+
+type rowQuerier interface{ QueryRow(string, ...any) *sql.Row }
+
+func readTaskSimple(db rowQuerier, id string) (map[string]any, error) {
 	task := map[string]any{}
 	row := db.QueryRow("SELECT "+taskColumns+" FROM tasks WHERE id = ?", id)
 	if err := ScanTaskRow(row, task); err != nil {
@@ -119,101 +175,130 @@ func CreateTask(projectPath string, title, priority, status, phase, planID strin
 	if len(acceptance) > 0 {
 		accJSON = u.JsonStr(acceptance)
 	}
-	// Validate plan exists and backfill roadmap_id
-	var roadmapID string
-	if err := db.QueryRow("SELECT roadmap_id FROM plans WHERE id = ?", planID).Scan(&roadmapID); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, fmt.Errorf("plan '%s' not found: task requires a valid plan_id", planID)
+	var task map[string]any
+	err = writeTx(db, func(tx *sql.Tx) error {
+		var roadmapID, raw string
+		if err := tx.QueryRow("SELECT COALESCE(roadmap_id,''), task_ids_json FROM plans WHERE id=?", planID).Scan(&roadmapID, &raw); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return fmt.Errorf("plan '%s' not found: task requires a valid plan_id", planID)
+			}
+			return fmt.Errorf("plan '%s' lookup failed: %w", planID, err)
 		}
-		// Surface real failures (lock etc.) instead of misreporting as
-		// "plan not found" (bug-20260805-134225-085427).
-		return nil, fmt.Errorf("plan '%s' lookup failed: %w", planID, err)
-	}
-	_, err = execBusy(db, "INSERT INTO tasks (id, title, status, priority, phase, plan_id, acceptance_json, related_docs_json, related_decisions_json, last_note, updated_at, roadmap_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", id, title, status, priority, phase, planID, accJSON, "[]", "[]", "", u.Today(), roadmapID, now)
+		var ids []string
+		if err := json.Unmarshal([]byte(raw), &ids); err != nil {
+			return fmt.Errorf("plan %s task IDs: %w", planID, err)
+		}
+		_, err := tx.Exec("INSERT INTO tasks (id, title, status, priority, phase, plan_id, acceptance_json, related_docs_json, related_decisions_json, last_note, updated_at, roadmap_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", id, title, status, priority, phase, planID, accJSON, "[]", "[]", "", u.Today(), roadmapID, now)
+		if err != nil {
+			return err
+		}
+		if _, err = tx.Exec(insertEventSQL, u.Slug("evt"), "task_created", "task", id, "New task: "+title, now); err != nil {
+			return fmt.Errorf("record task creation: %w", err)
+		}
+		if _, err = tx.Exec("UPDATE plans SET task_ids_json=?, updated_at=? WHERE id=?", u.JsonStr(append(ids, id)), now, planID); err != nil {
+			return fmt.Errorf("link task to plan %s: %w", planID, err)
+		}
+		task, err = readTaskSimple(tx, id)
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
-	// Auto-create event
-	CreateEventFor(projectPath, "task_created", "task", id, fmt.Sprintf("New task: %s", title))
-	var taskIDsJSON string
-	if err := db.QueryRow("SELECT task_ids_json FROM plans WHERE id = ?", planID).Scan(&taskIDsJSON); err == nil {
-		var ids []string
-		json.Unmarshal([]byte(taskIDsJSON), &ids)
-		ids = append(ids, id)
-		newJSON, _ := json.Marshal(ids)
-		execBusy(db, "UPDATE plans SET task_ids_json = ?, updated_at = ? WHERE id = ?", string(newJSON), u.NowISO(), planID)
-	}
-	return readTaskSimple(db, id)
+	return task, nil
 }
 
 func UpdateTask(projectPath string, id, status, note string, allowWithoutCommit, appendNote bool) (map[string]any, error) {
+	return UpdateTaskWithFields(projectPath, id, status, note, allowWithoutCommit, appendNote, nil)
+}
+
+// UpdateTaskWithFields commits a mixed edit and its notes as one operation.
+// Status must go through the explicit parameter and the completion checks.
+func UpdateTaskWithFields(projectPath, id, status, note string, allowWithoutCommit, appendNote bool, fields map[string]any) (map[string]any, error) {
+	if _, ok := fields["status"]; ok {
+		return nil, fmt.Errorf("pass status separately")
+	}
+	parts, values, err := taskAssignments(fields)
+	if err != nil {
+		return nil, err
+	}
+
 	db, err := pmdb.OpenProject(projectPath)
 	if err != nil {
 		return nil, err
 	}
 	defer db.Close()
-	row := db.QueryRow("SELECT "+taskColumns+" FROM tasks WHERE id = ?", id)
-	existing := map[string]any{}
-	if err := ScanTaskRow(row, existing); err != nil {
+	var task map[string]any
+	requested := status
+	err = writeTx(db, func(tx *sql.Tx) error {
+		existing, err := readTaskSimple(tx, id)
+		if errors.Is(err, sql.ErrNoRows) {
+			return missingTarget{"task", id}
+		}
+		if err != nil {
+			return err
+		}
+		status := requested
+		oldStatus, _ := existing["status"].(string)
+		if status == "" {
+			status = oldStatus
+		}
+		if status == "done" && oldStatus != "done" && !allowWithoutCommit {
+			var count int
+			if err := tx.QueryRow(verifiedCountSQL, id).Scan(&count); err != nil {
+				return err
+			}
+			if count > 0 {
+				u.LogShared("DONE-GATE", "pass task=%s commits=%d", id[:min(len(id), 12)], count)
+			}
+			if count == 0 {
+				u.LogShared("DONE-GATE", "reject task=%s reason=no_verified_commit", id[:min(len(id), 12)])
+				return fmt.Errorf("task cannot be marked done without at least one verified approved commit")
+			}
+		}
+		nextNote, _ := existing["last_note"].(string)
+		if note != "" {
+			if appendNote && nextNote != "" {
+				nextNote = strings.TrimRight(nextNote, "\n") + "\n\n" + note
+			} else {
+				nextNote = note
+			}
+		}
+
+		set := append(parts, "status = ?", "last_note = ?", "updated_at = ?")
+		args := append(values, status, nextNote, u.Today(), id)
+		if _, err := tx.Exec("UPDATE tasks SET "+strings.Join(set, ", ")+" WHERE id = ?", args...); err != nil {
+			return fmt.Errorf("update tasks %s: %w", id, err)
+		}
+		if status == "done" {
+			if _, err := tx.Exec(processEventSQL, "task_stale_file", id); err != nil {
+				return err
+			}
+		}
+		addNote := func(content, mode string) error {
+			_, err := tx.Exec("INSERT INTO task_notes (id, task_id, content, mode, created_at) VALUES (?, ?, ?, ?, ?)", u.Slug("task-note"), id, content, mode, u.NowISO())
+			return err
+		}
+		if status != oldStatus {
+			if err := addNote(fmt.Sprintf("Status changed from %s to %s", oldStatus, status), "system"); err != nil {
+				return err
+			}
+		}
+		if note != "" {
+			mode := "replace"
+			if appendNote {
+				mode = "append"
+			}
+			if err := addNote(note, mode); err != nil {
+				return err
+			}
+		}
+		task, err = readTaskSimple(tx, id)
+		return err
+	})
+	if err != nil {
 		return nil, err
 	}
-	oldStatus, _ := existing["status"].(string)
-	if status == "" {
-		status = oldStatus
-	}
-	if status != oldStatus {
-		noteID := u.Slug("task-note")
-		if err := retryOnBusy(func() error {
-			_, e := execBusy(db, "INSERT INTO task_notes (id, task_id, content, mode, created_at) VALUES (?, ?, ?, ?, ?)", noteID, id, fmt.Sprintf("Status changed from %s to %s", oldStatus, status), "system", u.NowISO())
-			return e
-		}); err != nil {
-			return nil, err
-		}
-	}
-	if status == "done" && oldStatus != "done" && !allowWithoutCommit {
-		count := countVerifiedCommits(db, id)
-		if count > 0 {
-			u.LogShared("DONE-GATE", "pass task=%s commits=%d", id[:min(len(id), 12)], count)
-		}
-		if count == 0 {
-			u.LogShared("DONE-GATE", "reject task=%s reason=no_verified_commit", id[:min(len(id), 12)])
-			return nil, fmt.Errorf("task cannot be marked done without at least one verified approved commit")
-		}
-	}
-	nextNote, _ := existing["last_note"].(string)
-	if note != "" {
-		if appendNote && nextNote != "" {
-			nextNote = strings.TrimRight(nextNote, "\n") + "\n\n" + note
-		} else {
-			nextNote = note
-		}
-	}
-	if err := retryOnBusy(func() error {
-		_, e := execBusy(db, "UPDATE tasks SET status = ?, last_note = ?, updated_at = ? WHERE id = ?", status, nextNote, u.Today(), id)
-		return e
-	}); err != nil {
-		return nil, fmt.Errorf("update tasks %s: %w", id, err)
-	}
-	if status == "done" {
-		// 2.3: a done task resolves its stale-file events (processed vs consumed).
-		if _, err := markEventProcessed(db, "task_stale_file", id); err != nil {
-			u.LogShared("EVENTS", "MarkEventProcessed err=%v", err)
-		}
-	}
-	if note != "" {
-		mode := "replace"
-		if appendNote {
-			mode = "append"
-		}
-		noteID := u.Slug("task-note")
-		if err := retryOnBusy(func() error {
-			_, e := execBusy(db, "INSERT INTO task_notes (id, task_id, content, mode, created_at) VALUES (?, ?, ?, ?, ?)", noteID, id, note, mode, u.NowISO())
-			return e
-		}); err != nil {
-			return nil, err
-		}
-	}
-	return readTaskSimple(db, id)
+	return task, nil
 }
 
 // UpdateTaskFields 更新 task 的可编辑字段（title/priority/phase/status）。
@@ -226,19 +311,9 @@ func UpdateTaskFields(id string, payload map[string]any) (map[string]any, error)
 		return nil, err
 	}
 	defer db.Close()
-	keys := make([]string, 0, len(payload))
-	for k := range payload {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	setParts := []string{}
-	args := []any{}
-	for _, k := range keys {
-		if !taskEditableFields[k] {
-			return nil, fmt.Errorf("不支持的 task 字段: %s（可改 title/priority/phase/status）", k)
-		}
-		setParts = append(setParts, k+" = ?")
-		args = append(args, payload[k])
+	setParts, args, err := taskAssignments(payload)
+	if err != nil {
+		return nil, err
 	}
 	if len(setParts) == 0 {
 		return nil, fmt.Errorf("至少需要提供一个要更新的字段（title/priority/phase/status）")
@@ -251,9 +326,27 @@ func UpdateTaskFields(id string, payload map[string]any) (map[string]any, error)
 		return nil, err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		return nil, fmt.Errorf("task 不存在: %s", id)
+		return nil, missingTarget{"task", id}
 	}
 	return GetTaskSimple(id)
+}
+
+func taskAssignments(payload map[string]any) ([]string, []any, error) {
+	keys := make([]string, 0, len(payload))
+	for k := range payload {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	setParts := []string{}
+	args := []any{}
+	for _, k := range keys {
+		if !taskEditableFields[k] {
+			return nil, nil, fmt.Errorf("不支持的 task 字段: %s（可改 title/priority/phase/status）", k)
+		}
+		setParts = append(setParts, k+" = ?")
+		args = append(args, payload[k])
+	}
+	return setParts, args, nil
 }
 
 // taskEditableFields 是 UpdateTaskFields 的白名单——字段名直接进 SQL 列名，
@@ -353,7 +446,9 @@ func PlanTask(taskID string, steps []string) (map[string]any, error) {
 	for i, s := range steps {
 		items[i] = map[string]any{"text": s, "done": false}
 	}
-	execBusy(db, "UPDATE tasks SET acceptance_json = ?, updated_at = ? WHERE id = ?", u.JsonStr(items), u.Today(), taskID)
+	if _, err := execBusy(db, "UPDATE tasks SET acceptance_json = ?, updated_at = ? WHERE id = ?", u.JsonStr(items), u.Today(), taskID); err != nil {
+		return nil, err
+	}
 	return GetTaskSimple(taskID)
 }
 
@@ -378,7 +473,9 @@ func UpdateTaskCheckpoint(taskID string, index int, done bool) (map[string]any, 
 		acc[index] = map[string]any{}
 	}
 	acc[index]["done"] = done
-	execBusy(db, "UPDATE tasks SET acceptance_json = ?, updated_at = ? WHERE id = ?", u.JsonStr(acc), u.Today(), taskID)
+	if _, err := execBusy(db, "UPDATE tasks SET acceptance_json = ?, updated_at = ? WHERE id = ?", u.JsonStr(acc), u.Today(), taskID); err != nil {
+		return nil, err
+	}
 	return GetTaskSimple(taskID)
 }
 
@@ -901,9 +998,11 @@ func findExistingCommitByHash(db *sql.DB, commitHash string) string {
 // Empty-hash commits (e.g. MCP-recorded without commit_hash) must NOT count —
 // they cannot be traced to an actual git object, so letting them pass the gate
 // would mark tasks done on untraceable records (data-integrity hole).
+const verifiedCountSQL = "SELECT COUNT(*) FROM commits WHERE task_id = ? AND status IN ('committed','merged') AND review_status IN ('approved','auto') AND test_status IN ('passed','auto') AND commit_hash IS NOT NULL AND commit_hash != ''"
+
 func countVerifiedCommits(db *sql.DB, taskID string) int {
 	var count int
-	db.QueryRow("SELECT COUNT(*) FROM commits WHERE task_id = ? AND status IN ('committed','merged') AND review_status IN ('approved','auto') AND test_status IN ('passed','auto') AND commit_hash IS NOT NULL AND commit_hash != ''", taskID).Scan(&count)
+	db.QueryRow(verifiedCountSQL, taskID).Scan(&count)
 	return count
 }
 
@@ -1595,7 +1694,9 @@ func UpdateDecisionStatus(id, status string) (map[string]any, error) {
 		return nil, err
 	}
 	defer db.Close()
-	execBusy(db, "UPDATE decisions SET status = ? WHERE id = ?", status, id)
+	if _, err := execBusy(db, "UPDATE decisions SET status = ? WHERE id = ?", status, id); err != nil {
+		return nil, err
+	}
 	return GetDecision(id)
 }
 
@@ -1701,9 +1802,23 @@ func ReviewIdea(id, status, note string) (map[string]any, error) {
 		return nil, err
 	}
 	defer db.Close()
-	execBusy(db, "UPDATE ideas SET status = ?, updated_at = ? WHERE id = ?", status, u.NowISO(), id)
-	if note != "" {
-		execBusy(db, "INSERT INTO idea_comments (id, idea_id, author_type, author_name, kind, content, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)", u.Slug("ic"), id, "human", "reviewer", "review", note, u.NowISO())
+	err = writeTx(db, func(tx *sql.Tx) error {
+		res, err := tx.Exec("UPDATE ideas SET status = ?, updated_at = ? WHERE id = ?", status, u.NowISO(), id)
+		if err != nil {
+			return err
+		}
+		if n, err := res.RowsAffected(); err != nil {
+			return err
+		} else if n == 0 {
+			return missingTarget{"idea", id}
+		}
+		if note != "" {
+			_, err = tx.Exec("INSERT INTO idea_comments (id, idea_id, author_type, author_name, kind, content, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)", u.Slug("ic"), id, "human", "reviewer", "review", note, u.NowISO())
+		}
+		return err
+	})
+	if err != nil {
+		return nil, err
 	}
 	return GetIdea(id)
 }
@@ -1716,7 +1831,9 @@ func CreateIdeaComment(ideaID, content, kind, authorType, authorName string) (ma
 	defer db.Close()
 	id := u.Slug("ic")
 	now := u.NowISO()
-	execBusy(db, "INSERT INTO idea_comments (id, idea_id, author_type, author_name, kind, content, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)", id, ideaID, authorType, authorName, kind, content, now)
+	if _, err := execBusy(db, "INSERT INTO idea_comments (id, idea_id, author_type, author_name, kind, content, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)", id, ideaID, authorType, authorName, kind, content, now); err != nil {
+		return nil, err
+	}
 	return map[string]any{"id": id, "idea_id": ideaID, "kind": kind, "content": content, "created_at": now}, nil
 }
 
@@ -2046,7 +2163,9 @@ func CreateLink(projectPath string, sourceType, sourceID, relation, targetType, 
 		return nil, err
 	}
 
-	id := u.Slug("link")
+	// Canonical id (M2-DESIGN §7): derived from SQLite's json_array() text so
+	// every device computes the same id for the same semantic link.
+	var id string
 	now := u.NowISO()
 
 	// Wrap transaction in retryOnBusy for concurrent-write resilience
@@ -2056,6 +2175,13 @@ func CreateLink(projectPath string, sourceType, sourceID, relation, targetType, 
 			return fmt.Errorf("begin tx: %w", txErr)
 		}
 		defer tx.Rollback()
+
+		var recordKey string
+		if txErr = tx.QueryRow("SELECT json_array(?, ?, ?, ?, ?)",
+			sourceType, sourceID, relation, targetType, targetID).Scan(&recordKey); txErr != nil {
+			return fmt.Errorf("links record key: %w", txErr)
+		}
+		id = pmdb.CanonicalLinkID(recordKey)
 
 		if relation == "supersedes" {
 			var createsCycle bool
@@ -2075,6 +2201,14 @@ func CreateLink(projectPath string, sourceType, sourceID, relation, targetType, 
 		if txErr != nil {
 			return fmt.Errorf("links write: %w", txErr)
 		}
+		// The insert may be ignored when the semantic link already exists with
+		// a legacy (pre-canonical) id; return the id actually stored.
+		var storedID string
+		if txErr = tx.QueryRow(`SELECT id FROM links WHERE source_type=? AND source_id=? AND relation=? AND target_type=? AND target_id=?`,
+			sourceType, sourceID, relation, targetType, targetID).Scan(&storedID); txErr != nil {
+			return fmt.Errorf("links read-back: %w", txErr)
+		}
+		id = storedID
 
 		// Dual-write to graph_edges for trace_context visibility.
 		if storeAllowedEdgeTypes[relation] {
@@ -2276,7 +2410,9 @@ func UpsertDaily(date string, payload map[string][]string, append_ bool) (map[st
 		rollback := true
 		defer func() {
 			if rollback {
-				conn.ExecContext(context.Background(), "ROLLBACK")
+				if _, rbErr := conn.ExecContext(context.Background(), "ROLLBACK"); rbErr != nil {
+					u.LogShared("DB", "daily note rollback failed: %v", rbErr)
+				}
 			}
 		}()
 
@@ -2302,7 +2438,11 @@ func UpsertDaily(date string, payload map[string][]string, append_ bool) (map[st
 			"risks":     merge("risks", payload["risks"]),
 			"next":      merge("next", payload["next"]),
 		}
-		if _, err := conn.ExecContext(context.Background(), "INSERT OR REPLACE INTO daily_notes (note_date, completed_json, problems_json, risks_json, next_json, updated_at) VALUES (?, ?, ?, ?, ?, ?)", date, u.JsonStr(merged["completed"]), u.JsonStr(merged["problems"]), u.JsonStr(merged["risks"]), u.JsonStr(merged["next"]), now); err != nil {
+		if _, err := conn.ExecContext(context.Background(), `INSERT INTO daily_notes (note_date, completed_json, problems_json, risks_json, next_json, updated_at)
+ VALUES (?, ?, ?, ?, ?, ?)
+ ON CONFLICT(note_date) DO UPDATE SET
+ completed_json=excluded.completed_json, problems_json=excluded.problems_json,
+ risks_json=excluded.risks_json, next_json=excluded.next_json, updated_at=excluded.updated_at`, date, u.JsonStr(merged["completed"]), u.JsonStr(merged["problems"]), u.JsonStr(merged["risks"]), u.JsonStr(merged["next"]), now); err != nil {
 			return fmt.Errorf("daily upsert: %w", err)
 		}
 		if _, err := conn.ExecContext(context.Background(), "COMMIT"); err != nil {
@@ -2394,7 +2534,9 @@ func CreateVision(title, summary, status, horizon string) (map[string]any, error
 	defer db.Close()
 	id := u.Slug("vision")
 	now := u.NowISO()
-	execBusy(db, "INSERT INTO visions (id, title, summary, status, horizon, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)", id, title, summary, status, horizon, now, now)
+	if _, err := execBusy(db, "INSERT INTO visions (id, title, summary, status, horizon, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)", id, title, summary, status, horizon, now, now); err != nil {
+		return nil, err
+	}
 	_ = pmdb.SyncFTS5Entity(db, "vision", id, title, title+" "+summary)
 	return GetVision(id)
 }
@@ -2438,14 +2580,27 @@ func GetCanon() (map[string]any, error) {
 		return nil, err
 	}
 	defer db.Close()
-	row := db.QueryRow("SELECT " + canonColumns + " FROM canon WHERE id = 1")
+	tx, err := db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	return readCanon(tx)
+}
+
+// Read header and items from a single SQLite snapshot.
+func readCanon(tx *sql.Tx) (map[string]any, error) {
+	row := tx.QueryRow("SELECT " + canonColumns + " FROM canon WHERE id = 1")
 	var id int
 	var updatedAt, productGoal, engFocus, arch string
 	if err := row.Scan(&id, &updatedAt, &productGoal, &engFocus, &arch); err != nil {
+		if !errors.Is(err, sql.ErrNoRows) {
+			return nil, err
+		}
 		return map[string]any{"id": "canon-current", "product_goal": "", "engineering_focus": "", "architecture": "", "updated_at": "", "version_scope": []any{}, "avoid_now": []any{}, "top_tasks": []any{}, "source_docs": []any{}, "related_decisions": []any{}}, nil
 	}
 	items := map[string][]string{}
-	itemRows, err := db.Query("SELECT item_type, value FROM canon_items ORDER BY item_type, position")
+	itemRows, err := tx.Query("SELECT item_type, value FROM canon_items ORDER BY item_type, position")
 	if err != nil {
 		return nil, err
 	}
@@ -2486,25 +2641,37 @@ func UpdateCanon(decisionID, productGoal, engFocus, arch string, addScope, addAv
 	}
 	defer db.Close()
 	now := u.NowISO()
-	if _, err := execBusy(db, "INSERT OR REPLACE INTO canon (id, updated_at, product_goal, engineering_focus, architecture) VALUES (1, ?, ?, ?, ?)", now, productGoal, engFocus, arch); err != nil {
+	var result map[string]any
+	err = writeTx(db, func(tx *sql.Tx) error {
+		if _, err := tx.Exec(`INSERT INTO canon (id, updated_at, product_goal, engineering_focus, architecture)
+ VALUES (1, ?, ?, ?, ?)
+ ON CONFLICT(id) DO UPDATE SET updated_at=excluded.updated_at,product_goal=excluded.product_goal,
+ engineering_focus=excluded.engineering_focus,architecture=excluded.architecture`, now, productGoal, engFocus, arch); err != nil {
+			return err
+		}
+		// Only delete obsolete legacy keys. Unspecified positions are preserved.
+		if _, err := tx.Exec("DELETE FROM canon_items WHERE item_type IN ('scope', 'avoid')"); err != nil {
+			return err
+		}
+		for _, group := range []struct {
+			kind   string
+			values []string
+		}{{"version_scope", addScope}, {"avoid_now", addAvoid}} {
+			for i, v := range group.values {
+				if _, err := tx.Exec(`INSERT INTO canon_items (item_type, position, value) VALUES (?, ?, ?)
+ ON CONFLICT(item_type,position) DO UPDATE SET value=excluded.value`, group.kind, i, v); err != nil {
+					return fmt.Errorf("canon %s[%d]: %w", group.kind, i, err)
+				}
+			}
+		}
+		var err error
+		result, err = readCanon(tx)
+		return err
+	})
+	if err != nil {
 		return nil, err
 	}
-	// Read side (GetCanon) exposes these as version_scope / avoid_now.
-	// Older writes used "scope"/"avoid" which nothing ever read — clean them up.
-	if _, err := execBusy(db, "DELETE FROM canon_items WHERE item_type IN ('scope', 'avoid')"); err != nil {
-		return nil, err
-	}
-	for i, s := range addScope {
-		if _, err := execBusy(db, "INSERT OR REPLACE INTO canon_items (item_type, position, value) VALUES (?, ?, ?)", "version_scope", i, s); err != nil {
-			return nil, err
-		}
-	}
-	for i, s := range addAvoid {
-		if _, err := execBusy(db, "INSERT OR REPLACE INTO canon_items (item_type, position, value) VALUES (?, ?, ?)", "avoid_now", i, s); err != nil {
-			return nil, err
-		}
-	}
-	return GetCanon()
+	return result, nil
 }
 
 // ============================================================
@@ -2649,9 +2816,13 @@ func DeleteThread(id string) error {
 		return err
 	}
 	defer db.Close()
-	execBusy(db, "DELETE FROM thread_items WHERE thread_id = ?", id)
-	_, err = execBusy(db, "DELETE FROM threads WHERE id = ?", id)
-	return err
+	return writeTx(db, func(tx *sql.Tx) error {
+		if _, err := tx.Exec("DELETE FROM thread_items WHERE thread_id = ?", id); err != nil {
+			return err
+		}
+		_, err := tx.Exec("DELETE FROM threads WHERE id = ?", id)
+		return err
+	})
 }
 
 func ListThreadItems(threadID string) ([]map[string]any, error) {
@@ -2693,11 +2864,23 @@ func AddToThread(threadID, entityType, entityID, note string) (map[string]any, e
 	}
 	defer db.Close()
 	now := u.NowISO()
-	_, err = execBusy(db, "INSERT OR REPLACE INTO thread_items (thread_id, entity_type, entity_id, added_at, note) VALUES (?, ?, ?, ?, ?)", threadID, entityType, entityID, now, note)
+	err = writeTx(db, func(tx *sql.Tx) error {
+		res, err := tx.Exec("UPDATE threads SET updated_at = ? WHERE id = ?", now, threadID)
+		if err != nil {
+			return err
+		}
+		if n, err := res.RowsAffected(); err != nil {
+			return err
+		} else if n == 0 {
+			return missingTarget{"thread", threadID}
+		}
+		_, err = tx.Exec(`INSERT INTO thread_items (thread_id, entity_type, entity_id, added_at, note) VALUES (?, ?, ?, ?, ?)
+ ON CONFLICT(thread_id,entity_type,entity_id) DO UPDATE SET added_at=excluded.added_at,note=excluded.note`, threadID, entityType, entityID, now, note)
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
-	execBusy(db, "UPDATE threads SET updated_at = ? WHERE id = ?", now, threadID)
 	return GetThread(threadID)
 }
 
@@ -3340,6 +3523,8 @@ func DeleteBug(id string) error {
 // Events — PM intent change tracking (Phase 1)
 // ============================================================
 
+const insertEventSQL = "INSERT INTO events (id, type, entity_type, entity_id, summary, created_at, consumed_by_agent) VALUES (?, ?, ?, ?, ?, ?, 0)"
+
 func CreateEvent(typ, entityType, entityID, summary string) (map[string]any, error) {
 	return CreateEventFor("", typ, entityType, entityID, summary)
 }
@@ -3354,7 +3539,7 @@ func CreateEventFor(projectPath, typ, entityType, entityID, summary string) (map
 	defer db.Close()
 	id := u.Slug("evt")
 	now := u.NowISO()
-	_, err = execBusy(db, "INSERT INTO events (id, type, entity_type, entity_id, summary, created_at, consumed_by_agent) VALUES (?, ?, ?, ?, ?, ?, 0)", id, typ, entityType, entityID, summary, now)
+	_, err = execBusy(db, insertEventSQL, id, typ, entityType, entityID, summary, now)
 	if err != nil {
 		return nil, err
 	}
@@ -3421,11 +3606,13 @@ func MarkEventProcessed(typ, entityID string) (int64, error) {
 	return markEventProcessed(db, typ, entityID)
 }
 
+const processEventSQL = "UPDATE events SET processed_by_agent = 1 WHERE type = ? AND entity_id = ? AND processed_by_agent = 0"
+
 func markEventProcessed(db *sql.DB, typ, entityID string) (int64, error) {
 	var res sql.Result
 	err := retryOnBusy(func() error {
 		var e error
-		res, e = execBusy(db, "UPDATE events SET processed_by_agent = 1 WHERE type = ? AND entity_id = ? AND processed_by_agent = 0", typ, entityID)
+		res, e = execBusy(db, processEventSQL, typ, entityID)
 		return e
 	})
 	if err != nil {

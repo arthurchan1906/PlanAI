@@ -1,0 +1,245 @@
+package sync
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	pmdb "aipmc/db"
+)
+
+// TestEnableSyncRejectsForeignBaselineAndResumesOwn covers Claude 16:36 #1/#9a:
+// another device with local history running `sync enable` must not InitLocal
+// onto someone else's baseline, while the creating device can resume its own
+// interrupted enable (pending marker matches baseline snapshot id).
+func TestEnableSyncRejectsForeignBaselineAndResumesOwn(t *testing.T) {
+	ctx := context.Background()
+	f := newFreshFakeServer()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	masterRoot, hc := bootstrapMaster(t, f, home, "projMaster")
+
+	// Device B has its own local history and mistakenly runs `sync enable`.
+	rootB, dbPathB := newLocalDevice(t, home, "projB")
+	dbB, err := pmdb.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dbB.Close()
+	_, err = EnableSync(ctx, EnableOptions{
+		DB: dbB, DBPath: dbPathB, ProjectRoot: rootB,
+		ServerURL: "http://aipmc.test", Token: "tok",
+		ProjectID: "prj_test", DeviceID: "dev_b", HTTP: hc,
+	})
+	if err == nil || !strings.Contains(err.Error(), "sync bind") {
+		t.Fatalf("EnableSync on foreign baseline err = %v, want sync bind guidance", err)
+	}
+	if st, _ := LocalStateOf(dbB); st.Enabled || st.Cursor != 0 {
+		t.Fatalf("B state changed by rejected enable: %+v", st)
+	}
+	if cfg, _ := LoadConfig(rootB); cfg.Enabled {
+		t.Fatalf("B config enabled by rejected enable: %+v", cfg)
+	}
+
+	// Simulate the master crashing after bootstrap and before InitLocal: the
+	// pending marker matches the server's baseline snapshot id → resume.
+	cfg, err := LoadConfig(masterRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Enabled = false
+	cfg.BaselineSeq = 0
+	cfg.PendingEnable = true
+	cfg.PendingSnapshotID = f.baselineSnap
+	if err := SaveConfig(masterRoot, cfg); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PMAI_HOME", filepath.Join(masterRoot, ".pmai"))
+	dbA, err := pmdb.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dbA.Close()
+	execT(t, dbA, "DELETE FROM _aipmc_sync_revisions")
+	execT(t, dbA, "UPDATE _aipmc_sync_state SET enabled=0, cursor=0 WHERE id=1")
+	dbPathA, err := pmdb.FindPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := EnableSync(ctx, EnableOptions{
+		DB: dbA, DBPath: dbPathA, ProjectRoot: masterRoot,
+		ServerURL: "http://aipmc.test", Token: "tok",
+		ProjectID: "prj_test", DeviceID: "dev_master", HTTP: hc,
+	})
+	if err != nil {
+		t.Fatalf("resume EnableSync: %v", err)
+	}
+	if res.AlreadyReady || res.BaselineSeq != 1 {
+		t.Fatalf("resume result: %+v", res)
+	}
+	if st, _ := LocalStateOf(dbA); !st.Enabled || st.Cursor != 1 {
+		t.Fatalf("A state after resume: %+v", st)
+	}
+	if cfg, _ := LoadConfig(masterRoot); !cfg.Enabled || cfg.PendingEnable || cfg.PendingSnapshotID != "" {
+		t.Fatalf("A config after resume: %+v", cfg)
+	}
+}
+
+// TestEnableSyncRefusesOutboxBeforeNetwork covers Claude 16:36 #2: a non-empty
+// outbox must fail before any server write (previously the baseline was
+// created first and InitLocal rejected it afterwards).
+func TestEnableSyncRefusesOutboxBeforeNetwork(t *testing.T) {
+	ctx := context.Background()
+	f := newFreshFakeServer()
+	root := t.TempDir()
+	t.Setenv("HOME", root)
+	t.Setenv("PMAI_HOME", filepath.Join(root, ".pmai"))
+	if _, err := pmdb.Bootstrap(); err != nil {
+		t.Fatal(err)
+	}
+	db, err := pmdb.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	dbPath, err := pmdb.FindPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Enable capture locally and make one edit so the outbox is non-empty.
+	if err := InitLocal(db, 1); err != nil {
+		t.Fatal(err)
+	}
+	execT(t, db, `INSERT INTO discussion_log (id, session_id, role, source, content, created_at) VALUES ('d1','s1','user','claude-code','pending','2026-12-28T00:00:00Z')`)
+	hc := &http.Client{Transport: handlerTransport{h: f}}
+	_, err = EnableSync(ctx, EnableOptions{
+		DB: db, DBPath: dbPath, ProjectRoot: root,
+		ServerURL: "http://aipmc.test", Token: "tok",
+		ProjectID: "prj_test", DeviceID: "dev_a", HTTP: hc,
+	})
+	if err == nil || !strings.Contains(err.Error(), "outbox") {
+		t.Fatalf("EnableSync err = %v, want outbox error", err)
+	}
+	f.mu.Lock()
+	registered := f.registered
+	f.mu.Unlock()
+	if registered {
+		t.Fatal("EnableSync contacted the server despite a non-empty outbox")
+	}
+}
+
+// TestBindCountsAllBusinessTables covers Claude 16:36 #3: local data outside
+// the four preview tables (here decisions) must still require confirmation.
+func TestBindCountsAllBusinessTables(t *testing.T) {
+	ctx := context.Background()
+	f := newFreshFakeServer()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	_, hc := bootstrapMaster(t, f, home, "projMaster")
+
+	rootC := filepath.Join(home, "projDecisions")
+	t.Setenv("PMAI_HOME", filepath.Join(rootC, ".pmai"))
+	if _, err := pmdb.Bootstrap(); err != nil {
+		t.Fatal(err)
+	}
+	dbPathC, err := pmdb.FindPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dbC, err := pmdb.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	execT(t, dbC, `INSERT INTO decisions (id, title, date, status, background, decision_text, impact_json, alternatives_json, related_tasks_json, updates_canon) VALUES ('dec-1','t','2026-12-28','accepted','b','d','[]','[]','[]',0)`)
+	_ = dbC.Close()
+
+	opts := BindOptions{
+		ProjectRoot: rootC, DBPath: dbPathC,
+		ServerURL: "http://aipmc.test", Token: "tok",
+		ProjectID: "prj_test", DeviceID: "dev_c", HTTP: hc,
+	}
+	_, err = Bind(ctx, opts)
+	var ce *ConfirmError
+	if !errors.As(err, &ce) {
+		t.Fatalf("Bind err = %v, want *ConfirmError for non-preview table data", err)
+	}
+	if ce.LocalTotal != 1 || ce.Local["decisions"] != 1 {
+		t.Fatalf("confirm counts: total=%d map=%v", ce.LocalTotal, ce.Local)
+	}
+	opts.AllowDiscard = true
+	res, err := Bind(ctx, opts)
+	if err != nil {
+		t.Fatalf("Bind after confirm: %v", err)
+	}
+	if res.ArchivedTo == "" {
+		t.Fatal("local DB was not archived")
+	}
+}
+
+// TestEnableSyncDoesNotPersistEnvToken covers Claude 16:36 #5: a token coming
+// from AIPMC_SYNC_TOKEN must not be written to .pmai/sync.json.
+func TestEnableSyncDoesNotPersistEnvToken(t *testing.T) {
+	ctx := context.Background()
+	f := newFreshFakeServer()
+	root := t.TempDir()
+	t.Setenv("HOME", root)
+	t.Setenv("PMAI_HOME", filepath.Join(root, ".pmai"))
+	t.Setenv("AIPMC_SYNC_TOKEN", "env-secret")
+	if _, err := pmdb.Bootstrap(); err != nil {
+		t.Fatal(err)
+	}
+	db, err := pmdb.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	dbPath, err := pmdb.FindPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	execT(t, db, `INSERT INTO discussion_log (id, session_id, role, source, content, created_at) VALUES ('d1','s1','user','claude-code','hello','2026-12-28T00:00:00Z')`)
+	hc := &http.Client{Transport: handlerTransport{h: f}}
+	if _, err := EnableSync(ctx, EnableOptions{
+		DB: db, DBPath: dbPath, ProjectRoot: root,
+		ServerURL: "http://aipmc.test", Token: "env-secret",
+		ProjectID: "prj_test", DeviceID: "dev_a", HTTP: hc,
+	}); err != nil {
+		t.Fatalf("EnableSync: %v", err)
+	}
+	cfg, err := LoadConfig(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Token != "" {
+		t.Fatalf("env token persisted to sync.json: %q", cfg.Token)
+	}
+}
+
+// TestResolveTokenCredentialStore verifies the token precedence
+// (AIPMC_SYNC_TOKEN env → Config.Token → credential store "aipmc-sync") and
+// that a credential-store token is never persisted to sync.json.
+func TestResolveTokenCredentialStore(t *testing.T) {
+	t.Setenv("AIPMC_SYNC_TOKEN", "")
+	pmdb.SetCredentialStore(&pmdb.CredentialStore{Keys: map[string]string{"aipmc-sync": "cred-tok"}})
+	t.Cleanup(func() { pmdb.SetCredentialStore(&pmdb.CredentialStore{Keys: map[string]string{}}) })
+
+	if got := ResolveToken(Config{}); got != "cred-tok" {
+		t.Fatalf("ResolveToken(empty) = %q, want cred-tok", got)
+	}
+	if got := ResolveToken(Config{Token: "cfg-tok"}); got != "cfg-tok" {
+		t.Fatalf("ResolveToken(cfg) = %q, want cfg-tok", got)
+	}
+	t.Setenv("AIPMC_SYNC_TOKEN", "env-tok")
+	if got := ResolveToken(Config{Token: "cfg-tok"}); got != "env-tok" {
+		t.Fatalf("ResolveToken(env) = %q, want env-tok", got)
+	}
+	if got := tokenForConfig("cred-tok"); got != "" {
+		t.Fatalf("credential token would be persisted: %q", got)
+	}
+	if got := tokenForConfig("explicit-tok"); got != "explicit-tok" {
+		t.Fatalf("explicit token = %q, want persisted", got)
+	}
+}

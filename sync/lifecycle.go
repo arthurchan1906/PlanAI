@@ -1,0 +1,575 @@
+package sync
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	pmdb "aipmc/db"
+	"aipmc/u"
+)
+
+// EnableOptions configures the single-master bootstrap of a project.
+type EnableOptions struct {
+	DB          *sql.DB
+	DBPath      string
+	ProjectRoot string
+	ServerURL   string
+	Token       string
+	ProjectID   string
+	DeviceID    string
+	ProjectName string
+	HTTP        *http.Client // optional (tests / custom transport)
+}
+
+// EnableResult summarizes what EnableSync did.
+type EnableResult struct {
+	Counts        map[string]int `json:"counts,omitempty"`
+	SnapshotID    string         `json:"snapshot_id,omitempty"`
+	SnapshotSHA   string         `json:"snapshot_sha256,omitempty"`
+	BaselineSeq   int64          `json:"baseline_seq"`
+	BaselineEpoch int64          `json:"baseline_epoch"`
+	AlreadyReady  bool           `json:"already_ready,omitempty"`
+	LinksDeduped  int            `json:"links_deduped,omitempty"`
+}
+
+// EnableSync performs the single-master bootstrap for this device:
+// check status -> (register + snapshot + upload + bootstrap) -> InitLocal ->
+// write .pmai/sync.json. Re-running is idempotent: if the server already has
+// a baseline (e.g. a previous run failed after bootstrap), it resumes with
+// that baseline_seq instead of uploading a second baseline — but only on the
+// device that created it; other devices must use Bind.
+func EnableSync(ctx context.Context, opts EnableOptions) (EnableResult, error) {
+	var res EnableResult
+	if err := ValidateServerURL(opts.ServerURL); err != nil {
+		return res, err
+	}
+	if opts.Token == "" {
+		return res, errors.New("sync token is required (set AIPMC_SYNC_TOKEN or --token)")
+	}
+	if opts.DB == nil || opts.DBPath == "" || opts.ProjectRoot == "" || opts.ProjectID == "" {
+		return res, errors.New("DB, DBPath, ProjectRoot and ProjectID are required")
+	}
+	// A non-empty outbox must be caught BEFORE any network write: InitLocal
+	// would reject it only after the server baseline was already created.
+	local, err := LocalStateOf(opts.DB)
+	if err != nil {
+		return res, err
+	}
+	if local.Outbox > 0 {
+		return res, fmt.Errorf("local outbox is not empty (%d pending ops); push pending changes before enabling sync", local.Outbox)
+	}
+	// Canonicalize links.id before uploading the baseline (idempotent; capture
+	// is suppressed for the rewrite). Covers v10 databases that were migrated
+	// before the canonical-id change and won't re-run EnsureSchema.
+	deduped, err := pmdb.MigrateLinkCanonicalIDs(opts.DB)
+	if err != nil {
+		return res, fmt.Errorf("migrate canonical link ids: %w", err)
+	}
+	res.LinksDeduped = deduped
+	if deduped > 0 {
+		u.LogShared("SYNC", "link canonical id migration merged %d duplicate rows", deduped)
+	}
+	client := NewClient(opts.ServerURL, opts.Token)
+	if opts.HTTP != nil {
+		client.HTTP = opts.HTTP
+	}
+	// Register first (idempotent): /sync/status returns 404 for projects that
+	// have never been registered on the server.
+	name := opts.ProjectName
+	if name == "" {
+		name = filepath.Base(opts.ProjectRoot)
+	}
+	if rerr := client.RegisterProject(ctx, opts.ProjectID, name); rerr != nil {
+		return res, fmt.Errorf("register project: %w", rerr)
+	}
+	st, err := client.Status(ctx, opts.ProjectID)
+	if err != nil {
+		return res, fmt.Errorf("sync status: %w", err)
+	}
+	cfg, err := LoadConfig(opts.ProjectRoot)
+	if err != nil {
+		return res, err
+	}
+	if st.HasBaseline {
+		res.BaselineSeq = st.BaselineSeq
+		res.BaselineEpoch = st.BaselineEpoch
+		// Only the device that created this baseline (or is resuming its own
+		// crashed enable) may adopt it via InitLocal. Another device with its
+		// own local history must `sync bind` so its data is confirmed/archived.
+		sameProject := cfg.ProjectID == opts.ProjectID && sameServerURL(cfg.ServerURL, opts.ServerURL)
+		ownBaseline := sameProject && cfg.BaselineSeq > 0 && cfg.BaselineSeq == st.BaselineSeq
+		resumingOwn := sameProject && cfg.PendingEnable && cfg.PendingSnapshotID != "" &&
+			st.BaselineSnapshotID != "" && st.BaselineSnapshotID == cfg.PendingSnapshotID
+		if !ownBaseline && !resumingOwn {
+			return res, fmt.Errorf("server already has a baseline for project %s (baseline_seq=%d) that this device did not create; run `aipmc sync bind --project-id %s` to join (your local data is archived after confirmation)", opts.ProjectID, st.BaselineSeq, opts.ProjectID)
+		}
+		if cfg.Enabled && cfg.BaselineSeq == st.BaselineSeq && local.Cursor >= st.BaselineSeq {
+			res.AlreadyReady = true
+			return res, nil
+		}
+	} else {
+		counts, cerr := PreviewCounts(opts.DB)
+		if cerr != nil {
+			return res, cerr
+		}
+		res.Counts = counts
+		tmpDir, terr := os.MkdirTemp("", "aipmc-sync-baseline-*")
+		if terr != nil {
+			return res, terr
+		}
+		defer os.RemoveAll(tmpDir)
+		snapPath := filepath.Join(tmpDir, "snapshot.db")
+		meta, serr := CreateSnapshot(opts.DBPath, snapPath, opts.ProjectID, opts.DeviceID)
+		if serr != nil {
+			return res, serr
+		}
+		res.SnapshotID = meta.SnapshotID
+		res.SnapshotSHA = meta.SHA256
+		// Mark the in-flight enable before any server write so a crash after
+		// bootstrap can be resumed on this device (and only this device).
+		cfg.ServerURL = opts.ServerURL
+		cfg.ProjectID = opts.ProjectID
+		cfg.DeviceID = opts.DeviceID
+		cfg.PendingEnable = true
+		cfg.PendingSnapshotID = meta.SnapshotID
+		cfg.Enabled = false
+		cfg.Token = tokenForConfig(opts.Token)
+		if err := SaveConfig(opts.ProjectRoot, cfg); err != nil {
+			return res, err
+		}
+		if uerr := client.UploadSnapshot(ctx, opts.ProjectID, meta, snapPath); uerr != nil {
+			return res, fmt.Errorf("upload baseline snapshot: %w", uerr)
+		}
+		br, berr := client.Bootstrap(ctx, opts.ProjectID, meta.SnapshotID)
+		if berr != nil {
+			return res, fmt.Errorf("bootstrap: %w", berr)
+		}
+		res.BaselineSeq = br.BaselineSeq
+		res.BaselineEpoch = br.BaselineEpoch
+	}
+	if err := InitLocal(opts.DB, res.BaselineSeq); err != nil {
+		return res, err
+	}
+	cfg.ServerURL = opts.ServerURL
+	cfg.ProjectID = opts.ProjectID
+	cfg.DeviceID = opts.DeviceID
+	cfg.BaselineSeq = res.BaselineSeq
+	cfg.BaselineEpoch = res.BaselineEpoch
+	cfg.Enabled = true
+	cfg.PendingEnable = false
+	cfg.PendingSnapshotID = ""
+	cfg.Token = tokenForConfig(opts.Token)
+	if err := SaveConfig(opts.ProjectRoot, cfg); err != nil {
+		return res, err
+	}
+	return res, nil
+}
+
+// DisableSync stops local capture (data and pending outbox are kept).
+func DisableSync(db *sql.DB, projectRoot string) error {
+	if _, err := db.Exec("UPDATE _aipmc_sync_state SET enabled=0 WHERE id=1"); err != nil {
+		return err
+	}
+	cfg, err := LoadConfig(projectRoot)
+	if err != nil {
+		return err
+	}
+	cfg.Enabled = false
+	return SaveConfig(projectRoot, cfg)
+}
+
+// LocalStatus is the combined local + remote status for `aipmc sync status`.
+type LocalStatus struct {
+	Config Config
+	State  LocalState
+	Remote *RemoteStatus
+	Err    string
+}
+
+// Status reads the local sync state and (best effort) the remote status.
+func Status(ctx context.Context, db *sql.DB, projectRoot string) (LocalStatus, error) {
+	cfg, err := LoadConfig(projectRoot)
+	if err != nil {
+		return LocalStatus{}, err
+	}
+	st, err := LocalStateOf(db)
+	if err != nil {
+		return LocalStatus{}, err
+	}
+	out := LocalStatus{Config: cfg, State: st}
+	token := ResolveToken(cfg)
+	if cfg.ServerURL != "" && cfg.ProjectID != "" && token != "" {
+		rs, rerr := NewClient(cfg.ServerURL, token).Status(ctx, cfg.ProjectID)
+		if rerr != nil {
+			out.Err = rerr.Error()
+		} else {
+			out.Remote = &rs
+		}
+	}
+	return out, nil
+}
+
+// BindOptions configures binding this device to an existing remote baseline.
+type BindOptions struct {
+	ProjectRoot  string
+	DBPath       string
+	ServerURL    string
+	Token        string
+	ProjectID    string
+	DeviceID     string
+	HTTP         *http.Client
+	AllowDiscard bool // user confirmed replacing existing local data
+	HardDiscard  bool // delete instead of archiving (requires AllowDiscard)
+}
+
+// ConfirmError means the local database has data and the user must confirm
+// discarding it (re-run with AllowDiscard / --yes).
+type ConfirmError struct {
+	Local         map[string]int
+	Baseline      map[string]int
+	LocalTotal    int
+	BaselineTotal int
+}
+
+func (e *ConfirmError) Error() string {
+	return fmt.Sprintf("local database has data (%d rows; tasks=%d discussion_log=%d commits=%d links=%d) that will be discarded; re-run with --yes to archive it and install the remote baseline",
+		e.LocalTotal,
+		e.Local["tasks"], e.Local["discussion_log"], e.Local["commits"], e.Local["links"])
+}
+
+// BindResult summarizes a successful Bind.
+type BindResult struct {
+	BaselineSeq    int64          `json:"baseline_seq"`
+	BaselineEpoch  int64          `json:"baseline_epoch"`
+	LocalCounts    map[string]int `json:"local_counts,omitempty"`
+	BaselineCounts map[string]int `json:"baseline_counts,omitempty"`
+	LocalTotal     int            `json:"local_total"`
+	BaselineTotal  int            `json:"baseline_total"`
+	ArchivedTo     string         `json:"archived_to,omitempty"`
+	LocalHadData   bool           `json:"local_had_data"`
+}
+
+// Bind installs the project's remote clean baseline on this device:
+// download + verify -> confirm (if local data exists) -> archive/remove the
+// local DB -> install baseline -> bind project_id -> write config.
+func Bind(ctx context.Context, opts BindOptions) (BindResult, error) {
+	var res BindResult
+	if err := ValidateServerURL(opts.ServerURL); err != nil {
+		return res, err
+	}
+	if opts.Token == "" {
+		return res, errors.New("sync token is required (set AIPMC_SYNC_TOKEN or --token)")
+	}
+	if opts.ProjectRoot == "" || opts.DBPath == "" || opts.ProjectID == "" {
+		return res, errors.New("ProjectRoot, DBPath and ProjectID are required")
+	}
+	client := NewClient(opts.ServerURL, opts.Token)
+	if opts.HTTP != nil {
+		client.HTTP = opts.HTTP
+	}
+	st, err := client.Status(ctx, opts.ProjectID)
+	if err != nil {
+		var ae *APIError
+		if errors.As(err, &ae) && ae.StatusCode == http.StatusNotFound {
+			return res, fmt.Errorf("project %s is not registered on the server or has no baseline yet (run `aipmc sync enable` on the master device first)", opts.ProjectID)
+		}
+		return res, fmt.Errorf("sync status: %w", err)
+	}
+	if !st.HasBaseline {
+		return res, fmt.Errorf("project %s has no baseline yet (run `aipmc sync enable` on the master device first)", opts.ProjectID)
+	}
+	tmpDir, err := os.MkdirTemp("", "aipmc-sync-bind-*")
+	if err != nil {
+		return res, err
+	}
+	defer os.RemoveAll(tmpDir)
+	basePath := filepath.Join(tmpDir, "baseline.db")
+	if _, err := client.DownloadBaseline(ctx, opts.ProjectID, basePath); err != nil {
+		return res, fmt.Errorf("download baseline: %w", err)
+	}
+
+	// Validate the downloaded baseline.
+	bdb, err := sql.Open("sqlite", basePath+"?mode=ro")
+	if err != nil {
+		return res, err
+	}
+	var integrity string
+	if err := bdb.QueryRow("PRAGMA integrity_check").Scan(&integrity); err != nil || integrity != "ok" {
+		bdb.Close()
+		return res, fmt.Errorf("baseline integrity_check failed: %q %v", integrity, err)
+	}
+	var baseVersion int
+	if err := bdb.QueryRow("PRAGMA user_version").Scan(&baseVersion); err != nil {
+		bdb.Close()
+		return res, err
+	}
+	if baseVersion != SchemaVersion {
+		bdb.Close()
+		return res, fmt.Errorf("baseline schema v%d does not match expected v%d", baseVersion, SchemaVersion)
+	}
+	var baseCursor int64
+	if err := bdb.QueryRow("SELECT cursor FROM _aipmc_sync_state WHERE id=1").Scan(&baseCursor); err != nil {
+		bdb.Close()
+		return res, fmt.Errorf("baseline sync state: %w", err)
+	}
+	baseCounts, baseTotal, cerr := BusinessCounts(bdb)
+	bdb.Close()
+	if cerr != nil {
+		return res, cerr
+	}
+	res.BaselineCounts = baseCounts
+	res.BaselineTotal = baseTotal
+
+	// Count local data (if the DB exists).
+	var localCounts map[string]int
+	localTotal := 0
+	_, statErr := os.Stat(opts.DBPath)
+	switch {
+	case statErr == nil:
+		ldb, err := sql.Open("sqlite", opts.DBPath+"?mode=ro")
+		if err != nil {
+			return res, err
+		}
+		var tables int
+		if err := ldb.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE type='table'").Scan(&tables); err != nil {
+			ldb.Close()
+			return res, fmt.Errorf("existing database unreadable: %w", err)
+		}
+		if tables > 0 {
+			localCounts, localTotal, err = BusinessCounts(ldb)
+			if err != nil {
+				ldb.Close()
+				return res, err
+			}
+		}
+		ldb.Close()
+	case !errors.Is(statErr, os.ErrNotExist):
+		return res, statErr
+	}
+	res.LocalCounts = localCounts
+	res.LocalTotal = localTotal
+	res.LocalHadData = localTotal > 0
+	if res.LocalHadData && !opts.AllowDiscard {
+		return res, &ConfirmError{Local: localCounts, Baseline: baseCounts, LocalTotal: localTotal, BaselineTotal: baseTotal}
+	}
+	res.BaselineSeq = st.BaselineSeq
+	res.BaselineEpoch = st.BaselineEpoch
+
+	// Stage the verified baseline next to the destination first, then swap it
+	// in. A failure while copying/validating never removes the existing DB.
+	if err := os.MkdirAll(filepath.Dir(opts.DBPath), 0o700); err != nil {
+		return res, err
+	}
+	if statErr == nil {
+		if err := ensureDBIdleForReplace(opts.DBPath); err != nil {
+			return res, err
+		}
+	}
+	stamp := time.Now().UTC().Format("20060102T150405.000000000Z")
+	staging := opts.DBPath + ".bind-staging-" + stamp
+	defer func() {
+		// Never leave a staging file behind on failure.
+		if _, err := os.Stat(staging); err == nil {
+			_ = os.Remove(staging)
+		}
+	}()
+	if err := copyFileSync(basePath, staging); err != nil {
+		return res, err
+	}
+	db, err := sql.Open("sqlite", staging+"?_pragma=busy_timeout(15000)")
+	if err != nil {
+		return res, err
+	}
+	var ok string
+	if err := db.QueryRow("PRAGMA integrity_check").Scan(&ok); err != nil || ok != "ok" {
+		db.Close()
+		return res, fmt.Errorf("restored baseline integrity_check failed")
+	}
+	var cur int64
+	if err := db.QueryRow("SELECT cursor FROM _aipmc_sync_state WHERE id=1").Scan(&cur); err != nil {
+		db.Close()
+		return res, fmt.Errorf("restored sync state: %w", err)
+	}
+	if cur != st.BaselineSeq {
+		db.Close()
+		return res, fmt.Errorf("baseline cursor %d != server baseline_seq %d", cur, st.BaselineSeq)
+	}
+	if _, err := db.Exec("UPDATE _aipmc_sync_state SET enabled=1, remote=0, txn_id='' WHERE id=1"); err != nil {
+		db.Close()
+		return res, err
+	}
+	if err := db.Close(); err != nil {
+		return res, err
+	}
+
+	// Swap the staged baseline into place (WAL-safe; archive by default).
+	if opts.HardDiscard {
+		// Remove stale WAL/SHM first so the new main DB never replays old pages.
+		for _, p := range []string{opts.DBPath + "-wal", opts.DBPath + "-shm"} {
+			if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return res, err
+			}
+		}
+		if err := os.Rename(staging, opts.DBPath); err != nil {
+			// Windows cannot rename over an existing file.
+			if rerr := os.Remove(opts.DBPath); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+				return res, err
+			}
+			if err := os.Rename(staging, opts.DBPath); err != nil {
+				return res, err
+			}
+		}
+	} else if statErr == nil {
+		archived := opts.DBPath + ".discarded-" + stamp
+		if err := os.Rename(opts.DBPath, archived); err != nil {
+			return res, err
+		}
+		res.ArchivedTo = archived
+		for _, suf := range []string{"-wal", "-shm"} {
+			if _, err := os.Stat(opts.DBPath + suf); err == nil {
+				if err := os.Rename(opts.DBPath+suf, archived+suf); err != nil {
+					// Best effort: put the main DB back so nothing is lost.
+					_ = os.Rename(archived, opts.DBPath)
+					return res, err
+				}
+			}
+		}
+		if err := os.Rename(staging, opts.DBPath); err != nil {
+			// Restore the archived DB rather than leaving the destination empty.
+			_ = os.Rename(archived, opts.DBPath)
+			return res, err
+		}
+	} else {
+		if err := os.Rename(staging, opts.DBPath); err != nil {
+			return res, err
+		}
+	}
+
+	if err := pmdb.SetProjectID(opts.ProjectRoot, opts.ProjectID); err != nil {
+		return res, err
+	}
+	cfg, err := LoadConfig(opts.ProjectRoot)
+	if err != nil {
+		return res, err
+	}
+	cfg.ServerURL = opts.ServerURL
+	cfg.ProjectID = opts.ProjectID
+	cfg.DeviceID = opts.DeviceID
+	cfg.BaselineSeq = st.BaselineSeq
+	cfg.BaselineEpoch = st.BaselineEpoch
+	cfg.Enabled = true
+	cfg.PendingEnable = false
+	cfg.PendingSnapshotID = ""
+	cfg.Token = tokenForConfig(opts.Token)
+	if err := SaveConfig(opts.ProjectRoot, cfg); err != nil {
+		return res, err
+	}
+	return res, nil
+}
+
+// ensureDBIdleForReplace refuses to replace a database that is in use.
+func ensureDBIdleForReplace(dbPath string) error {
+	if fi, err := os.Stat(dbPath + "-wal"); err == nil && fi.Size() > 0 {
+		return fmt.Errorf("destination WAL is not empty (%d bytes) — another process may be using the database; stop AIPMC before binding", fi.Size())
+	}
+	d, err := sql.Open("sqlite", dbPath+"?_pragma=busy_timeout(0)")
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	ctx := context.Background()
+	conn, err := d.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, "PRAGMA locking_mode=EXCLUSIVE"); err != nil {
+		return fmt.Errorf("destination database probe: %w", err)
+	}
+	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		return fmt.Errorf("destination database is in use (stop AIPMC before binding): %w", err)
+	}
+	if _, err := conn.ExecContext(ctx, "ROLLBACK"); err != nil {
+		return err
+	}
+	return nil
+}
+
+func copyFileSync(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		_ = os.Remove(dst)
+		return err
+	}
+	if err := out.Sync(); err != nil {
+		out.Close()
+		_ = os.Remove(dst)
+		return err
+	}
+	if err := out.Close(); err != nil {
+		_ = os.Remove(dst)
+		return err
+	}
+	_ = os.Chmod(dst, 0o600)
+	return nil
+}
+
+const syncCredentialKey = "aipmc-sync"
+
+// CredentialToken returns the sync bearer token from the aipmc credential
+// store (entry "aipmc-sync"), if the store is unlocked. Populate it with
+// `aipmc key set aipmc-sync <token>`.
+func CredentialToken() string {
+	cs := pmdb.GetCredentialStore()
+	if cs == nil {
+		return ""
+	}
+	return strings.TrimSpace(cs.Get(syncCredentialKey))
+}
+
+// ResolveToken returns the effective sync token: AIPMC_SYNC_TOKEN env →
+// Config.Token (interim) → aipmc credential store ("aipmc-sync").
+func ResolveToken(cfg Config) string {
+	if v := strings.TrimSpace(os.Getenv("AIPMC_SYNC_TOKEN")); v != "" {
+		return v
+	}
+	if v := strings.TrimSpace(cfg.Token); v != "" {
+		return v
+	}
+	return CredentialToken()
+}
+
+// tokenForConfig returns the token to persist in .pmai/sync.json. Tokens
+// supplied via AIPMC_SYNC_TOKEN or the credential store are never written to
+// disk (M2-DESIGN §10.2: credentials belong in the credential store;
+// Config.Token is interim for an explicit --token flag).
+func tokenForConfig(token string) string {
+	if env := os.Getenv("AIPMC_SYNC_TOKEN"); env != "" && token == env {
+		return ""
+	}
+	if cred := CredentialToken(); cred != "" && token == cred {
+		return ""
+	}
+	return token
+}
+
+func sameServerURL(a, b string) bool {
+	return strings.TrimRight(a, "/") == strings.TrimRight(b, "/")
+}

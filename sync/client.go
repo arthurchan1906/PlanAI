@@ -1,0 +1,326 @@
+// Package sync implements the AIPMC M2a client-side incremental sync engine:
+// pushing local outbox rows and pulling/applying remote changes.
+package sync
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"mime/multipart"
+	"net/http"
+	"net/url"
+	"os"
+	"strings"
+	"time"
+)
+
+// RemoteStatus mirrors GET /sync/status on aipmc-server.
+type RemoteStatus struct {
+	BaselineSeq        int64  `json:"baseline_seq"`
+	HeadSeq            int64  `json:"head_seq"`
+	BaselineEpoch      int64  `json:"baseline_epoch"`
+	SchemaVersion      int    `json:"schema_version"`
+	HasBaseline        bool   `json:"has_baseline"`
+	BaselineSnapshotID string `json:"baseline_snapshot_id,omitempty"`
+	BaselineDeviceID   string `json:"baseline_device_id,omitempty"`
+}
+
+// Op is one outbox operation sent to /sync/push.
+type Op struct {
+	OpID        string  `json:"op_id"`
+	Table       string  `json:"table"`
+	Key         string  `json:"key"`
+	Op          string  `json:"op"`
+	BaseVersion int64   `json:"base_version"`
+	Payload     *string `json:"payload,omitempty"`
+	TxnID       string  `json:"txn_id,omitempty"`
+}
+
+// OpResult is the per-op outcome returned by /sync/push.
+type OpResult struct {
+	OpID           string  `json:"op_id"`
+	Status         string  `json:"status"` // accepted|duplicate|conflict|error|blocked
+	Seq            int64   `json:"seq"`
+	Version        int64   `json:"current_version"`
+	CurrentPayload *string `json:"current_payload"`
+	Error          string  `json:"error"`
+	Reason         string  `json:"reason"`
+}
+
+// PushResult is the response of /sync/push.
+type PushResult struct {
+	Results     []OpResult `json:"results"`
+	HeadSeq     int64      `json:"head_seq"`
+	BaselineSeq int64      `json:"baseline_seq"`
+}
+
+// Change is one entry of the server change log.
+type Change struct {
+	Seq     int64   `json:"seq"`
+	OpID    string  `json:"op_id"`
+	Table   string  `json:"table"`
+	Key     string  `json:"key"`
+	Op      string  `json:"op"`
+	Payload *string `json:"payload"`
+	TxnID   string  `json:"txn_id"`
+}
+
+// PullResult is the response of /sync/pull.
+type PullResult struct {
+	Changes     []Change `json:"changes"`
+	NextSeq     int64    `json:"next_seq"`
+	HasMore     bool     `json:"has_more"`
+	HeadSeq     int64    `json:"head_seq"`
+	BaselineSeq int64    `json:"baseline_seq"`
+}
+
+// Client is the HTTP client for the sync endpoints on aipmc-server.
+type Client struct {
+	BaseURL string
+	Token   string
+	HTTP    *http.Client
+}
+
+func NewClient(baseURL, token string) *Client {
+	return &Client{BaseURL: strings.TrimRight(baseURL, "/"), Token: token, HTTP: &http.Client{Timeout: 30 * time.Second}}
+}
+
+func (c *Client) httpClient() *http.Client {
+	if c.HTTP != nil {
+		return c.HTTP
+	}
+	return http.DefaultClient
+}
+
+func (c *Client) do(ctx context.Context, method, path string, body io.Reader) (*http.Response, error) {
+	return c.doContentType(ctx, method, path, body, "application/json")
+}
+
+func (c *Client) doContentType(ctx context.Context, method, path string, body io.Reader, contentType string) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, method, c.BaseURL+path, body)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.Token)
+	if body != nil && contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	}
+	return c.httpClient().Do(req)
+}
+
+// APIError is a non-2xx response from aipmc-server.
+type APIError struct {
+	StatusCode int
+	Message    string
+}
+
+func (e *APIError) Error() string {
+	if e.Message != "" {
+		return fmt.Sprintf("aipmc-server: %s (HTTP %d)", e.Message, e.StatusCode)
+	}
+	return fmt.Sprintf("aipmc-server: HTTP %d", e.StatusCode)
+}
+
+func apiError(resp *http.Response) error {
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	var e struct {
+		Error string `json:"error"`
+	}
+	if json.Unmarshal(b, &e) == nil && e.Error != "" {
+		return &APIError{StatusCode: resp.StatusCode, Message: e.Error}
+	}
+	return &APIError{StatusCode: resp.StatusCode}
+}
+
+func (c *Client) Status(ctx context.Context, projectID string) (RemoteStatus, error) {
+	var st RemoteStatus
+	resp, err := c.do(ctx, http.MethodGet, "/api/v1/projects/"+url.PathEscape(projectID)+"/sync/status", nil)
+	if err != nil {
+		return st, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return st, apiError(resp)
+	}
+	defer resp.Body.Close()
+	if err := json.NewDecoder(resp.Body).Decode(&st); err != nil {
+		return st, err
+	}
+	return st, nil
+}
+
+func (c *Client) Push(ctx context.Context, projectID string, schemaVersion int, ops []Op) (PushResult, error) {
+	var res PushResult
+	body, err := json.Marshal(map[string]any{"schema_version": schemaVersion, "ops": ops})
+	if err != nil {
+		return res, err
+	}
+	resp, err := c.do(ctx, http.MethodPost, "/api/v1/projects/"+url.PathEscape(projectID)+"/sync/push", bytes.NewReader(body))
+	if err != nil {
+		return res, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return res, apiError(resp)
+	}
+	defer resp.Body.Close()
+	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
+		return res, err
+	}
+	return res, nil
+}
+
+func (c *Client) Pull(ctx context.Context, projectID string, since int64, limit int) (PullResult, error) {
+	var res PullResult
+	path := fmt.Sprintf("/api/v1/projects/%s/sync/pull?since=%d", url.PathEscape(projectID), since)
+	if limit > 0 {
+		path += fmt.Sprintf("&limit=%d", limit)
+	}
+	resp, err := c.do(ctx, http.MethodGet, path, nil)
+	if err != nil {
+		return res, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return res, apiError(resp)
+	}
+	defer resp.Body.Close()
+	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
+		return res, err
+	}
+	return res, nil
+}
+
+// RegisterProject registers project_id on the server (idempotent).
+func (c *Client) RegisterProject(ctx context.Context, projectID, name string) error {
+	body, err := json.Marshal(map[string]string{"project_id": projectID, "name": name})
+	if err != nil {
+		return err
+	}
+	resp, err := c.do(ctx, http.MethodPost, "/api/v1/projects", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
+		return apiError(resp)
+	}
+	_ = resp.Body.Close()
+	return nil
+}
+
+// BootstrapResult is the response of POST /sync/bootstrap.
+type BootstrapResult struct {
+	BaselineSeq   int64 `json:"baseline_seq"`
+	BaselineEpoch int64 `json:"baseline_epoch"`
+}
+
+// UploadSnapshot streams a snapshot (meta part first, then file) to the server.
+func (c *Client) UploadSnapshot(ctx context.Context, projectID string, meta SnapshotMeta, filePath string) error {
+	f, err := os.Open(filePath)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	pr, pw := io.Pipe()
+	defer pr.Close()
+	mw := multipart.NewWriter(pw)
+	go func() {
+		err := func() error {
+			b, err := json.Marshal(meta)
+			if err != nil {
+				return err
+			}
+			if err := mw.WriteField("meta", string(b)); err != nil {
+				return err
+			}
+			fw, err := mw.CreateFormFile("file", meta.SnapshotID+".db")
+			if err != nil {
+				return err
+			}
+			if _, err := io.Copy(fw, f); err != nil {
+				return err
+			}
+			return mw.Close()
+		}()
+		pw.CloseWithError(err)
+	}()
+	resp, err := c.doContentType(ctx, http.MethodPost,
+		"/api/v1/projects/"+url.PathEscape(projectID)+"/snapshots", pr, mw.FormDataContentType())
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode != http.StatusCreated {
+		return apiError(resp)
+	}
+	_ = resp.Body.Close()
+	return nil
+}
+
+// Bootstrap asks the server to turn an uploaded snapshot into the baseline.
+func (c *Client) Bootstrap(ctx context.Context, projectID, snapshotID string) (BootstrapResult, error) {
+	var res BootstrapResult
+	body, err := json.Marshal(map[string]string{"snapshot_id": snapshotID})
+	if err != nil {
+		return res, err
+	}
+	resp, err := c.do(ctx, http.MethodPost,
+		"/api/v1/projects/"+url.PathEscape(projectID)+"/sync/bootstrap", bytes.NewReader(body))
+	if err != nil {
+		return res, err
+	}
+	if resp.StatusCode != http.StatusCreated {
+		return res, apiError(resp)
+	}
+	defer resp.Body.Close()
+	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
+		return res, err
+	}
+	return res, nil
+}
+
+// DownloadBaseline streams the clean baseline snapshot to destPath and
+// verifies it against X-Snapshot-SHA256.
+func (c *Client) DownloadBaseline(ctx context.Context, projectID, destPath string) (string, error) {
+	resp, err := c.do(ctx, http.MethodGet,
+		"/api/v1/projects/"+url.PathEscape(projectID)+"/sync/baseline", nil)
+	if err != nil {
+		return "", err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return "", apiError(resp)
+	}
+	defer resp.Body.Close()
+	expected := resp.Header.Get("X-Snapshot-SHA256")
+	if expected == "" {
+		return "", errors.New("baseline response missing X-Snapshot-SHA256")
+	}
+	f, err := os.OpenFile(destPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return "", err
+	}
+	h := sha256.New()
+	_, copyErr := io.Copy(io.MultiWriter(f, h), resp.Body)
+	syncErr := f.Sync()
+	closeErr := f.Close()
+	if copyErr != nil {
+		_ = os.Remove(destPath)
+		return "", copyErr
+	}
+	if syncErr != nil {
+		_ = os.Remove(destPath)
+		return "", syncErr
+	}
+	if closeErr != nil {
+		_ = os.Remove(destPath)
+		return "", closeErr
+	}
+	sum := hex.EncodeToString(h.Sum(nil))
+	if !strings.EqualFold(sum, expected) {
+		_ = os.Remove(destPath)
+		return "", fmt.Errorf("baseline sha256 mismatch: got %s want %s", sum, expected)
+	}
+	return sum, nil
+}

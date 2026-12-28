@@ -1264,18 +1264,14 @@ func (s *mcpServer) handleUpdateTask(args map[string]interface{}) mcpToolResult 
 	}
 	var result map[string]any
 	var err error
-	// status/note 仍走 UpdateTask：保留状态变更系统备注、task_notes 追加与 done-gate 旁路语义。
+	// Keep mixed status, note and metadata edits inside the same transaction.
 	if stat != "" || note != "" {
-		result, err = store.UpdateTask("", id, stat, note, true, note != "")
-		if err != nil {
-			return mcpToolResult{Content: []mcpContent{{Type: "text", Text: fmt.Sprintf("更新 task 失败: %v", err)}}, IsError: true}
-		}
-	}
-	if len(fields) > 0 {
+		result, err = store.UpdateTaskWithFields("", id, stat, note, true, note != "", fields)
+	} else {
 		result, err = store.UpdateTaskFields(id, fields)
-		if err != nil {
-			return mcpToolResult{Content: []mcpContent{{Type: "text", Text: fmt.Sprintf("更新 task 字段失败: %v", err)}}, IsError: true}
-		}
+	}
+	if err != nil {
+		return mcpToolResult{Content: []mcpContent{{Type: "text", Text: fmt.Sprintf("更新 task 失败: %v", err)}}, IsError: true}
 	}
 	changed := make([]string, 0, 3)
 	for _, k := range []string{"title", "priority", "phase"} {

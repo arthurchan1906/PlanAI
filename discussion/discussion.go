@@ -46,7 +46,9 @@ func Embed(client *ai.Client, batchSize int) (int, error) {
 	var batch []rec
 	for rows.Next() {
 		var r rec
-		rows.Scan(&r.id, &r.content)
+		if err := rows.Scan(&r.id, &r.content); err != nil {
+			return 0, err
+		}
 		if r.content == "" {
 			continue
 		}
@@ -55,7 +57,9 @@ func Embed(client *ai.Client, batchSize int) (int, error) {
 			continue
 		}
 		var exists int
-		vdb.QueryRow("SELECT COUNT(*) FROM vectors WHERE id = ?", r.id).Scan(&exists)
+		if err := vdb.QueryRow("SELECT COUNT(*) FROM vectors WHERE id = ?", r.id).Scan(&exists); err != nil {
+			return 0, err
+		}
 		if exists > 0 {
 			continue
 		}
@@ -65,6 +69,9 @@ func Embed(client *ai.Client, batchSize int) (int, error) {
 		}
 		r.content = text
 		batch = append(batch, r)
+	}
+	if err := rows.Err(); err != nil {
+		return 0, err
 	}
 	if len(batch) == 0 {
 		return 0, nil
@@ -86,8 +93,13 @@ func Embed(client *ai.Client, batchSize int) (int, error) {
 		if err != nil {
 			return count, fmt.Errorf("embed batch %d: %w", i, err)
 		}
+		if len(embs) != len(ids) {
+			return count, fmt.Errorf("embed batch %d: got %d vectors for %d rows", i, len(embs), len(ids))
+		}
 		for k, emb := range embs {
-			vdb.Exec("INSERT OR REPLACE INTO vectors (id, embedding_json) VALUES (?, ?)", ids[k], u.JsonStr(emb))
+			if _, err := vdb.Exec("INSERT INTO vectors (id, embedding_json) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET embedding_json=excluded.embedding_json", ids[k], u.JsonStr(emb)); err != nil {
+				return count, fmt.Errorf("save vector %s: %w", ids[k], err)
+			}
 			count++
 		}
 	}

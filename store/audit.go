@@ -10,13 +10,16 @@ import (
 func RecordAudit(actorType, actorID, action, entityType, entityID, summary string) {
 	d, err := pmdb.Open()
 	if err != nil {
+		u.LogShared("AUDIT", "open failed: %v", err)
 		return
 	}
 	defer d.Close()
 	id := u.Slug("audit")
 	now := u.NowISO()
-	d.Exec("INSERT INTO audit_log (id, actor_type, actor_id, action, entity_type, entity_id, summary, detail_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, '{}', ?)",
-		id, actorType, actorID, action, entityType, entityID, summary, now)
+	if _, err := d.Exec("INSERT INTO audit_log (id, actor_type, actor_id, action, entity_type, entity_id, summary, detail_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, '{}', ?)",
+		id, actorType, actorID, action, entityType, entityID, summary, now); err != nil {
+		u.LogShared("AUDIT", "write failed: %v", err)
+	}
 }
 
 func ListAuditLog(actorType, entityType string, limit int) ([]map[string]any, error) {

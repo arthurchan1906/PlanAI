@@ -2,8 +2,12 @@
 package db
 
 import (
+	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -14,7 +18,7 @@ import (
 
 	"aipmc/u"
 
-	_ "modernc.org/sqlite"
+	"modernc.org/sqlite"
 )
 
 // ── Path resolution ───────────────────────────────────────────────────
@@ -23,7 +27,7 @@ import (
 // SQLite's PRAGMA user_version. Every time the schema or migrations
 // change, bump this — connections with user_version >= this skip the
 // (expensive, write-lock-acquiring) EnsureSchema DDL entirely.
-const SCHEMA_VERSION = 9
+const SCHEMA_VERSION = 12
 
 // schemaUpToDate reports whether the database at d already has the
 // current schema version, so we can skip the DDL pass on hot paths.
@@ -249,6 +253,20 @@ func InsertInjectLog(e InjectLogEntry) error {
 	})
 }
 
+// Extended SQLite result codes keep the primary code in the low byte.
+// Check it before falling back to text for callers that lost the driver type.
+func IsBusy(err error) bool {
+	if err == nil {
+		return false
+	}
+	var e *sqlite.Error
+	if errors.As(err, &e) {
+		return e.Code()&0xff == 5
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "sqlite_busy") || strings.Contains(msg, "database is locked")
+}
+
 // RetryBusy 对 SQLITE_BUSY 做 3 次指数退避重试（100/200/400ms）。用途说明（8/25 排查，
 // task-20260818-144508-9f7931）：注入热路径每请求写 inject_log，多进程并发写 WAL 时锁竞争
 // 会产生 write_err（实测 8/18-8/24 共 24 行 database is locked；"261" 是 SQLite 扩展错误码
@@ -263,7 +281,7 @@ func RetryBusy(fn func() error) error {
 		if err == nil {
 			return nil
 		}
-		if !strings.Contains(err.Error(), "SQLITE_BUSY") && !strings.Contains(err.Error(), "database is locked") {
+		if !IsBusy(err) {
 			return err
 		}
 		time.Sleep(time.Duration(1<<uint(i)) * 100 * time.Millisecond)
@@ -310,9 +328,45 @@ func EnsureSchemaIfNeeded(d *sql.DB) error {
 		return err
 	}
 	if v >= SCHEMA_VERSION {
-		return nil
+		repair, err := syncSchemaNeedsRepair(d)
+		if err != nil {
+			return fmt.Errorf("check sync schema: %w", err)
+		}
+		if !repair {
+			return nil
+		}
+		// A v10 baseline restored from another device may be missing some
+		// sync tables (e.g. _aipmc_fts_queue): repair idempotently instead of
+		// trusting user_version alone.
+		return EnsureSchema(d)
 	}
 	return EnsureSchema(d)
+}
+
+var requiredSyncTables = []string{
+	"_aipmc_sync_state", "_aipmc_sync_revisions", "_aipmc_sync_outbox",
+	"_aipmc_sync_shadow", "_aipmc_sync_conflicts", "_aipmc_fts_queue",
+}
+
+// syncSchemaNeedsRepair reports whether a v10 database that has a
+// discussion_log table is missing some of the M2a sync tables. Databases
+// without discussion_log (e.g. an empty DB stamped with the current version)
+// are left alone so the hot-path DDL skip stays intact.
+func syncSchemaNeedsRepair(d *sql.DB) (bool, error) {
+	var hasDiscussion, syncCount int
+	err := d.QueryRow(`SELECT
+  COALESCE(SUM(CASE WHEN name='discussion_log' THEN 1 ELSE 0 END),0),
+  COALESCE(SUM(CASE WHEN name LIKE '_aipmc_%' THEN 1 ELSE 0 END),0)
+ FROM sqlite_master WHERE type='table' AND name IN
+ ('discussion_log','_aipmc_sync_state','_aipmc_sync_revisions','_aipmc_sync_outbox','_aipmc_sync_shadow','_aipmc_sync_conflicts','_aipmc_fts_queue')`).
+		Scan(&hasDiscussion, &syncCount)
+	if err != nil {
+		return false, err
+	}
+	if hasDiscussion == 0 {
+		return false, nil
+	}
+	return syncCount < len(requiredSyncTables), nil
 }
 
 // OpenVectors opens the separate embeddings database.
@@ -334,13 +388,20 @@ func OpenVectors() (*sql.DB, error) {
 		return nil, err
 	}
 	// vectors is a separate database; skip its DDL on hot paths too.
-	upToDate, _ := schemaUpToDate(d)
+	upToDate, err := schemaUpToDate(d)
+	if err != nil {
+		d.Close()
+		return nil, err
+	}
 	if !upToDate {
 		if _, err := d.Exec("CREATE TABLE IF NOT EXISTS vectors (id TEXT PRIMARY KEY, embedding_json TEXT NOT NULL)"); err != nil {
 			d.Close()
 			return nil, err
 		}
-		d.Exec(fmt.Sprintf("PRAGMA user_version = %d", SCHEMA_VERSION))
+		if _, err := d.Exec(fmt.Sprintf("PRAGMA user_version = %d", SCHEMA_VERSION)); err != nil {
+			d.Close()
+			return nil, err
+		}
 	}
 	return d, nil
 }
@@ -384,6 +445,14 @@ func EnsureSchema(d *sql.DB) error {
 	if err := migrateCommitSearch(d); err != nil {
 		return fmt.Errorf("migration commit search: %w", err)
 	}
+	if err := migrateSync(d); err != nil {
+		return fmt.Errorf("migration sync: %w", err)
+	}
+	if deduped, err := migrateLinkCanonicalIDs(d); err != nil {
+		return fmt.Errorf("migration link ids: %w", err)
+	} else if deduped > 0 {
+		u.LogShared("SYNC", "link canonical id migration merged %d duplicate rows", deduped)
+	}
 	// Mark the schema as current so subsequent connections skip the DDL
 	// pass entirely (PRAGMA user_version is persistent per database file).
 	if _, err := d.Exec(fmt.Sprintf("PRAGMA user_version = %d", SCHEMA_VERSION)); err != nil {
@@ -421,6 +490,14 @@ var schemaStatements = []string{
 	`CREATE TABLE IF NOT EXISTS graph_edges (id TEXT PRIMARY KEY, source_type TEXT NOT NULL, source_id TEXT NOT NULL, edge_type TEXT NOT NULL, target_type TEXT NOT NULL, target_id TEXT NOT NULL, weight REAL NOT NULL DEFAULT 1.0, evidence_json TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL)`,
 	`CREATE UNIQUE INDEX IF NOT EXISTS idx_graph_edges_unique ON graph_edges(source_type, source_id, edge_type, target_type, target_id)`,
 	`CREATE UNIQUE INDEX IF NOT EXISTS idx_links_unique ON links(source_type, source_id, relation, target_type, target_id)`,
+	// M2a local sync tables (M2-DESIGN.md). Capture is opt-in: triggers fire
+	// only when _aipmc_sync_state.enabled=1 and remote=0.
+	`CREATE TABLE IF NOT EXISTS _aipmc_sync_state (id INTEGER PRIMARY KEY CHECK(id=1), cursor INTEGER NOT NULL DEFAULT 0, remote INTEGER NOT NULL DEFAULT 0, txn_id TEXT NOT NULL DEFAULT '', enabled INTEGER NOT NULL DEFAULT 0)`,
+	`CREATE TABLE IF NOT EXISTS _aipmc_sync_revisions (table_name TEXT NOT NULL, record_key TEXT NOT NULL, version INTEGER NOT NULL, deleted INTEGER NOT NULL DEFAULT 0, base_json TEXT, PRIMARY KEY(table_name, record_key))`,
+	`CREATE TABLE IF NOT EXISTS _aipmc_sync_outbox (op_id TEXT PRIMARY KEY, table_name TEXT NOT NULL, record_key TEXT NOT NULL, op TEXT NOT NULL, base_version INTEGER NOT NULL, payload_json TEXT, txn_id TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL)`,
+	`CREATE TABLE IF NOT EXISTS _aipmc_sync_shadow (table_name TEXT NOT NULL, record_key TEXT NOT NULL, seq INTEGER, payload_json TEXT, deleted INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(table_name, record_key))`,
+	`CREATE TABLE IF NOT EXISTS _aipmc_sync_conflicts (id TEXT PRIMARY KEY, table_name TEXT, record_key TEXT, op_id TEXT, base_version INTEGER, local_json TEXT, remote_json TEXT, remote_version INTEGER, fields_json TEXT, created_at TEXT)`,
+	`CREATE TABLE IF NOT EXISTS _aipmc_fts_queue (id INTEGER PRIMARY KEY AUTOINCREMENT, entity_type TEXT NOT NULL, entity_id TEXT NOT NULL, op TEXT NOT NULL, created_at TEXT NOT NULL)`,
 }
 
 func migrate(d *sql.DB) error {
@@ -561,6 +638,297 @@ func ColumnExists(d *sql.DB, table, column string) bool {
 	return false
 }
 
+// migrateSync installs the M2a local sync triggers (opt-in: they only fire
+// when _aipmc_sync_state.enabled=1 and remote=0). See M2-DESIGN.md.
+func migrateSync(d *sql.DB) error {
+	tx, err := d.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`INSERT OR IGNORE INTO _aipmc_sync_state (id, cursor, remote, txn_id, enabled) VALUES (1, 0, 0, '', 0)`); err != nil {
+		return fmt.Errorf("sync state init: %w", err)
+	}
+	stmts := []string{
+		`CREATE TRIGGER IF NOT EXISTS sync_discussion_log_insert AFTER INSERT ON discussion_log
+WHEN EXISTS (SELECT 1 FROM _aipmc_sync_state WHERE id=1 AND remote=0 AND enabled=1)
+BEGIN
+  INSERT INTO _aipmc_sync_outbox (op_id, table_name, record_key, op, base_version, payload_json, txn_id, created_at)
+  VALUES (lower(hex(randomblob(16))), 'discussion_log', json_array(new.id), 'insert',
+    COALESCE((SELECT version FROM _aipmc_sync_revisions WHERE table_name='discussion_log' AND record_key=json_array(new.id)), 0),
+    NULL,
+    COALESCE((SELECT txn_id FROM _aipmc_sync_state WHERE id=1), ''),
+    strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`,
+		`CREATE TRIGGER IF NOT EXISTS sync_discussion_log_update AFTER UPDATE OF metadata, session_id ON discussion_log
+WHEN EXISTS (SELECT 1 FROM _aipmc_sync_state WHERE id=1 AND remote=0 AND enabled=1)
+BEGIN
+  INSERT INTO _aipmc_sync_outbox (op_id, table_name, record_key, op, base_version, payload_json, txn_id, created_at)
+  VALUES (lower(hex(randomblob(16))), 'discussion_log', json_array(new.id), 'update',
+    COALESCE((SELECT version FROM _aipmc_sync_revisions WHERE table_name='discussion_log' AND record_key=json_array(new.id)), 0),
+    NULL,
+    COALESCE((SELECT txn_id FROM _aipmc_sync_state WHERE id=1), ''),
+    strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`,
+		`CREATE TRIGGER IF NOT EXISTS sync_links_insert AFTER INSERT ON links
+WHEN EXISTS (SELECT 1 FROM _aipmc_sync_state WHERE id=1 AND remote=0 AND enabled=1)
+BEGIN
+  INSERT INTO _aipmc_sync_outbox (op_id, table_name, record_key, op, base_version, payload_json, txn_id, created_at)
+  VALUES (lower(hex(randomblob(16))), 'links',
+    json_array(new.source_type, new.source_id, new.relation, new.target_type, new.target_id), 'insert',
+    COALESCE((SELECT version FROM _aipmc_sync_revisions WHERE table_name='links' AND record_key=json_array(new.source_type, new.source_id, new.relation, new.target_type, new.target_id)), 0),
+    json_object('id', new.id, 'source_type', new.source_type, 'source_id', new.source_id, 'relation', new.relation, 'target_type', new.target_type, 'target_id', new.target_id, 'note', new.note, 'created_at', new.created_at),
+    COALESCE((SELECT txn_id FROM _aipmc_sync_state WHERE id=1), ''),
+    strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`,
+		`CREATE TRIGGER IF NOT EXISTS sync_links_update AFTER UPDATE ON links
+WHEN EXISTS (SELECT 1 FROM _aipmc_sync_state WHERE id=1 AND remote=0 AND enabled=1)
+BEGIN
+  INSERT INTO _aipmc_sync_outbox (op_id, table_name, record_key, op, base_version, payload_json, txn_id, created_at)
+  VALUES (lower(hex(randomblob(16))), 'links',
+    json_array(new.source_type, new.source_id, new.relation, new.target_type, new.target_id), 'update',
+    COALESCE((SELECT version FROM _aipmc_sync_revisions WHERE table_name='links' AND record_key=json_array(new.source_type, new.source_id, new.relation, new.target_type, new.target_id)), 0),
+    json_object('id', new.id, 'source_type', new.source_type, 'source_id', new.source_id, 'relation', new.relation, 'target_type', new.target_type, 'target_id', new.target_id, 'note', new.note, 'created_at', new.created_at),
+    COALESCE((SELECT txn_id FROM _aipmc_sync_state WHERE id=1), ''),
+    strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`,
+		`CREATE TRIGGER IF NOT EXISTS sync_links_delete AFTER DELETE ON links
+WHEN EXISTS (SELECT 1 FROM _aipmc_sync_state WHERE id=1 AND remote=0 AND enabled=1)
+BEGIN
+  INSERT INTO _aipmc_sync_outbox (op_id, table_name, record_key, op, base_version, payload_json, txn_id, created_at)
+  VALUES (lower(hex(randomblob(16))), 'links',
+    json_array(old.source_type, old.source_id, old.relation, old.target_type, old.target_id), 'delete',
+    COALESCE((SELECT version FROM _aipmc_sync_revisions WHERE table_name='links' AND record_key=json_array(old.source_type, old.source_id, old.relation, old.target_type, old.target_id)), 0),
+    NULL,
+    COALESCE((SELECT txn_id FROM _aipmc_sync_state WHERE id=1), ''),
+    strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`,
+		// M2b: tasks (capture=full, field-level three-way merge). Every task
+		// column is snapshotted so remote apply/merge can compare full rows.
+		`CREATE TRIGGER IF NOT EXISTS sync_tasks_insert AFTER INSERT ON tasks
+WHEN EXISTS (SELECT 1 FROM _aipmc_sync_state WHERE id=1 AND remote=0 AND enabled=1)
+BEGIN
+  INSERT INTO _aipmc_sync_outbox (op_id, table_name, record_key, op, base_version, payload_json, txn_id, created_at)
+  VALUES (lower(hex(randomblob(16))), 'tasks', json_array(new.id), 'insert',
+    COALESCE((SELECT version FROM _aipmc_sync_revisions WHERE table_name='tasks' AND record_key=json_array(new.id)), 0),
+    json_object('id', new.id, 'title', new.title, 'status', new.status, 'priority', new.priority, 'phase', new.phase,
+      'acceptance_json', new.acceptance_json, 'related_docs_json', new.related_docs_json,
+      'related_decisions_json', new.related_decisions_json, 'last_note', new.last_note,
+      'updated_at', new.updated_at, 'roadmap_id', new.roadmap_id, 'plan_id', new.plan_id, 'created_at', new.created_at),
+    COALESCE((SELECT txn_id FROM _aipmc_sync_state WHERE id=1), ''),
+    strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`,
+		`CREATE TRIGGER IF NOT EXISTS sync_tasks_update AFTER UPDATE ON tasks
+WHEN EXISTS (SELECT 1 FROM _aipmc_sync_state WHERE id=1 AND remote=0 AND enabled=1)
+BEGIN
+  INSERT INTO _aipmc_sync_outbox (op_id, table_name, record_key, op, base_version, payload_json, txn_id, created_at)
+  VALUES (lower(hex(randomblob(16))), 'tasks', json_array(new.id), 'update',
+    COALESCE((SELECT version FROM _aipmc_sync_revisions WHERE table_name='tasks' AND record_key=json_array(new.id)), 0),
+    json_object('id', new.id, 'title', new.title, 'status', new.status, 'priority', new.priority, 'phase', new.phase,
+      'acceptance_json', new.acceptance_json, 'related_docs_json', new.related_docs_json,
+      'related_decisions_json', new.related_decisions_json, 'last_note', new.last_note,
+      'updated_at', new.updated_at, 'roadmap_id', new.roadmap_id, 'plan_id', new.plan_id, 'created_at', new.created_at),
+    COALESCE((SELECT txn_id FROM _aipmc_sync_state WHERE id=1), ''),
+    strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`,
+		`CREATE TRIGGER IF NOT EXISTS sync_tasks_delete AFTER DELETE ON tasks
+WHEN EXISTS (SELECT 1 FROM _aipmc_sync_state WHERE id=1 AND remote=0 AND enabled=1)
+BEGIN
+  INSERT INTO _aipmc_sync_outbox (op_id, table_name, record_key, op, base_version, payload_json, txn_id, created_at)
+  VALUES (lower(hex(randomblob(16))), 'tasks', json_array(old.id), 'delete',
+    COALESCE((SELECT version FROM _aipmc_sync_revisions WHERE table_name='tasks' AND record_key=json_array(old.id)), 0),
+    NULL,
+    COALESCE((SELECT txn_id FROM _aipmc_sync_state WHERE id=1), ''),
+    strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`,
+		// v12 (M2b): task_notes is append-only (never updated/deleted). Capture
+		// is key-based like discussion_log: the row JSON is frozen at push time.
+		`CREATE TRIGGER IF NOT EXISTS sync_task_notes_insert AFTER INSERT ON task_notes
+WHEN EXISTS (SELECT 1 FROM _aipmc_sync_state WHERE id=1 AND remote=0 AND enabled=1)
+BEGIN
+  INSERT INTO _aipmc_sync_outbox (op_id, table_name, record_key, op, base_version, payload_json, txn_id, created_at)
+  VALUES (lower(hex(randomblob(16))), 'task_notes', json_array(new.id), 'insert',
+    COALESCE((SELECT version FROM _aipmc_sync_revisions WHERE table_name='task_notes' AND record_key=json_array(new.id)), 0),
+    NULL,
+    COALESCE((SELECT txn_id FROM _aipmc_sync_state WHERE id=1), ''),
+    strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`,
+	}
+	for _, q := range stmts {
+		if _, err := tx.Exec(q); err != nil {
+			return fmt.Errorf("sync trigger: %w", err)
+		}
+	}
+	// v11 (M2b): an existing synced database (cursor>0) may predate the tasks
+	// registry; seed tasks revisions at the M2 baseline version (1) with
+	// base_json = row JSON so post-upgrade edits share the same base as the
+	// server-side EnsureRegistryTables backfill (which reads the real
+	// baseline_seq). Assumes M2's baseline_seq==1: if M3 introduces rebaseline
+	// (baseline_seq>1), persist baseline_seq locally and seed with it instead.
+	if _, err := tx.Exec(`INSERT INTO _aipmc_sync_revisions (table_name, record_key, version, deleted, base_json)
+  SELECT 'tasks', json_array(id), 1, 0,
+         json_object('id', id, 'title', title, 'status', status, 'priority', priority, 'phase', phase,
+           'acceptance_json', acceptance_json, 'related_docs_json', related_docs_json,
+           'related_decisions_json', related_decisions_json, 'last_note', last_note,
+           'updated_at', updated_at, 'roadmap_id', roadmap_id, 'plan_id', plan_id, 'created_at', created_at)
+  FROM tasks
+  WHERE COALESCE((SELECT cursor FROM _aipmc_sync_state WHERE id=1), 0) > 0
+    AND NOT EXISTS (SELECT 1 FROM _aipmc_sync_revisions r
+      WHERE r.table_name='tasks' AND r.record_key=json_array(tasks.id))
+  ON CONFLICT(table_name, record_key) DO NOTHING`); err != nil {
+		return fmt.Errorf("sync tasks baseline revisions: %w", err)
+	}
+	// v12 (M2b): same backfill for append-only task_notes.
+	if _, err := tx.Exec(`INSERT INTO _aipmc_sync_revisions (table_name, record_key, version, deleted, base_json)
+  SELECT 'task_notes', json_array(id), 1, 0, NULL
+  FROM task_notes
+  WHERE COALESCE((SELECT cursor FROM _aipmc_sync_state WHERE id=1), 0) > 0
+    AND NOT EXISTS (SELECT 1 FROM _aipmc_sync_revisions r
+      WHERE r.table_name='task_notes' AND r.record_key=json_array(task_notes.id))
+  ON CONFLICT(table_name, record_key) DO NOTHING`); err != nil {
+		return fmt.Errorf("sync task_notes baseline revisions: %w", err)
+	}
+	return tx.Commit()
+}
+
+// CanonicalLinkID returns the deterministic links.id for a semantic record key
+// (the exact text produced by SQLite json_array(source_type, source_id,
+// relation, target_type, target_id)):
+//
+//	"link-" + hex(sha256(recordKey))[:16]
+//
+// Canonical ids keep the same semantic link identical across devices
+// (M2-DESIGN §7).
+func CanonicalLinkID(recordKey string) string {
+	sum := sha256.Sum256([]byte(recordKey))
+	return "link-" + hex.EncodeToString(sum[:8])
+}
+
+// MigrateLinkCanonicalIDs rewrites legacy random links.id values to their
+// canonical ids (M2-DESIGN §7) and returns the number of duplicate semantic
+// rows collapsed (0 when idx_links_unique already guarantees uniqueness). It
+// is idempotent with a read-only fast path, so calling it on every
+// `sync enable` is cheap. Capture is suppressed for the rewrite (remote=1,
+// restored in the same transaction) so no outbox ops are generated.
+func MigrateLinkCanonicalIDs(d *sql.DB) (int, error) {
+	need, err := linksNeedCanonicalMigration(d)
+	if err != nil {
+		return 0, err
+	}
+	if !need {
+		return 0, nil
+	}
+	tx, err := d.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+
+	prevRemote := 0
+	err = tx.QueryRow("SELECT remote FROM _aipmc_sync_state WHERE id=1").Scan(&prevRemote)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return 0, err
+	}
+	if _, err := tx.Exec("UPDATE _aipmc_sync_state SET remote=1 WHERE id=1"); err != nil {
+		return 0, err
+	}
+	// Defensive dedupe for pre-idx_links_unique databases: keep the newest row
+	// per semantic 5-tuple. A no-op when the unique index exists.
+	res, err := tx.Exec(`DELETE FROM links WHERE rowid IN (
+  SELECT l.rowid FROM links l
+  WHERE EXISTS (
+    SELECT 1 FROM links n
+    WHERE n.source_type=l.source_type AND n.source_id=l.source_id AND n.relation=l.relation
+      AND n.target_type=l.target_type AND n.target_id=l.target_id
+      AND (n.created_at > l.created_at OR (n.created_at = l.created_at AND n.rowid > l.rowid))
+  )
+)`)
+	if err != nil {
+		return 0, err
+	}
+	deduped := 0
+	if n, nerr := res.RowsAffected(); nerr == nil {
+		deduped = int(n)
+	}
+	rows, err := tx.Query(`SELECT rowid, id, json_array(source_type, source_id, relation, target_type, target_id) FROM links`)
+	if err != nil {
+		return 0, err
+	}
+	type linkFix struct {
+		rowid int64
+		old   string
+		id    string
+	}
+	var fixes []linkFix
+	for rows.Next() {
+		var rowid int64
+		var id, key string
+		if err := rows.Scan(&rowid, &id, &key); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		if want := CanonicalLinkID(key); want != id {
+			fixes = append(fixes, linkFix{rowid: rowid, old: id, id: want})
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return 0, err
+	}
+	rows.Close()
+	if len(fixes) > 0 {
+		// Keep graph_edges evidence in sync: CreateLink dual-writes
+		// {"via":"link_entities","link_id":<links.id>} (Claude 17:14 #3).
+		for _, f := range fixes {
+			if _, err := tx.Exec(`UPDATE graph_edges SET evidence_json = json_set(evidence_json, '$.link_id', ?)
+ WHERE json_valid(evidence_json) AND json_extract(evidence_json, '$.link_id') = ?`, f.id, f.old); err != nil {
+				return 0, err
+			}
+		}
+		// Two-phase rename avoids transient PK collisions when one row's old
+		// random id equals another row's canonical id.
+		for _, f := range fixes {
+			if _, err := tx.Exec("UPDATE links SET id=? WHERE rowid=?", fmt.Sprintf("__linkmig__%d", f.rowid), f.rowid); err != nil {
+				return 0, err
+			}
+		}
+		for _, f := range fixes {
+			if _, err := tx.Exec("UPDATE links SET id=? WHERE rowid=?", f.id, f.rowid); err != nil {
+				return 0, err
+			}
+		}
+	}
+	if _, err := tx.Exec("UPDATE _aipmc_sync_state SET remote=? WHERE id=1", prevRemote); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return deduped, nil
+}
+
+func migrateLinkCanonicalIDs(d *sql.DB) (int, error) { return MigrateLinkCanonicalIDs(d) }
+
+// linksNeedCanonicalMigration reports whether any links.id differs from its
+// canonical value. Read-only; lets callers skip a write transaction.
+func linksNeedCanonicalMigration(d *sql.DB) (bool, error) {
+	rows, err := d.Query(`SELECT id, json_array(source_type, source_id, relation, target_type, target_id) FROM links`)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, key string
+		if err := rows.Scan(&id, &key); err != nil {
+			return false, err
+		}
+		if CanonicalLinkID(key) != id {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
+}
+
 // ── FTS5 helpers ──────────────────────────────────────────────────────
 
 const insertTaskSearchRows = `INSERT INTO fts5_index(content, entity_type, entity_id, title)
@@ -626,8 +994,9 @@ func SyncFTS5Entity(d *sql.DB, entityType, entityID, title, content string) erro
 }
 
 // DeleteFTS5Entity removes an entity from the FTS5 index.
-func DeleteFTS5Entity(d *sql.DB, entityType, entityID string) {
-	d.Exec("DELETE FROM fts5_index WHERE entity_type = ? AND entity_id = ?", entityType, entityID)
+func DeleteFTS5Entity(d *sql.DB, entityType, entityID string) error {
+	_, err := d.Exec("DELETE FROM fts5_index WHERE entity_type = ? AND entity_id = ?", entityType, entityID)
+	return err
 }
 
 // ── Config ────────────────────────────────────────────────────────────
@@ -1065,8 +1434,11 @@ func ResolveAgentConfig(agentType string, global GlobalConfig, project Config) (
 
 // ProjectEntry records a registered project in ~/.aipmc/projects.json.
 type ProjectEntry struct {
-	Path         string `json:"path"`
-	Name         string `json:"name"`
+	Path string `json:"path"`
+	Name string `json:"name"`
+	// ProjectID is the stable identity decoupled from the local path (M1a).
+	// Generated lazily by EnsureProjectID; never derived from the path.
+	ProjectID    string `json:"project_id,omitempty"`
 	WebPort      int    `json:"web_port"`
 	ProxyPort    int    `json:"proxy_port"`
 	LastOpenedAt string `json:"last_opened_at"`
@@ -1218,8 +1590,98 @@ func SaveProject(entry ProjectEntry) error {
 			if entry.LastOpenedAt == "" {
 				entry.LastOpenedAt = prev.LastOpenedAt
 			}
+			if entry.ProjectID == "" {
+				entry.ProjectID = prev.ProjectID
+			}
+		}
+		if entry.ProjectID == "" {
+			entry.ProjectID = newProjectID()
 		}
 		projects[entry.Path] = entry
+		return writeProjectsFile(projects)
+	})
+}
+
+// EnsureProjectID returns the stable project_id for projectPath, generating
+// and persisting one in ~/.aipmc/projects.json on first use (prj_ + 16 hex).
+// The ID is independent of the local path so a project can later be rebound
+// to the same identity after moving directories.
+func EnsureProjectID(projectPath string) (string, error) {
+	if projectPath == "" {
+		return "", errors.New("project path is required")
+	}
+	abs, err := filepath.Abs(projectPath)
+	if err != nil {
+		return "", err
+	}
+	var id string
+	err = withProjectsLock(func() error {
+		projects := LoadProjects()
+		entry, ok := projects[abs]
+		if !ok {
+			entry = ProjectEntry{Path: abs, Name: filepath.Base(abs)}
+		}
+		if entry.ProjectID == "" {
+			entry.ProjectID = newProjectID()
+			projects[abs] = entry
+			if err := writeProjectsFile(projects); err != nil {
+				return err
+			}
+		}
+		id = entry.ProjectID
+		return nil
+	})
+	return id, err
+}
+
+func newProjectID() string {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		panic(fmt.Sprintf("crypto/rand: %v", err))
+	}
+	return "prj_" + hex.EncodeToString(b[:])
+}
+
+// BackfillProjectIDs assigns project_id to legacy registry entries that
+// predate M1a. It returns the number of entries updated.
+func BackfillProjectIDs() (int, error) {
+	changed := 0
+	err := withProjectsLock(func() error {
+		projects := LoadProjects()
+		for k, e := range projects {
+			if e.ProjectID != "" {
+				continue
+			}
+			e.ProjectID = newProjectID()
+			projects[k] = e
+			changed++
+		}
+		if changed == 0 {
+			return nil
+		}
+		return writeProjectsFile(projects)
+	})
+	return changed, err
+}
+
+// SetProjectID binds projectPath to an explicit project_id (used by `aipmc
+// sync bind` when this device adopts a master device's baseline).
+func SetProjectID(projectPath, projectID string) error {
+	if strings.TrimSpace(projectID) == "" {
+		return errors.New("project_id is required")
+	}
+	abs, err := filepath.Abs(projectPath)
+	if err != nil {
+		return err
+	}
+	return withProjectsLock(func() error {
+		projects := LoadProjects()
+		entry, ok := projects[abs]
+		if !ok {
+			entry = ProjectEntry{Path: abs, Name: filepath.Base(abs)}
+		}
+		entry.ProjectID = projectID
+		projects[abs] = entry
 		return writeProjectsFile(projects)
 	})
 }

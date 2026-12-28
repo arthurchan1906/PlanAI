@@ -1,6 +1,8 @@
 package api
 
 import (
+	"database/sql"
+	"errors"
 	"fmt"
 	"net/http"
 
@@ -98,7 +100,7 @@ func handlePatchEntity(w http.ResponseWriter, entity, id string, body map[string
 	case "tasks":
 		task, err := store.UpdateTask("", id, pstr(body, "status", ""), pstr(body, "note", ""), false, false)
 		if err != nil {
-			web.SendError(w, 400, err.Error())
+			sendWriteError(w, err)
 			return
 		}
 		web.SendJSON(w, task)
@@ -134,7 +136,7 @@ func handlePatchEntity(w http.ResponseWriter, entity, id string, body map[string
 		if _, hasNote := body["note"]; hasNote {
 			idea, err := store.ReviewIdea(id, u.Str(body["status"]), u.Str(body["note"]))
 			if err != nil {
-				web.SendError(w, 400, err.Error())
+				sendWriteError(w, err)
 				return
 			}
 			web.SendJSON(w, idea)
@@ -184,4 +186,12 @@ func handlePatchEntity(w http.ResponseWriter, entity, id string, body map[string
 	default:
 		web.SendError(w, 404, fmt.Sprintf("unknown entity: %s", entity))
 	}
+}
+
+func sendWriteError(w http.ResponseWriter, err error) {
+	status := http.StatusBadRequest
+	if errors.Is(err, sql.ErrNoRows) {
+		status = http.StatusNotFound
+	}
+	web.SendError(w, status, err.Error())
 }

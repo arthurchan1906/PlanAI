@@ -176,7 +176,7 @@ func (s *Server) handleNestedPostSubRoutes(w http.ResponseWriter, path string, b
 		id := extractID(path, "threads/", "/items")
 		t, err := store.AddToThread(id, u.Str(body["entity_type"]), u.Str(body["entity_id"]), pstr(body, "note", ""))
 		if err != nil {
-			web.SendError(w, 400, err.Error())
+			sendWriteError(w, err)
 			return true
 		}
 		web.SendJSON(w, t)

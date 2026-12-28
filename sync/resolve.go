@@ -1,0 +1,368 @@
+package sync
+
+import (
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+)
+
+// Conflict is one row in _aipmc_sync_conflicts.
+type Conflict struct {
+	ID            string  `json:"id"`
+	Table         string  `json:"table"`
+	Key           string  `json:"key"`
+	OpID          string  `json:"op_id"`
+	BaseVersion   int64   `json:"base_version"`
+	LocalJSON     *string `json:"local_json,omitempty"`
+	RemoteJSON    *string `json:"remote_json,omitempty"`
+	RemoteVersion int64   `json:"remote_version"`
+	Note          string  `json:"note,omitempty"`
+	CreatedAt     string  `json:"created_at"`
+}
+
+// Resolution choices for ResolveConflict.
+const (
+	ResolveKeepLocal    = "keep_local"
+	ResolveAcceptRemote = "accept_remote"
+	ResolveDiscardLocal = "discard_local" // poison/error markers only
+)
+
+// ListConflicts returns all unresolved sync conflicts, oldest first.
+func ListConflicts(db *sql.DB) ([]Conflict, error) {
+	rows, err := db.Query(`SELECT id, COALESCE(table_name,''), COALESCE(record_key,''), COALESCE(op_id,''),
+ COALESCE(base_version,0), local_json, remote_json, COALESCE(remote_version,0), COALESCE(fields_json,''), COALESCE(created_at,'')
+ FROM _aipmc_sync_conflicts ORDER BY created_at, id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Conflict
+	for rows.Next() {
+		var c Conflict
+		if err := rows.Scan(&c.ID, &c.Table, &c.Key, &c.OpID, &c.BaseVersion,
+			&c.LocalJSON, &c.RemoteJSON, &c.RemoteVersion, &c.Note, &c.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+// ResolveConflict applies a user decision to one conflict row (M2-DESIGN §6.2):
+//   - keep_local:    re-base the pending op on the remote version so the next
+//     push wins (local wins on non-field3 tables); the local
+//     working row is left untouched.
+//   - accept_remote: overwrite the local row with the remote payload (or a
+//     newer shadow change pulled while paused), update the
+//     local revision and drop pending local ops for the key.
+//   - discard_local: drop a poison/error marker and its outbox op (err-* only).
+func ResolveConflict(db *sql.DB, conflictID, resolution string) error {
+	if strings.TrimSpace(conflictID) == "" {
+		return errors.New("conflict id is required")
+	}
+	switch resolution {
+	case ResolveKeepLocal, ResolveAcceptRemote, ResolveDiscardLocal:
+	default:
+		return fmt.Errorf("unknown resolution %q (use keep_local, accept_remote or discard_local)", resolution)
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	var c Conflict
+	if err := tx.QueryRow(`SELECT id, COALESCE(table_name,''), COALESCE(record_key,''), COALESCE(op_id,''),
+ COALESCE(base_version,0), local_json, remote_json, COALESCE(remote_version,0), COALESCE(fields_json,'')
+ FROM _aipmc_sync_conflicts WHERE id=?`, conflictID).Scan(
+		&c.ID, &c.Table, &c.Key, &c.OpID, &c.BaseVersion,
+		&c.LocalJSON, &c.RemoteJSON, &c.RemoteVersion, &c.Note); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("conflict %s not found", conflictID)
+		}
+		return err
+	}
+	spec, known := specFor(c.Table)
+
+	// A newer remote change may have been pulled into shadow while this key
+	// was paused. It is the freshest remote state we know about.
+	remoteVersion := c.RemoteVersion
+	remotePayload := c.RemoteJSON
+	remoteDeleted := false
+	if known && c.Key != "" {
+		var seq sql.NullInt64
+		var payload sql.NullString
+		var deleted int
+		err := tx.QueryRow(`SELECT seq, payload_json, deleted FROM _aipmc_sync_shadow WHERE table_name=? AND record_key=?`,
+			c.Table, c.Key).Scan(&seq, &payload, &deleted)
+		switch {
+		case err == nil:
+			if seq.Valid && seq.Int64 > remoteVersion {
+				remoteVersion = seq.Int64
+				remoteDeleted = deleted == 1
+				if remoteDeleted {
+					remotePayload = nil
+				} else if payload.Valid {
+					v := payload.String
+					remotePayload = &v
+				} else {
+					remotePayload = nil
+				}
+			}
+		case errors.Is(err, sql.ErrNoRows):
+		default:
+			return err
+		}
+	}
+
+	clearShadow := func() error {
+		if !known || c.Key == "" {
+			return nil
+		}
+		_, err := tx.Exec("DELETE FROM _aipmc_sync_shadow WHERE table_name=? AND record_key=?", c.Table, c.Key)
+		return err
+	}
+	clearConflicts := func() error {
+		if known && c.Key != "" {
+			if _, err := tx.Exec("DELETE FROM _aipmc_sync_conflicts WHERE table_name=? AND record_key=?", c.Table, c.Key); err != nil {
+				return err
+			}
+		}
+		_, err := tx.Exec("DELETE FROM _aipmc_sync_conflicts WHERE id=?", c.ID)
+		return err
+	}
+	upsertRevision := func(version int64, deleted bool, base *string) error {
+		_, err := tx.Exec(`INSERT INTO _aipmc_sync_revisions (table_name, record_key, version, deleted, base_json) VALUES (?, ?, ?, ?, ?)
+ ON CONFLICT(table_name, record_key) DO UPDATE SET version=excluded.version, deleted=excluded.deleted, base_json=excluded.base_json`,
+			c.Table, c.Key, version, boolInt(deleted), base)
+		return err
+	}
+
+	switch resolution {
+	case ResolveKeepLocal:
+		if !known {
+			return fmt.Errorf("conflict %s: unknown synced table %q (use discard_local)", c.ID, c.Table)
+		}
+		if strings.HasPrefix(c.ID, "err-") || c.OpID == "" {
+			return fmt.Errorf("conflict %s is an error marker, not a merge conflict; use discard_local", c.ID)
+		}
+		if remoteVersion <= 0 {
+			return fmt.Errorf("conflict %s has no remote version; cannot re-base", c.ID)
+		}
+		// Re-base every pending op for this key (a coalesced group may hold
+		// several rows) so the next push carries the latest local snapshot.
+		res, err := tx.Exec("UPDATE _aipmc_sync_outbox SET base_version=? WHERE table_name=? AND record_key=?",
+			remoteVersion, c.Table, c.Key)
+		if err != nil {
+			return err
+		}
+		if n, err := res.RowsAffected(); err != nil || n == 0 {
+			return fmt.Errorf("conflict %s: pending outbox ops for %s are missing (use accept_remote)", c.ID, c.Key)
+		}
+		var base *string
+		if spec.capture == "full" && !remoteDeleted {
+			base = remotePayload
+		}
+		if err := upsertRevision(remoteVersion, false, base); err != nil {
+			return err
+		}
+		if err := clearShadow(); err != nil {
+			return err
+		}
+		if err := clearConflicts(); err != nil {
+			return err
+		}
+		return tx.Commit()
+
+	case ResolveAcceptRemote:
+		if !known {
+			return fmt.Errorf("conflict %s: unknown synced table %q (use discard_local)", c.ID, c.Table)
+		}
+		if remoteVersion <= 0 {
+			return fmt.Errorf("conflict %s has no remote version; cannot apply remote", c.ID)
+		}
+		if remoteDeleted {
+			if !spec.allowDelete {
+				return fmt.Errorf("remote delete is not supported for %s", c.Table)
+			}
+			if _, err := tx.Exec("DELETE FROM "+quoteIdent(spec.name)+" WHERE "+keySQL(spec)+" = ?", c.Key); err != nil {
+				return err
+			}
+		} else {
+			if remotePayload == nil {
+				return fmt.Errorf("conflict %s: remote payload unavailable (use keep_local or discard_local)", c.ID)
+			}
+			if err := applyChange(tx, spec, Change{Table: c.Table, Key: c.Key, Op: "update", Payload: remotePayload, Seq: remoteVersion}); err != nil {
+				return err
+			}
+		}
+		var base *string
+		if spec.capture == "full" && !remoteDeleted {
+			base = remotePayload
+		}
+		if err := upsertRevision(remoteVersion, remoteDeleted, base); err != nil {
+			return err
+		}
+		if _, err := tx.Exec("DELETE FROM _aipmc_sync_outbox WHERE table_name=? AND record_key=?", c.Table, c.Key); err != nil {
+			return err
+		}
+		if err := clearShadow(); err != nil {
+			return err
+		}
+		if err := clearConflicts(); err != nil {
+			return err
+		}
+		return tx.Commit()
+
+	case ResolveDiscardLocal:
+		if !strings.HasPrefix(c.ID, "err-") {
+			return fmt.Errorf("conflict %s is a merge conflict; use keep_local or accept_remote", c.ID)
+		}
+		if c.OpID != "" {
+			if _, err := tx.Exec("DELETE FROM _aipmc_sync_outbox WHERE op_id=?", c.OpID); err != nil {
+				return err
+			}
+		}
+		_, err := tx.Exec("DELETE FROM _aipmc_sync_conflicts WHERE id=?", c.ID)
+		if err != nil {
+			return err
+		}
+		return tx.Commit()
+	}
+	return errors.New("unreachable resolution")
+}
+
+// ResolveConflictSelect resolves a field3 conflict per column (M2-DESIGN
+// §6.2 step 5 `field_select`): choices maps a conflicting column to "local"
+// or "remote" (unspecified columns default to local). Non-conflicting columns
+// keep the automatic three-way merge result. The merged row is applied locally
+// and queued for the next push (base = remote_version).
+func ResolveConflictSelect(db *sql.DB, conflictID string, choices map[string]string) error {
+	if strings.TrimSpace(conflictID) == "" {
+		return errors.New("conflict id is required")
+	}
+	for field, side := range choices {
+		if side != "local" && side != "remote" {
+			return fmt.Errorf("field %q: choice must be local or remote, got %q", field, side)
+		}
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	var c Conflict
+	var remoteVersion int64
+	if err := tx.QueryRow(`SELECT id, COALESCE(table_name,''), COALESCE(record_key,''), COALESCE(op_id,''),
+ COALESCE(base_version,0), local_json, remote_json, COALESCE(remote_version,0), COALESCE(fields_json,'')
+ FROM _aipmc_sync_conflicts WHERE id=?`, conflictID).Scan(
+		&c.ID, &c.Table, &c.Key, &c.OpID, &c.BaseVersion,
+		&c.LocalJSON, &c.RemoteJSON, &remoteVersion, &c.Note); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("conflict %s not found", conflictID)
+		}
+		return err
+	}
+	spec, known := specFor(c.Table)
+	if !known || spec.conflict != "field3" {
+		return fmt.Errorf("conflict %s is not a field-level (field3) conflict", c.ID)
+	}
+	if c.OpID == "" || c.LocalJSON == nil || c.RemoteJSON == nil || remoteVersion <= 0 {
+		return fmt.Errorf("conflict %s lacks local/remote payloads for field selection", c.ID)
+	}
+	cols, err := tableColumns(tx, spec.name)
+	if err != nil {
+		return err
+	}
+	baseMap := map[string]any{}
+	var baseJSON sql.NullString
+	err = tx.QueryRow("SELECT base_json FROM _aipmc_sync_revisions WHERE table_name=? AND record_key=?", c.Table, c.Key).Scan(&baseJSON)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if baseJSON.Valid && baseJSON.String != "" {
+		if baseMap, err = parseJSONObject(baseJSON.String); err != nil {
+			return err
+		}
+	}
+	localMap, err := parseJSONObject(*c.LocalJSON)
+	if err != nil {
+		return err
+	}
+	remoteMap, err := parseJSONObject(*c.RemoteJSON)
+	if err != nil {
+		return err
+	}
+	mergedJSON, conflicts, err := field3Merge(baseMap, localMap, remoteMap, cols)
+	if err != nil {
+		return err
+	}
+	if len(conflicts) == 0 {
+		return fmt.Errorf("conflict %s has no conflicting fields to select", c.ID)
+	}
+	mergedMap, err := parseJSONObject(mergedJSON)
+	if err != nil {
+		return err
+	}
+	conflictSet := map[string]bool{}
+	for _, f := range conflicts {
+		conflictSet[f] = true
+	}
+	for field := range choices {
+		if !conflictSet[field] {
+			return fmt.Errorf("field %q is not in this conflict's conflicting fields %v", field, conflicts)
+		}
+	}
+	for _, f := range conflicts {
+		if _, ok := choices[f]; !ok {
+			return fmt.Errorf("field_select must choose local or remote for every conflicting field; missing %q (conflicting fields: %v)", f, conflicts)
+		}
+	}
+	for _, f := range conflicts {
+		if choices[f] == "remote" {
+			mergedMap[f] = remoteMap[f]
+		} else {
+			mergedMap[f] = localMap[f]
+		}
+	}
+	b, err := json.Marshal(mergedMap)
+	if err != nil {
+		return err
+	}
+	merged := string(b)
+
+	// Apply the merged row locally with capture suppressed.
+	if _, err := tx.Exec("UPDATE _aipmc_sync_state SET remote=1 WHERE id=1"); err != nil {
+		return err
+	}
+	if err := applyChange(tx, spec, Change{Table: c.Table, Key: c.Key, Op: "update", Payload: &merged, Seq: remoteVersion}); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("UPDATE _aipmc_sync_state SET remote=0 WHERE id=1"); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`INSERT INTO _aipmc_sync_revisions (table_name, record_key, version, deleted, base_json) VALUES (?, ?, ?, 0, ?)
+ ON CONFLICT(table_name, record_key) DO UPDATE SET version=excluded.version, deleted=0, base_json=excluded.base_json`,
+		c.Table, c.Key, remoteVersion, *c.RemoteJSON); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("UPDATE _aipmc_sync_outbox SET base_version=?, payload_json=? WHERE op_id=?", remoteVersion, merged, c.OpID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("DELETE FROM _aipmc_sync_outbox WHERE table_name=? AND record_key=? AND op_id<>?", c.Table, c.Key, c.OpID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("DELETE FROM _aipmc_sync_shadow WHERE table_name=? AND record_key=?", c.Table, c.Key); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("DELETE FROM _aipmc_sync_conflicts WHERE table_name=? AND record_key=?", c.Table, c.Key); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("DELETE FROM _aipmc_sync_conflicts WHERE id=?", c.ID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}

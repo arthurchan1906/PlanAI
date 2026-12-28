@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	pmdb "aipmc/db"
 	"aipmc/store"
 )
 
@@ -100,5 +101,33 @@ func TestHandleUpdateTaskStatusStillWorksWithFields(t *testing.T) {
 	}
 	if got["title"] != "标题 v2" {
 		t.Errorf("title = %v, want 标题 v2", got["title"])
+	}
+}
+
+func TestCombinedTaskUpdateRollsBack(t *testing.T) {
+	setupUpdateTaskDB(t)
+	id := seedTask(t)
+	d, err := pmdb.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	if _, err = d.Exec("CREATE TRIGGER reject_title BEFORE UPDATE OF title ON tasks BEGIN SELECT RAISE(ABORT,'injected');END"); err != nil {
+		t.Fatal(err)
+	}
+	res := (&mcpServer{}).handleUpdateTask(map[string]interface{}{"task_id": id, "status": "in_progress", "title": "edited", "note": "change"})
+	if !res.IsError {
+		t.Fatal("expected failure")
+	}
+	got, err := store.GetTaskSimple(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got["status"] != "todo" || got["last_note"] != "" || got["title"] != "原标题" {
+		t.Errorf("partial update: %v", got)
+	}
+	var n int
+	if err := d.QueryRow("select count(*) from task_notes where task_id=?", id).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("notes %d, err %v", n, err)
 	}
 }
