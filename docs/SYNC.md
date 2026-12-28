@@ -40,6 +40,7 @@ aipmc 凭据库 `aipmc-sync`（`aipmc key set aipmc-sync <token>`）。
 aipmc sync enable --server http://127.0.0.1:8787 --yes
 ```
 
+- `--server` 默认取 `AIPMC_SYNC_SERVER`，`--token` 默认取 `AIPMC_SYNC_TOKEN`（均可显式传参覆盖）。
 - 无 `--yes` 只打印 preview（tasks/discussion_log/commits/links + 全业务行数）后退出。
 - 流程：检查 outbox 为空 → 注册项目 → 快照（`VACUUM INTO`）→ 上传 → bootstrap →
   本地 InitLocal → 写 `.pmai/sync.json`（0600）。
@@ -52,6 +53,8 @@ aipmc sync enable --server http://127.0.0.1:8787 --yes
 aipmc sync bind --server http://127.0.0.1:8787 --project-id <主设备 project_id>
 ```
 
+- `<主设备 project_id>` 从主设备 `aipmc sync status` 的 `config.project_id` 获取，或查
+  `~/.aipmc/projects.json` 中对应路径的 `project_id`。
 - 本机无数据：直接下载并校验 baseline（sha256 + integrity_check + schema v12 + cursor）后安装。
 - 本机有数据：先报 `ConfirmError`（本地 vs 基线计数）且不改任何文件；加 `--yes` 才继续：
   - 默认**软丢弃**：`pmai.db`（含 `-wal/-shm`）改名归档为 `pmai.db.discarded-<ts>`；
@@ -93,6 +96,8 @@ aipmc sync resolve <id> --discard-local   # 仅 err-* 毒丸
   tasks/task_notes revisions v1。`AIPMC_REAL_E2E=1` 的
   `TestRealServerUpgradeBackfillE2E` 覆盖该路径。
 - `sync enable` 前 outbox 必须为空；`bind` 会拒绝仍在运行的数据库实例（WAL 非空）。
+- 日志：`aipmc serve` / `sync` 的同步事件经 `u.LogShared("SYNC", ...)` 写入
+  `<项目>/.pmai/logs/aipmc.log`（`grep '\[SYNC\]'`）。
 - 回归：
   ```sh
   GOCACHE=/tmp/gocache-aipmc ./scripts/regression.sh
@@ -100,3 +105,13 @@ aipmc sync resolve <id> --discard-local   # 仅 err-* 毒丸
   ```
   （`AIPMC_REAL_E2E=1` 跑真实服务端三库 E2E、升级回填 E2E、2000 条积压、pull 期间前台写
   延迟复测；`AIPMC_SYNC_DRILL_DB` 另跑 171MiB 真实库全量演练。）
+
+## 9. 实测口径说明
+
+- 积压吞吐（`TestRealBacklogSyncDrill`）：`WorkerOptions.Pause` 用 **1ms**（生产默认 10ms），
+  所以“pull 2000 ≈ 245ms”是激进回放上界；生产默认 10ms 时 40 批约多 +400ms。
+- 前台写延迟（`TestRealPullLatencyWithForegroundWrites`）：单机、同进程双连接（非跨进程
+  hook）、2KB 行、3 轮 × 2000 变更；每轮 200 次前台写无间隔，约 0.1–0.2s 写完，只与
+  ~0.5s 的回放前段重叠。结论与 SPIKE-ATTRIBUTION 同量级（p95 ≈ 9.5ms / max ≈ 10–11ms）。
+- 升级回填 E2E（`TestRealServerUpgradeBackfillE2E`）：在 v12 baseline 上删
+  registry/revisions/current 做**行级模拟**，并非真实 v10/v11 旧 schema 快照。
