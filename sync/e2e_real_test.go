@@ -533,6 +533,132 @@ func TestRealLargeDBSyncDrill(t *testing.T) {
 	}
 }
 
+// TestRealServerUpgradeBackfillE2E simulates an M2a-era baseline (no tasks /
+// task_notes in the registry) upgraded to v12: the server backfills revisions/
+// current from baseline.db on the next sync request, the client re-seeds local
+// tasks/task_notes revisions via EnsureSchema, and a subsequent edit pushes
+// cleanly (base 1 == server rev 1) and converges to the other device.
+func TestRealServerUpgradeBackfillE2E(t *testing.T) {
+	if os.Getenv("AIPMC_REAL_E2E") != "1" {
+		t.Skip("set AIPMC_REAL_E2E=1 to run the real aipmc-server E2E")
+	}
+	if testing.Short() {
+		t.Skip("real E2E skipped in -short mode")
+	}
+	baseURL, dataDir := startRealServer(t)
+	const (
+		token     = "e2e-token-20261228"
+		projectID = "prj_upgrade"
+	)
+	ctx := context.Background()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	client := NewClient(baseURL, token)
+
+	// Device A: v12 DB with one task + one note, enabled onto the real server.
+	rootA := filepath.Join(home, "projA")
+	t.Setenv("PMAI_HOME", filepath.Join(rootA, ".pmai"))
+	if _, err := pmdb.Bootstrap(); err != nil {
+		t.Fatal(err)
+	}
+	dbPathA, err := pmdb.FindPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dbA, err := pmdb.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	execT(t, dbA, `INSERT INTO tasks (id, title, status, priority, phase, acceptance_json, related_docs_json, related_decisions_json, last_note, updated_at, roadmap_id, plan_id, created_at) VALUES ('t1','Task 1','todo','P1','phase1','[]','[]','[]','','2026-12-28T00:00:00Z',NULL,'plan-1','2026-12-28T00:00:00Z')`)
+	execT(t, dbA, `INSERT INTO task_notes (id, task_id, content, mode, created_at) VALUES ('tn1','t1','note 1','append','2026-12-28T00:00:01Z')`)
+	if _, err := EnableSync(ctx, EnableOptions{
+		DB: dbA, DBPath: dbPathA, ProjectRoot: rootA,
+		ServerURL: baseURL, Token: token,
+		ProjectID: projectID, DeviceID: "dev_a", ProjectName: "Upgrade",
+	}); err != nil {
+		t.Fatalf("EnableSync: %v", err)
+	}
+	if err := dbA.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Device B: fresh bind (receives the v12 baseline).
+	rootB := filepath.Join(home, "projB")
+	t.Setenv("PMAI_HOME", filepath.Join(rootB, ".pmai"))
+	dbPathB := filepath.Join(rootB, ".pmai", "data", "pmai.db")
+	if _, err := Bind(ctx, BindOptions{
+		ProjectRoot: rootB, DBPath: dbPathB,
+		ServerURL: baseURL, Token: token, ProjectID: projectID, DeviceID: "dev_b",
+	}); err != nil {
+		t.Fatalf("Bind: %v", err)
+	}
+
+	// Simulate an M2a-era server baseline: tasks/task_notes were never in the
+	// registry and have no revisions/current rows.
+	statePath := filepath.Join(dataDir, "projects", projectID, "sync", "state.db")
+	sdb, err := sql.Open("sqlite", statePath+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{
+		"DELETE FROM _aipmc_server_registry",
+		"DELETE FROM _aipmc_server_revisions WHERE table_name IN ('tasks','task_notes')",
+		"DELETE FROM _aipmc_server_current WHERE table_name IN ('tasks','task_notes')",
+	} {
+		if _, err := sdb.Exec(q); err != nil {
+			sdb.Close()
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	sdb.Close()
+
+	// Any sync request triggers the server-side EnsureRegistryTables backfill.
+	if _, err := client.Status(ctx, projectID); err != nil {
+		t.Fatalf("status after simulated downgrade: %v", err)
+	}
+	sdb, err = sql.Open("sqlite", statePath+"?mode=ro")
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertCount(t, sdb, "SELECT COUNT(*) FROM _aipmc_server_revisions WHERE table_name='tasks'", 1)
+	assertCount(t, sdb, "SELECT COUNT(*) FROM _aipmc_server_revisions WHERE table_name='task_notes'", 1)
+	sdb.Close()
+
+	// Client A: simulate the v10→v12 upgrade backfill (EnsureSchema/migrateSync).
+	t.Setenv("PMAI_HOME", filepath.Join(rootA, ".pmai"))
+	dbA, err = pmdb.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	execT(t, dbA, "DELETE FROM _aipmc_sync_revisions WHERE table_name IN ('tasks','task_notes')")
+	if err := pmdb.EnsureSchema(dbA); err != nil {
+		t.Fatalf("EnsureSchema upgrade backfill: %v", err)
+	}
+	assertCount(t, dbA, "SELECT COUNT(*) FROM _aipmc_sync_revisions WHERE table_name='tasks' AND version=1", 1)
+	assertCount(t, dbA, "SELECT COUNT(*) FROM _aipmc_sync_revisions WHERE table_name='task_notes' AND version=1", 1)
+
+	// The post-upgrade edit uses base 1 and is accepted (no conflict).
+	execT(t, dbA, `UPDATE tasks SET status='in_progress' WHERE id='t1'`)
+	engA := &Engine{DB: dbA, ProjectID: projectID, Client: client}
+	if sum, err := engA.PushOnce(ctx, 0); err != nil || sum.Accepted != 1 || sum.Conflict != 0 {
+		t.Fatalf("post-upgrade push: %+v %v", sum, err)
+	}
+
+	// Device B pulls the post-upgrade edit.
+	t.Setenv("PMAI_HOME", filepath.Join(rootB, ".pmai"))
+	dbB, err := pmdb.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dbB.Close()
+	engB := &Engine{DB: dbB, ProjectID: projectID, Client: client}
+	if sum, err := engB.PullOnce(ctx, 0); err != nil || sum.Applied != 1 {
+		t.Fatalf("post-upgrade pull: %+v %v", sum, err)
+	}
+	assertRow(t, dbB, "SELECT status FROM tasks WHERE id='t1'", "in_progress")
+	assertRow(t, dbB, "SELECT content FROM task_notes WHERE id='tn1'", "note 1")
+}
+
 func waitForHealth(t *testing.T, baseURL string) {
 	t.Helper()
 	hc := &http.Client{Timeout: 500 * time.Millisecond}
