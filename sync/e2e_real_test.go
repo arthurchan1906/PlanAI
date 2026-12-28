@@ -659,6 +659,101 @@ func TestRealServerUpgradeBackfillE2E(t *testing.T) {
 	assertRow(t, dbB, "SELECT content FROM task_notes WHERE id='tn1'", "note 1")
 }
 
+// TestRealBacklogSyncDrill pushes/pulls 2,000 pending discussion rows through
+// the real server to exercise the batched loops (push limit 200, pull limit
+// 50, pause 10ms) and verify convergence.
+func TestRealBacklogSyncDrill(t *testing.T) {
+	if os.Getenv("AIPMC_REAL_E2E") != "1" {
+		t.Skip("set AIPMC_REAL_E2E=1 to run the real aipmc-server E2E")
+	}
+	if testing.Short() {
+		t.Skip("real E2E skipped in -short mode")
+	}
+	baseURL, _ := startRealServer(t)
+	const (
+		token     = "e2e-token-20261228"
+		projectID = "prj_backlog"
+		rows      = 2000
+	)
+	ctx := context.Background()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	client := NewClient(baseURL, token)
+	workerOpts := func(db *sql.DB) WorkerOptions {
+		return WorkerOptions{DB: db, ProjectID: projectID, Client: client, Pause: time.Millisecond}
+	}
+
+	// Device A: empty baseline enabled.
+	rootA := filepath.Join(home, "projA")
+	t.Setenv("PMAI_HOME", filepath.Join(rootA, ".pmai"))
+	if _, err := pmdb.Bootstrap(); err != nil {
+		t.Fatal(err)
+	}
+	dbPathA, err := pmdb.FindPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dbA, err := pmdb.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := EnableSync(ctx, EnableOptions{
+		DB: dbA, DBPath: dbPathA, ProjectRoot: rootA,
+		ServerURL: baseURL, Token: token,
+		ProjectID: projectID, DeviceID: "dev_a", ProjectName: "Backlog",
+	}); err != nil {
+		t.Fatalf("EnableSync: %v", err)
+	}
+	tx, err := dbA.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < rows; i++ {
+		if _, err := tx.Exec(`INSERT INTO discussion_log (id, session_id, role, source, content, created_at) VALUES (?, 's1', 'user', 'claude-code', 'backlog', '2026-12-28T00:00:00Z')`,
+			fmt.Sprintf("bl-%04d", i)); err != nil {
+			tx.Rollback()
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	stA, err := SyncOnce(ctx, workerOpts(dbA))
+	if err != nil || stA.Pushed != rows || stA.Accepted != rows {
+		t.Fatalf("A backlog push: %+v %v", stA, err)
+	}
+	t.Logf("A pushed %d ops in %s", stA.Accepted, time.Since(start).Round(time.Millisecond))
+
+	// Device B: fresh bind then pull the 2,000-change backlog in 50-row pages.
+	rootB := filepath.Join(home, "projB")
+	t.Setenv("PMAI_HOME", filepath.Join(rootB, ".pmai"))
+	dbPathB := filepath.Join(rootB, ".pmai", "data", "pmai.db")
+	if _, err := Bind(ctx, BindOptions{
+		ProjectRoot: rootB, DBPath: dbPathB,
+		ServerURL: baseURL, Token: token, ProjectID: projectID, DeviceID: "dev_b",
+	}); err != nil {
+		t.Fatalf("Bind: %v", err)
+	}
+	dbB, err := pmdb.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	start = time.Now()
+	stB, err := SyncOnce(ctx, workerOpts(dbB))
+	if err != nil || stB.Pulled != rows || stB.Applied != rows {
+		t.Fatalf("B backlog pull: %+v %v", stB, err)
+	}
+	t.Logf("B pulled %d changes in %s", stB.Applied, time.Since(start).Round(time.Millisecond))
+	assertCount(t, dbB, "SELECT COUNT(*) FROM discussion_log", rows)
+	assertRow(t, dbB, "SELECT content FROM discussion_log WHERE id='bl-0000'", "backlog")
+	assertRow(t, dbB, "SELECT content FROM discussion_log WHERE id='bl-1999'", "backlog")
+	// A pulls its own 2,000 changes in the same cycle (cursor closed to head).
+	if st, _ := LocalStateOf(dbA); st.Cursor == 0 {
+		t.Fatalf("A cursor not advanced: %+v", st)
+	}
+}
+
 func waitForHealth(t *testing.T, baseURL string) {
 	t.Helper()
 	hc := &http.Client{Timeout: 500 * time.Millisecond}
