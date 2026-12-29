@@ -1354,6 +1354,15 @@ func TestRealServerRebaselineE2E(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Bind B: %v", err)
 	}
+	// R0-C baseline isolation: B's fresh bind must not inherit A's
+	// device-local tables (bug-a / session data) from the shared baseline.
+	dbBCheck, err := pmdb.OpenProject(rootB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertCount(t, dbBCheck, `SELECT COUNT(*) FROM bugs`, 0)
+	assertCount(t, dbBCheck, `SELECT COUNT(*) FROM session_summaries`, 0)
+	dbBCheck.Close()
 
 	// A records a full-hash commit + relation; B creates a task; exchange so
 	// head_seq > baseline_seq.
@@ -1514,6 +1523,10 @@ func TestRealServerRebaselineE2E(t *testing.T) {
 	}
 	assertCount(t, dbC, `SELECT COUNT(*) FROM tasks WHERE id='task-b-local'`, 1)
 	assertCount(t, dbC, `SELECT COUNT(*) FROM commits WHERE id='`+cid+`'`, 1)
+	// Rebaseline rebuilt the baseline from the scrubbed shared state: C must
+	// not receive A's/B's device-local rows (bug-a/bug-b, local-short commit).
+	assertCount(t, dbC, `SELECT COUNT(*) FROM bugs`, 0)
+	assertCount(t, dbC, `SELECT COUNT(*) FROM commits WHERE id='local-short'`, 0)
 	dbC.Close()
 
 	// changes_count invariant after all traffic.

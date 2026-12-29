@@ -416,3 +416,17 @@ rebaseline 崩溃恢复：staging + `rebaseline.pending.json` 标记 + `Store.Op
   语句顺序/同事务，新增入口仍需人工复核），并重新计算引用。
 - **update vs 远端删除冲突**：`current_version>0` 且 `remote_json=nil` 视为远端已删除；
   `sync resolve <id> --accept-remote` 会删除本地行并把 revision 标为 deleted。
+
+## 13. 共享基线边界与数据分类（R0-C）
+
+- **上传快照/共享基线只含六个同步表的数据**（`tasks` / `task_notes` / `commits` / `commit_tasks` /
+  `links` / `discussion_log`，commits 仅 40/64 位小写 hex 及对应 commit_tasks）。其他业务表
+  （bugs/decisions/session_summaries/inject_log/…）在客户端 `CreateSnapshot` 导出时清空数据、
+  保留空 schema；FTS 索引清空（虚表/触发器保留）；未知用户表删除；`secure_delete + VACUUM`
+  去除空闲页残留；主设备本地库不被修改。
+- 服务端 `Bootstrap` 会再裁剪一次（旧客户端上传未过滤快照也不会把设备本地行带进基线），
+  `EnsureRegistryTablesReport` 打开项目时裁剪已有旧基线并刷新 `baseline.json` 摘要。
+- `aipmc sync stats` 输出只读结构/规模报告（行数、字节、列宽、max/P95/P99、近 7/30 天行数、
+  discussion_log 按 source/role 统计，不含正文），用于 R5 大记录/回填决策。
+- 全量数据分类（shared/local/derived/secret/internal）见 `docs/DATA-CLASSIFICATION.md`，
+  首次真实库统计见 `docs/DATA-STATS-2026-12-29.json`。

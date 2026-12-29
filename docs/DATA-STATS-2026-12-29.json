@@ -1,0 +1,735 @@
+{
+  "generated_at": "2026-12-29T09:45:33Z",
+  "tables": [
+    {
+      "table": "_aipmc_fts_queue",
+      "rows": 0,
+      "bytes": 0,
+      "max_row_bytes": 0,
+      "p95_row_bytes": 0,
+      "p99_row_bytes": 0
+    },
+    {
+      "table": "_aipmc_sync_conflicts",
+      "rows": 0,
+      "bytes": 0,
+      "max_row_bytes": 0,
+      "p95_row_bytes": 0,
+      "p99_row_bytes": 0
+    },
+    {
+      "table": "_aipmc_sync_outbox",
+      "rows": 0,
+      "bytes": 0,
+      "max_row_bytes": 0,
+      "p95_row_bytes": 0,
+      "p99_row_bytes": 0
+    },
+    {
+      "table": "_aipmc_sync_revisions",
+      "rows": 0,
+      "bytes": 0,
+      "max_row_bytes": 0,
+      "p95_row_bytes": 0,
+      "p99_row_bytes": 0
+    },
+    {
+      "table": "_aipmc_sync_shadow",
+      "rows": 0,
+      "bytes": 0,
+      "max_row_bytes": 0,
+      "p95_row_bytes": 0,
+      "p99_row_bytes": 0
+    },
+    {
+      "table": "_aipmc_sync_state",
+      "rows": 1,
+      "bytes": 4,
+      "columns": {
+        "cursor": 1,
+        "enabled": 1,
+        "id": 1,
+        "remote": 1
+      },
+      "max_row_bytes": 4,
+      "p95_row_bytes": 4,
+      "p99_row_bytes": 4
+    },
+    {
+      "table": "agent_assignments",
+      "rows": 0,
+      "bytes": 0,
+      "max_row_bytes": 0,
+      "p95_row_bytes": 0,
+      "p99_row_bytes": 0
+    },
+    {
+      "table": "agent_profiles",
+      "rows": 1,
+      "bytes": 108,
+      "columns": {
+        "capabilities": 22,
+        "created_at": 19,
+        "id": 28,
+        "name": 9,
+        "role": 5,
+        "status": 6,
+        "updated_at": 19
+      },
+      "max_row_bytes": 108,
+      "p95_row_bytes": 108,
+      "p99_row_bytes": 108
+    },
+    {
+      "table": "agent_status",
+      "rows": 200,
+      "bytes": 29674,
+      "columns": {
+        "explicit": 200,
+        "session_id": 7001,
+        "source": 1927,
+        "status": 16746,
+        "updated_at": 3800
+      },
+      "max_row_bytes": 813,
+      "p95_row_bytes": 560,
+      "p99_row_bytes": 698
+    },
+    {
+      "table": "audit_log",
+      "rows": 20,
+      "bytes": 4331,
+      "columns": {
+        "action": 360,
+        "actor_id": 360,
+        "actor_type": 120,
+        "created_at": 500,
+        "detail_json": 40,
+        "entity_id": 580,
+        "entity_type": 120,
+        "id": 591,
+        "summary": 1660
+      },
+      "max_row_bytes": 217,
+      "p95_row_bytes": 217,
+      "p99_row_bytes": 217
+    },
+    {
+      "table": "bugs",
+      "rows": 52,
+      "bytes": 90040,
+      "columns": {
+        "commit_id": 46,
+        "created_at": 988,
+        "description": 21878,
+        "error": 21879,
+        "files": 1326,
+        "fix": 19270,
+        "id": 1352,
+        "root_cause": 14917,
+        "severity": 275,
+        "status": 384,
+        "tags": 1797,
+        "task_id": 324,
+        "title": 4616,
+        "updated_at": 988
+      },
+      "max_row_bytes": 3829,
+      "p95_row_bytes": 3374,
+      "p99_row_bytes": 3829,
+      "last_7d": 10,
+      "last_30d": 10
+    },
+    {
+      "table": "canon",
+      "rows": 0,
+      "bytes": 0,
+      "max_row_bytes": 0,
+      "p95_row_bytes": 0,
+      "p99_row_bytes": 0
+    },
+    {
+      "table": "canon_items",
+      "rows": 0,
+      "bytes": 0,
+      "max_row_bytes": 0,
+      "p95_row_bytes": 0,
+      "p99_row_bytes": 0
+    },
+    {
+      "table": "commit_search_pending",
+      "rows": 0,
+      "bytes": 0,
+      "max_row_bytes": 0,
+      "p95_row_bytes": 0,
+      "p99_row_bytes": 0
+    },
+    {
+      "table": "commit_tasks",
+      "rows": 493,
+      "bytes": 36465,
+      "columns": {
+        "commit_id": 11399,
+        "created_at": 11755,
+        "task_id": 13311
+      },
+      "max_row_bytes": 75,
+      "p95_row_bytes": 75,
+      "p99_row_bytes": 75,
+      "last_7d": 22,
+      "last_30d": 26
+    },
+    {
+      "table": "commits",
+      "rows": 510,
+      "bytes": 190486,
+      "columns": {
+        "branch": 312,
+        "commit_hash": 20000,
+        "created_at": 12300,
+        "files_json": 51285,
+        "id": 11790,
+        "review_status": 2675,
+        "status": 4566,
+        "summary": 19542,
+        "task_id": 12987,
+        "test_status": 2340,
+        "title": 42999,
+        "updated_at": 9690
+      },
+      "max_row_bytes": 3109,
+      "p95_row_bytes": 706,
+      "p99_row_bytes": 1391,
+      "last_7d": 48,
+      "last_30d": 55
+    },
+    {
+      "table": "daily_notes",
+      "rows": 0,
+      "bytes": 0,
+      "max_row_bytes": 0,
+      "p95_row_bytes": 0,
+      "p99_row_bytes": 0
+    },
+    {
+      "table": "decisions",
+      "rows": 60,
+      "bytes": 73647,
+      "columns": {
+        "alternatives_json": 120,
+        "background": 26357,
+        "date": 600,
+        "decision_text": 39168,
+        "id": 1860,
+        "impact_json": 120,
+        "related_tasks_json": 120,
+        "status": 484,
+        "title": 4758,
+        "updates_canon": 60
+      },
+      "max_row_bytes": 2991,
+      "p95_row_bytes": 2708,
+      "p99_row_bytes": 2991
+    },
+    {
+      "table": "discussion_log",
+      "rows": 49842,
+      "bytes": 109792996,
+      "columns": {
+        "content": 16659223,
+        "created_at": 946998,
+        "id": 1345734,
+        "metadata": 88231059,
+        "role": 370853,
+        "session_id": 1756484,
+        "source": 482645
+      },
+      "max_row_bytes": 914951,
+      "p95_row_bytes": 6780,
+      "p99_row_bytes": 15847,
+      "last_7d": 6325,
+      "last_30d": 7641
+    },
+    {
+      "table": "doc_records",
+      "rows": 0,
+      "bytes": 0,
+      "max_row_bytes": 0,
+      "p95_row_bytes": 0,
+      "p99_row_bytes": 0
+    },
+    {
+      "table": "events",
+      "rows": 942,
+      "bytes": 189644,
+      "columns": {
+        "consumed_by_agent": 942,
+        "created_at": 17898,
+        "entity_id": 22106,
+        "entity_type": 5859,
+        "id": 24492,
+        "processed_by_agent": 942,
+        "summary": 104908,
+        "type": 12497
+      },
+      "max_row_bytes": 338,
+      "p95_row_bytes": 236,
+      "p99_row_bytes": 272,
+      "last_7d": 43,
+      "last_30d": 49
+    },
+    {
+      "table": "fts5_index",
+      "rows": 50714,
+      "bytes": 23841947,
+      "columns": {
+        "content": 17243963,
+        "entity_id": 1367517,
+        "entity_type": 503171,
+        "title": 4727296
+      },
+      "max_row_bytes": 82259,
+      "p95_row_bytes": 1597,
+      "p99_row_bytes": 4481
+    },
+    {
+      "table": "graph_edges",
+      "rows": 17757,
+      "bytes": 3332776,
+      "columns": {
+        "created_at": 337383,
+        "edge_type": 205027,
+        "evidence_json": 1146057,
+        "id": 497196,
+        "source_id": 433776,
+        "source_type": 109377,
+        "target_id": 431470,
+        "target_type": 106801,
+        "weight": 65689
+      },
+      "max_row_bytes": 427,
+      "p95_row_bytes": 275,
+      "p99_row_bytes": 303,
+      "last_7d": 567,
+      "last_30d": 739
+    },
+    {
+      "table": "idea_comments",
+      "rows": 0,
+      "bytes": 0,
+      "max_row_bytes": 0,
+      "p95_row_bytes": 0,
+      "p99_row_bytes": 0
+    },
+    {
+      "table": "ideas",
+      "rows": 6,
+      "bytes": 7043,
+      "columns": {
+        "canon_conflict": 6,
+        "created_at": 114,
+        "current_summary": 2832,
+        "id": 162,
+        "impact": 599,
+        "main_question": 179,
+        "recommended_next_action": 566,
+        "source": 83,
+        "status": 18,
+        "summary": 2146,
+        "title": 224,
+        "updated_at": 114
+      },
+      "max_row_bytes": 1900,
+      "p95_row_bytes": 1900,
+      "p99_row_bytes": 1900
+    },
+    {
+      "table": "inject_log",
+      "rows": 2332,
+      "bytes": 7322080,
+      "columns": {
+        "agent": 12628,
+        "chars": 6996,
+        "hash": 18656,
+        "id": 60632,
+        "project": 68735,
+        "req_id": 22576,
+        "segments_json": 7015071,
+        "session_id": 69876,
+        "source": 270,
+        "suppressed": 2332,
+        "ts": 44308
+      },
+      "max_row_bytes": 13589,
+      "p95_row_bytes": 6716,
+      "p99_row_bytes": 10750
+    },
+    {
+      "table": "links",
+      "rows": 2163,
+      "bytes": 389639,
+      "columns": {
+        "created_at": 41097,
+        "id": 45423,
+        "note": 127577,
+        "relation": 21470,
+        "source_id": 55357,
+        "source_type": 14560,
+        "target_id": 70972,
+        "target_type": 13183
+      },
+      "max_row_bytes": 350,
+      "p95_row_bytes": 217,
+      "p99_row_bytes": 238,
+      "last_7d": 90,
+      "last_30d": 129
+    },
+    {
+      "table": "meeting_participants",
+      "rows": 0,
+      "bytes": 0,
+      "max_row_bytes": 0,
+      "p95_row_bytes": 0,
+      "p99_row_bytes": 0
+    },
+    {
+      "table": "meeting_rooms",
+      "rows": 0,
+      "bytes": 0,
+      "max_row_bytes": 0,
+      "p95_row_bytes": 0,
+      "p99_row_bytes": 0
+    },
+    {
+      "table": "meeting_turns",
+      "rows": 0,
+      "bytes": 0,
+      "max_row_bytes": 0,
+      "p95_row_bytes": 0,
+      "p99_row_bytes": 0
+    },
+    {
+      "table": "plans",
+      "rows": 13,
+      "bytes": 12760,
+      "columns": {
+        "assumptions_json": 52,
+        "created_at": 247,
+        "goal": 4183,
+        "id": 351,
+        "priority": 26,
+        "risks_json": 52,
+        "roadmap_id": 338,
+        "scope_json": 52,
+        "source": 78,
+        "status": 72,
+        "task_ids_json": 6376,
+        "title": 657,
+        "updated_at": 247,
+        "vision_id": 29
+      },
+      "max_row_bytes": 2337,
+      "p95_row_bytes": 2337,
+      "p99_row_bytes": 2337,
+      "last_7d": 2,
+      "last_30d": 2
+    },
+    {
+      "table": "principles",
+      "rows": 0,
+      "bytes": 0,
+      "max_row_bytes": 0,
+      "p95_row_bytes": 0,
+      "p99_row_bytes": 0
+    },
+    {
+      "table": "roadmap",
+      "rows": 6,
+      "bytes": 630,
+      "columns": {
+        "created_at": 114,
+        "id": 156,
+        "priority": 12,
+        "status": 39,
+        "title": 166,
+        "updated_at": 114,
+        "vision_id": 29
+      },
+      "max_row_bytes": 123,
+      "p95_row_bytes": 123,
+      "p99_row_bytes": 123,
+      "last_7d": 2,
+      "last_30d": 2
+    },
+    {
+      "table": "route_log",
+      "rows": 0,
+      "bytes": 0,
+      "max_row_bytes": 0,
+      "p95_row_bytes": 0,
+      "p99_row_bytes": 0
+    },
+    {
+      "table": "session_summaries",
+      "rows": 167,
+      "bytes": 1367812,
+      "columns": {
+        "created_at": 3173,
+        "entity_refs": 29390,
+        "intent": 1125,
+        "quality_score": 348,
+        "review_json": 1167158,
+        "session_id": 5858,
+        "source": 1618,
+        "summary": 159142
+      },
+      "max_row_bytes": 53185,
+      "p95_row_bytes": 26110,
+      "p99_row_bytes": 53185,
+      "last_7d": 13,
+      "last_30d": 19
+    },
+    {
+      "table": "task_notes",
+      "rows": 701,
+      "bytes": 360795,
+      "columns": {
+        "content": 301744,
+        "created_at": 13319,
+        "id": 22432,
+        "mode": 4373,
+        "task_id": 18927
+      },
+      "max_row_bytes": 4042,
+      "p95_row_bytes": 1654,
+      "p99_row_bytes": 2680,
+      "last_7d": 59,
+      "last_30d": 65
+    },
+    {
+      "table": "task_search_pending",
+      "rows": 9,
+      "bytes": 243,
+      "columns": {
+        "task_id": 243
+      },
+      "max_row_bytes": 27,
+      "p95_row_bytes": 27,
+      "p99_row_bytes": 27
+    },
+    {
+      "table": "tasks",
+      "rows": 215,
+      "bytes": 185091,
+      "columns": {
+        "acceptance_json": 430,
+        "created_at": 4085,
+        "id": 5805,
+        "last_note": 138556,
+        "phase": 1520,
+        "plan_id": 5805,
+        "priority": 430,
+        "related_decisions_json": 430,
+        "related_docs_json": 430,
+        "roadmap_id": 5590,
+        "status": 905,
+        "title": 18955,
+        "updated_at": 2150
+      },
+      "max_row_bytes": 17524,
+      "p95_row_bytes": 3403,
+      "p99_row_bytes": 10941,
+      "last_7d": 22,
+      "last_30d": 25
+    },
+    {
+      "table": "thread_items",
+      "rows": 92,
+      "bytes": 15145,
+      "columns": {
+        "added_at": 1748,
+        "entity_id": 2427,
+        "entity_type": 477,
+        "note": 7829,
+        "thread_id": 2664
+      },
+      "max_row_bytes": 453,
+      "p95_row_bytes": 312,
+      "p99_row_bytes": 453
+    },
+    {
+      "table": "threads",
+      "rows": 17,
+      "bytes": 11347,
+      "columns": {
+        "created_at": 323,
+        "id": 493,
+        "source": 85,
+        "status": 102,
+        "summary": 8916,
+        "title": 1105,
+        "updated_at": 323
+      },
+      "max_row_bytes": 1259,
+      "p95_row_bytes": 1259,
+      "p99_row_bytes": 1259
+    },
+    {
+      "table": "token_usage",
+      "rows": 0,
+      "bytes": 0,
+      "max_row_bytes": 0,
+      "p95_row_bytes": 0,
+      "p99_row_bytes": 0
+    },
+    {
+      "table": "verification_log",
+      "rows": 78,
+      "bytes": 60395,
+      "columns": {
+        "created_at": 1482,
+        "detail": 45758,
+        "device": 1144,
+        "id": 1950,
+        "project": 1305,
+        "result": 312,
+        "scene": 6116,
+        "session_id": 9,
+        "task_id": 837,
+        "updated_at": 1482
+      },
+      "max_row_bytes": 1243,
+      "p95_row_bytes": 1198,
+      "p99_row_bytes": 1243,
+      "last_7d": 64,
+      "last_30d": 67
+    },
+    {
+      "table": "visions",
+      "rows": 1,
+      "bytes": 275,
+      "columns": {
+        "created_at": 19,
+        "horizon": 9,
+        "id": 29,
+        "status": 6,
+        "summary": 171,
+        "title": 22,
+        "updated_at": 19
+      },
+      "max_row_bytes": 275,
+      "p95_row_bytes": 275,
+      "p99_row_bytes": 275
+    }
+  ],
+  "discussion_by_source": [
+    {
+      "source": "codex-cli",
+      "role": "assistant",
+      "rows": 25386,
+      "bytes": 7526559
+    },
+    {
+      "source": "claude-code",
+      "role": "tool",
+      "rows": 11941,
+      "bytes": 2586809
+    },
+    {
+      "source": "claude-code",
+      "role": "assistant",
+      "rows": 6132,
+      "bytes": 4480663
+    },
+    {
+      "source": "claude-code",
+      "role": "user",
+      "rows": 1702,
+      "bytes": 762037
+    },
+    {
+      "source": "codex-cli",
+      "role": "user",
+      "rows": 1553,
+      "bytes": 259775
+    },
+    {
+      "source": "opencode",
+      "role": "assistant",
+      "rows": 1330,
+      "bytes": 493000
+    },
+    {
+      "source": "cursor",
+      "role": "assistant",
+      "rows": 1285,
+      "bytes": 416952
+    },
+    {
+      "source": "opencode",
+      "role": "user",
+      "rows": 217,
+      "bytes": 66586
+    },
+    {
+      "source": "gemini-cli",
+      "role": "assistant",
+      "rows": 117,
+      "bytes": 17125
+    },
+    {
+      "source": "cursor",
+      "role": "user",
+      "rows": 78,
+      "bytes": 7849
+    },
+    {
+      "source": "gemini-cli",
+      "role": "user",
+      "rows": 38,
+      "bytes": 1791
+    },
+    {
+      "source": "unknown",
+      "role": "assistant",
+      "rows": 18,
+      "bytes": 1030
+    },
+    {
+      "source": "aipmc-vision",
+      "role": "assistant",
+      "rows": 16,
+      "bytes": 20360
+    },
+    {
+      "source": "aipmc-vision",
+      "role": "user",
+      "rows": 16,
+      "bytes": 7370
+    },
+    {
+      "source": "probe",
+      "role": "assistant",
+      "rows": 5,
+      "bytes": 221
+    },
+    {
+      "source": "mcp",
+      "role": "assistant",
+      "rows": 4,
+      "bytes": 10917
+    },
+    {
+      "source": "p",
+      "role": "assistant",
+      "rows": 3,
+      "bytes": 153
+    },
+    {
+      "source": "claude-code-mcp",
+      "role": "assistant",
+      "rows": 1,
+      "bytes": 26
+    }
+  ]
+}

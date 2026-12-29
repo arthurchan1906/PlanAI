@@ -17,7 +17,7 @@ import (
 // syncCommand handles the M2a minimal command set: status | enable | disable | bind.
 func syncCommand(args []string) int {
 	if len(args) == 0 {
-		fmt.Println("Usage: aipmc sync status | enable [--server URL --yes] | disable | bind [--project-id ID] [--yes] [--discard-local] | conflicts | resolve <id> --keep-local|--accept-remote|--discard-local|--select field=local|remote,... | token status|set|clear")
+		fmt.Println("Usage: aipmc sync status | stats | enable [--server URL --yes] | disable | bind [--project-id ID] [--yes] [--discard-local] | conflicts | resolve <id> --keep-local|--accept-remote|--discard-local|--select field=local|remote,... | token status|set|clear")
 		return 1
 	}
 	if profile := strings.TrimSpace(os.Getenv("AIPMC_CREDENTIALS_PROFILE")); profile != "" {
@@ -78,6 +78,22 @@ func syncCommand(args []string) int {
 			out["remote_error"] = st.Err
 		}
 		b, _ := json.MarshalIndent(out, "", "  ")
+		fmt.Println(string(b))
+		return 0
+
+	case "stats":
+		db, err := pmdb.Open()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "sync: %v\n", err)
+			return 1
+		}
+		defer db.Close()
+		rep, err := syncpkg.DataStats(db)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "sync stats: %v\n", err)
+			return 1
+		}
+		b, _ := json.MarshalIndent(rep, "", "  ")
 		fmt.Println(string(b))
 		return 0
 

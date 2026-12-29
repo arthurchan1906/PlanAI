@@ -82,6 +82,13 @@ func CreateSnapshot(dbPath, outPath, projectID, deviceID string) (SnapshotMeta, 
 	if ok, _ := syncTableExists(d, "_aipmc_sync_outbox"); ok {
 		_ = d.QueryRow("SELECT COUNT(*) FROM _aipmc_sync_outbox").Scan(&pending)
 	}
+	// The uploaded snapshot is the shared baseline: strip device-local /
+	// non-synced data (keep schema) before computing the digest. The live
+	// database is untouched; this only edits the VACUUMed copy.
+	if err := scrubSnapshotDB(d); err != nil {
+		d.Close()
+		return meta, err
+	}
 	snapshotID := NewID("snap")
 	createdAt := time.Now().UTC().Format(time.RFC3339)
 	if _, err := d.Exec("CREATE TABLE IF NOT EXISTS " + snapshotMetaTable + " (key TEXT PRIMARY KEY, value TEXT NOT NULL)"); err != nil {
