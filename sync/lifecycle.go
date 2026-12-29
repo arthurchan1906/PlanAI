@@ -123,13 +123,14 @@ func EnableSync(ctx context.Context, opts EnableOptions) (EnableResult, error) {
 		// crashed enable) may adopt it via InitLocal. Another device with its
 		// own local history must `sync bind` so its data is confirmed/archived.
 		sameProject := cfg.ProjectID == opts.ProjectID && sameServerURL(cfg.ServerURL, opts.ServerURL)
-		ownBaseline := sameProject && cfg.BaselineSeq > 0 && cfg.BaselineSeq == st.BaselineSeq
+		sameEpoch := NormalizeEpoch(cfg.BaselineEpoch) == NormalizeEpoch(st.BaselineEpoch)
+		ownBaseline := sameProject && sameEpoch && cfg.BaselineSeq > 0 && cfg.BaselineSeq == st.BaselineSeq
 		resumingOwn := sameProject && cfg.PendingEnable && cfg.PendingSnapshotID != "" &&
 			st.BaselineSnapshotID != "" && st.BaselineSnapshotID == cfg.PendingSnapshotID
 		if !ownBaseline && !resumingOwn {
-			return res, fmt.Errorf("server already has a baseline for project %s (baseline_seq=%d) that this device did not create; run `aipmc sync bind --project-id %s` to join (your local data is archived after confirmation)", opts.ProjectID, st.BaselineSeq, opts.ProjectID)
+			return res, fmt.Errorf("server already has a baseline for project %s (baseline_seq=%d, baseline_epoch=%d) that this device did not create or that has been rebaselined; run `aipmc sync bind --project-id %s` to join (your local data is archived after confirmation)", opts.ProjectID, st.BaselineSeq, st.BaselineEpoch, opts.ProjectID)
 		}
-		if cfg.Enabled && cfg.BaselineSeq == st.BaselineSeq && local.Cursor >= st.BaselineSeq {
+		if cfg.Enabled && sameEpoch && cfg.BaselineSeq == st.BaselineSeq && local.Cursor >= st.BaselineSeq {
 			res.AlreadyReady = true
 			return res, nil
 		}
@@ -206,10 +207,13 @@ func DisableSync(db *sql.DB, projectRoot string) error {
 
 // LocalStatus is the combined local + remote status for `aipmc sync status`.
 type LocalStatus struct {
-	Config Config
-	State  LocalState
-	Remote *RemoteStatus
-	Err    string
+	Config         Config
+	State          LocalState
+	Remote         *RemoteStatus
+	Err            string
+	RebindRequired bool   `json:"rebind_required,omitempty"`
+	RebindReason   string `json:"rebind_reason,omitempty"`
+	RebindHint     string `json:"rebind_hint,omitempty"`
 }
 
 // Status reads the local sync state and (best effort) the remote status.
@@ -232,7 +236,29 @@ func Status(ctx context.Context, db *sql.DB, projectRoot string) (LocalStatus, e
 			out.Remote = &rs
 		}
 	}
+	out.computeRebind()
 	return out, nil
+}
+
+// computeRebind sets RebindRequired when this device's baseline generation is
+// stale relative to the server (epoch changed or cursor behind baseline_seq).
+func (ls *LocalStatus) computeRebind() {
+	if !ls.Config.Enabled || ls.Remote == nil {
+		return
+	}
+	le := NormalizeEpoch(ls.Config.BaselineEpoch)
+	re := NormalizeEpoch(ls.Remote.BaselineEpoch)
+	switch {
+	case re != le:
+		ls.RebindRequired = true
+		ls.RebindReason = fmt.Sprintf("server baseline_epoch %d != local %d", re, le)
+	case ls.State.Cursor < ls.Remote.BaselineSeq:
+		ls.RebindRequired = true
+		ls.RebindReason = fmt.Sprintf("local cursor %d behind server baseline_seq %d", ls.State.Cursor, ls.Remote.BaselineSeq)
+	}
+	if ls.RebindRequired {
+		ls.RebindHint = fmt.Sprintf("stop AIPMC and run: aipmc sync bind --project-id %s --yes", ls.Config.ProjectID)
+	}
 }
 
 // BindOptions configures binding this device to an existing remote baseline.

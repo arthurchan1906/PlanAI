@@ -50,7 +50,12 @@ func syncCommand(args []string) int {
 				"enabled":        st.Config.Enabled,
 				"token_set":      syncpkg.ResolveToken(st.Config) != "",
 			},
-			"local": st.State,
+			"local":           st.State,
+			"rebind_required": st.RebindRequired,
+		}
+		if st.RebindRequired {
+			out["rebind_reason"] = st.RebindReason
+			out["rebind_hint"] = st.RebindHint
 		}
 		if st.Remote != nil {
 			out["remote"] = st.Remote
