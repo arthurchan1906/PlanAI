@@ -116,6 +116,8 @@ func TestRebindReplayField3(t *testing.T) {
 	insertTaskRow(t, old, "t2", "T2 local", "todo")
 	insertTaskRow(t, old, "t3", "T3 local", "todo")
 	insertTaskRow(t, old, "t6", "T6 new", "todo")
+	insertTaskRow(t, main, "t7", "T7", "done")
+	insertTaskRow(t, old, "t7", "T7 local", "todo")
 	oldRevisionRow(t, old, "tasks", `["t1"]`, 1, taskPayload("t1", "T1 base", "todo"))
 	oldRevisionRow(t, old, "tasks", `["t2"]`, 1, taskPayload("t2", "T2", "todo"))
 	oldRevisionRow(t, old, "tasks", `["t3"]`, 1, taskPayload("t3", "T3 base", "todo"))
@@ -127,6 +129,12 @@ func TestRebindReplayField3(t *testing.T) {
 	outboxRow(t, old, "o4", "tasks", `["t4"]`, "delete", 1, nil, "")
 	outboxRow(t, old, "o5", "tasks", `["t5"]`, "delete", 1, nil, "")
 	outboxRow(t, old, "o6", "tasks", `["t6"]`, "insert", 0, taskPayload("t6", "T6 new", "todo"), "")
+	oldRevisionRow(t, old, "tasks", `["t7"]`, 1, taskPayload("t7", "T7", "todo"))
+	outboxRow(t, old, "o7", "tasks", `["t7"]`, "update", 1, taskPayload("t7", "T7 local", "todo"), "")
+	// Give t2 a verified syncable commit so its merge-to-done passes the
+	// cross-device done-gate; t7 below covers the no-evidence fallback.
+	execT(t, main, `INSERT INTO commits (id, title, branch, commit_hash, status, test_status, review_status, files_json, created_at, updated_at) VALUES ('commit-t2','c','main',?,'committed','auto','auto','[]','2026-01-01','2026-01-01')`, strings.Repeat("e", 40))
+	execT(t, main, `INSERT INTO commit_tasks (commit_id, task_id, created_at) VALUES ('commit-t2','t2','2026-01-01')`)
 	if err := InitLocal(main, 5); err != nil {
 		t.Fatal(err)
 	}
@@ -149,6 +157,21 @@ func TestRebindReplayField3(t *testing.T) {
 	}
 	if err := main.QueryRow(`SELECT payload_json FROM _aipmc_sync_outbox WHERE record_key='["t2"]'`).Scan(&payload); err != nil || !strings.Contains(payload, "T2 local") || !strings.Contains(payload, `"status":"done"`) {
 		t.Fatalf("t2 outbox payload = %q %v", payload, err)
+	}
+	// t7: merge would turn done without a verified syncable commit → falls
+	// back to a status conflict (working row stays local/todo).
+	var t7fields string
+	if err := main.QueryRow(`SELECT fields_json FROM _aipmc_sync_conflicts WHERE record_key='["t7"]'`).Scan(&t7fields); err != nil {
+		t.Fatalf("t7 conflict missing: %v", err)
+	}
+	if !strings.Contains(t7fields, "status") {
+		t.Fatalf("t7 fields = %s", t7fields)
+	}
+	if err := main.QueryRow(`SELECT status, title FROM tasks WHERE id='t7'`).Scan(&status, &title); err != nil || status != "todo" || title != "T7 local" {
+		t.Fatalf("t7 working row = %q/%q %v", status, title, err)
+	}
+	if err := main.QueryRow(`SELECT payload_json FROM _aipmc_sync_outbox WHERE record_key='["t7"]'`).Scan(&payload); err != nil || !strings.Contains(payload, `"status":"todo"`) {
+		t.Fatalf("t7 outbox payload = %q %v", payload, err)
 	}
 	// t3: conflict on title; field_select local resolves it.
 	var cid, fields string
@@ -199,7 +222,7 @@ func TestRebindReplayField3(t *testing.T) {
 	if err := main.QueryRow(`SELECT op, base_version FROM _aipmc_sync_outbox WHERE record_key='["t6"]'`).Scan(&op, &base); err != nil || op != "insert" || base != 0 {
 		t.Fatalf("t6 outbox = %s/%d %v", op, base, err)
 	}
-	if sum.LocalWins != 1 || sum.Merged != 1 || sum.Conflicts != 2 || sum.Deleted != 1 || sum.Inserted != 1 {
+	if sum.LocalWins != 1 || sum.Merged != 1 || sum.Conflicts != 3 || sum.Deleted != 1 || sum.Inserted != 1 {
 		t.Fatalf("summary = %+v", sum)
 	}
 }

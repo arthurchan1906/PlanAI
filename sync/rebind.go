@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 
 	pmdb "aipmc/db"
@@ -41,7 +42,7 @@ var rebindNonSyncedTables = []string{
 // rebind of a previously synced device after a server rebaseline (as opposed
 // to a first-time bind of a device with local data).
 func isRebindScenario(cfg Config, st RemoteStatus, projectID, serverURL string, localExists bool) bool {
-	if !localExists || cfg.BaselineEpoch <= 0 {
+	if !localExists {
 		return false
 	}
 	if cfg.ProjectID == "" || cfg.ProjectID != projectID {
@@ -49,6 +50,13 @@ func isRebindScenario(cfg Config, st RemoteStatus, projectID, serverURL string, 
 	}
 	if !sameServerURL(cfg.ServerURL, serverURL) {
 		return false
+	}
+	if cfg.BaselineEpoch <= 0 {
+		// A master whose `sync enable` crashed after bootstrap but before the
+		// final config write still has PendingEnable + the project binding; if
+		// the server was rebaselined in the meantime, preserve its local data
+		// instead of treating the bind as first-time (which would discard it).
+		return cfg.PendingEnable && st.HasBaseline
 	}
 	return NormalizeEpoch(cfg.BaselineEpoch) != NormalizeEpoch(st.BaselineEpoch)
 }
@@ -101,13 +109,17 @@ func applyRebindPreservation(db *sql.DB, oldDBPath string, baselineSeq int64) (s
 		if err != nil {
 			return sum, err
 		}
-		if !equalStringSlices(colsMain, colsOld) {
+		if !sameColumnSet(colsMain, colsOld) {
 			return sum, fmt.Errorf("column mismatch for %s between old and new db", t)
 		}
+		// Copy by explicit column names (not SELECT *) so tables whose physical
+		// column order differs (e.g. old DB upgraded via ALTER TABLE vs a fresh
+		// v13 baseline) copy correctly instead of failing or misaligning.
+		colList := quotedColumnList(colsMain)
 		if _, err := tx.Exec("DELETE FROM main." + quoteIdent(t)); err != nil {
 			return sum, fmt.Errorf("clear %s: %w", t, err)
 		}
-		if _, err := tx.Exec("INSERT INTO main." + quoteIdent(t) + " SELECT * FROM old." + quoteIdent(t)); err != nil {
+		if _, err := tx.Exec("INSERT INTO main." + quoteIdent(t) + " (" + colList + ") SELECT " + colList + " FROM old." + quoteIdent(t)); err != nil {
 			return sum, fmt.Errorf("copy %s: %w", t, err)
 		}
 		sum.NonSyncedTables = append(sum.NonSyncedTables, t)
@@ -118,12 +130,24 @@ func applyRebindPreservation(db *sql.DB, oldDBPath string, baselineSeq int64) (s
 	if ok, err := sqliteTableExistsTx(tx, "old", "commits"); err != nil {
 		return sum, err
 	} else if ok {
+		colsMain, cerr := sqliteTableColsTx(tx, "main", "commits")
+		if cerr != nil {
+			return sum, cerr
+		}
+		colsOld, cerr := sqliteTableColsTx(tx, "old", "commits")
+		if cerr != nil {
+			return sum, cerr
+		}
+		if !sameColumnSet(colsMain, colsOld) {
+			return sum, fmt.Errorf("column mismatch for commits between old and new db")
+		}
+		cl := quotedColumnList(colsMain)
 		// DELETE + INSERT (never INSERT OR REPLACE on synced tables — write-path
 		// invariant: REPLACE breaks sync capture semantics).
 		if _, err := tx.Exec(`DELETE FROM main.commits WHERE id IN (SELECT id FROM old.commits WHERE NOT (` + commitSyncWhere + `))`); err != nil {
 			return sum, fmt.Errorf("clear local-only commits: %w", err)
 		}
-		res, err := tx.Exec(`INSERT INTO main.commits SELECT * FROM old.commits WHERE NOT (` + commitSyncWhere + `)`)
+		res, err := tx.Exec(`INSERT INTO main.commits (` + cl + `) SELECT ` + cl + ` FROM old.commits WHERE NOT (` + commitSyncWhere + `)`)
 		if err != nil {
 			return sum, fmt.Errorf("preserve local-only commits: %w", err)
 		}
@@ -134,11 +158,23 @@ func applyRebindPreservation(db *sql.DB, oldDBPath string, baselineSeq int64) (s
 	if ok, err := sqliteTableExistsTx(tx, "old", "commit_tasks"); err != nil {
 		return sum, err
 	} else if ok {
+		colsMain, cerr := sqliteTableColsTx(tx, "main", "commit_tasks")
+		if cerr != nil {
+			return sum, cerr
+		}
+		colsOld, cerr := sqliteTableColsTx(tx, "old", "commit_tasks")
+		if cerr != nil {
+			return sum, cerr
+		}
+		if !sameColumnSet(colsMain, colsOld) {
+			return sum, fmt.Errorf("column mismatch for commit_tasks between old and new db")
+		}
+		cl := quotedColumnList(colsMain)
 		const localOnlyRel = `NOT EXISTS (SELECT 1 FROM old.commits c WHERE c.id=old.commit_tasks.commit_id AND ` + commitSyncWhere + `)`
 		if _, err := tx.Exec(`DELETE FROM main.commit_tasks WHERE EXISTS (SELECT 1 FROM old.commit_tasks ot WHERE ot.commit_id=main.commit_tasks.commit_id AND ot.task_id=main.commit_tasks.task_id AND ` + strings.ReplaceAll(localOnlyRel, "old.commit_tasks", "ot") + `)`); err != nil {
 			return sum, fmt.Errorf("clear local-only commit_tasks: %w", err)
 		}
-		res, err := tx.Exec(`INSERT INTO main.commit_tasks SELECT * FROM old.commit_tasks WHERE ` + localOnlyRel)
+		res, err := tx.Exec(`INSERT INTO main.commit_tasks (` + cl + `) SELECT ` + cl + ` FROM old.commit_tasks WHERE ` + localOnlyRel)
 		if err != nil {
 			return sum, fmt.Errorf("preserve local-only commit_tasks: %w", err)
 		}
@@ -190,16 +226,32 @@ func sqliteTableColsTx(tx *sql.Tx, schema, table string) ([]string, error) {
 	return cols, rows.Err()
 }
 
-func equalStringSlices(a, b []string) bool {
+// sameColumnSet compares column name sets ignoring physical order (ALTER TABLE
+// upgraded DBs may have the same columns in a different order than a fresh
+// CREATE TABLE schema).
+func sameColumnSet(a, b []string) bool {
 	if len(a) != len(b) {
 		return false
 	}
-	for i := range a {
-		if a[i] != b[i] {
+	counts := make(map[string]int, len(a))
+	for _, c := range a {
+		counts[c]++
+	}
+	for _, c := range b {
+		if counts[c] == 0 {
 			return false
 		}
+		counts[c]--
 	}
 	return true
+}
+
+func quotedColumnList(cols []string) string {
+	parts := make([]string, len(cols))
+	for i, c := range cols {
+		parts[i] = quoteIdent(c)
+	}
+	return strings.Join(parts, ", ")
 }
 
 // ── outbox replay (design §5.3) ─────────────────────────────────────
@@ -463,11 +515,19 @@ func replayRebindOutbox(tx *sql.Tx, baselineSeq int64, sum *RebindSummary) error
 			if err != nil {
 				return err
 			}
-			if len(fields) == 0 {
-				if mm, perr := parseJSONObject(merged); perr == nil {
-					fields = validateMergedRow(spec.name, mm)
-				}
+			mm, perr := parseJSONObject(merged)
+			if perr != nil {
+				return perr
 			}
+			if len(fields) == 0 {
+				fields = validateMergedRow(spec.name, mm)
+			}
+			gateFields, gerr := doneGateConflict(tx, spec.name, localMap, mm)
+			if gerr != nil {
+				return gerr
+			}
+			fields = appendUniqueStrings(fields, gateFields...)
+			sort.Strings(fields)
 			if len(fields) == 0 {
 				m := merged
 				if err := applyChange(tx, spec, Change{Table: spec.name, Key: r.key, Op: "update", Payload: &m}); err != nil {

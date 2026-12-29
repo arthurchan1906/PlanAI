@@ -31,6 +31,15 @@ func TestIsRebindScenario(t *testing.T) {
 	if isRebindScenario(Config{ProjectID: "p", ServerURL: "http://other", BaselineEpoch: 1}, st, "p", "http://s", true) {
 		t.Fatal("other server")
 	}
+	// A master whose enable crashed mid-flight (PendingEnable, epoch not saved
+	// yet) must still be treated as rebind when the server has a baseline.
+	pending := Config{ProjectID: "p", ServerURL: "http://s", PendingEnable: true}
+	if !isRebindScenario(pending, st, "p", "http://s", true) {
+		t.Fatal("PendingEnable master should be treated as rebind")
+	}
+	if isRebindScenario(pending, RemoteStatus{HasBaseline: false}, "p", "http://s", true) {
+		t.Fatal("PendingEnable without server baseline is not rebind")
+	}
 }
 
 func TestBindRebindPreservesNonSyncedAndLocalOnly(t *testing.T) {
@@ -186,5 +195,94 @@ func TestBindRejectsBaselineEpochMismatch(t *testing.T) {
 	}
 	if _, statErr := os.Stat(dbPathB); !os.IsNotExist(statErr) {
 		t.Fatalf("Bind must not install a mismatched baseline: %v", statErr)
+	}
+}
+
+// I8: Bind must work in PMAI_HOME=<dir> env mode (no `.pmai` layer; DB at
+// <PMAI_HOME>/data/pmai.db). OpenProject hardcoded <root>/.pmai/data/pmai.db
+// and broke both first bind (after swap) and rebind.
+func TestBindEnvModePMAIHOME(t *testing.T) {
+	ctx := context.Background()
+	f := newFreshFakeServer()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	_, hc := bootstrapMaster(t, f, home, "projMasterEnv")
+
+	envRoot := filepath.Join(home, "envhome")
+	t.Setenv("PMAI_HOME", envRoot)
+	if _, err := pmdb.Bootstrap(); err != nil {
+		t.Fatal(err)
+	}
+	db, err := pmdb.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	execT(t, db, `INSERT INTO tasks (id, title, status, priority, phase, acceptance_json, related_docs_json, related_decisions_json, last_note, updated_at, plan_id, created_at) VALUES ('t-env','env task','todo','P1','p','[]','[]','[]','','2026-01-01','plan-1','2026-01-01')`)
+	db.Close()
+	dbPath := filepath.Join(envRoot, "data", "pmai.db")
+	opts := BindOptions{
+		ProjectRoot: envRoot, DBPath: dbPath,
+		ServerURL: "http://aipmc.test", Token: "tok", ProjectID: "prj_test", DeviceID: "dev_env",
+		AllowDiscard: true, HTTP: hc,
+	}
+	res, err := Bind(ctx, opts)
+	if err != nil {
+		t.Fatalf("Bind env-mode: %v", err)
+	}
+	if res.BaselineSeq != 1 || res.BaselineEpoch != 1 || res.ArchivedTo == "" {
+		t.Fatalf("env-mode bind result = %+v", res)
+	}
+	cfg, err := LoadConfig(envRoot)
+	if err != nil || !cfg.Enabled || cfg.ProjectID != "prj_test" {
+		t.Fatalf("env-mode config = %+v %v", cfg, err)
+	}
+	ndb, err := pmdb.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := ndb.QueryRow(`SELECT COUNT(*) FROM discussion_log`).Scan(&n); err != nil || n == 0 {
+		t.Fatalf("baseline data missing after env-mode bind: %d %v", n, err)
+	}
+	ndb.Close()
+
+	// Rebind path (line 427 pre-swap upgrade) in the same env layout.
+	f.mu.Lock()
+	f.epoch = 2
+	f.baseline = f.head
+	f.mu.Unlock()
+	res2, err := Bind(ctx, opts)
+	if err != nil {
+		t.Fatalf("rebind env-mode: %v", err)
+	}
+	if res2.Rebind == nil {
+		t.Fatalf("expected rebind summary in env mode")
+	}
+	if cfg2, _ := LoadConfig(envRoot); cfg2.BaselineEpoch != 2 {
+		t.Fatalf("env-mode cfg epoch after rebind = %d, want 2", cfg2.BaselineEpoch)
+	}
+}
+
+// Rebind preservation must copy tables whose physical column order differs
+// between the old upgraded DB and the freshly installed baseline.
+func TestRebindPreservationHandlesColumnOrderDifference(t *testing.T) {
+	main, old, oldPath := newReplayDBs(t)
+	execT(t, old, `DROP TABLE bugs`)
+	execT(t, old, `CREATE TABLE bugs (status TEXT NOT NULL, id TEXT PRIMARY KEY, title TEXT NOT NULL, description TEXT NOT NULL, severity TEXT NOT NULL, commit_id TEXT, task_id TEXT, error TEXT NOT NULL DEFAULT '', files TEXT NOT NULL DEFAULT '', root_cause TEXT NOT NULL DEFAULT '', fix TEXT NOT NULL DEFAULT '', tags TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`)
+	execT(t, old, `INSERT INTO bugs (id,title,description,severity,status,created_at,updated_at) VALUES ('b1','old bug','desc','major','open','2026-01-01','2026-01-01')`)
+	if err := InitLocal(main, 5); err != nil {
+		t.Fatal(err)
+	}
+	old.Close()
+	sum, err := applyRebindPreservation(main, oldPath, 5)
+	if err != nil {
+		t.Fatalf("preservation with reordered columns: %v", err)
+	}
+	if len(sum.NonSyncedTables) == 0 {
+		t.Fatal("non-synced tables not copied")
+	}
+	var title, status string
+	if err := main.QueryRow(`SELECT title, status FROM bugs WHERE id='b1'`).Scan(&title, &status); err != nil || title != "old bug" || status != "open" {
+		t.Fatalf("bugs row after reorder copy = %q/%q %v", title, status, err)
 	}
 }

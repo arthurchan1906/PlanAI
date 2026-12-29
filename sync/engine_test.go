@@ -33,6 +33,8 @@ type fakeServer struct {
 	lastPullEpoch         int64
 	omitEpoch             bool
 	downloadEpochOverride int64
+	validateCommitTasks   bool
+	pushCounts            []int
 	revs                  map[string]int64
 	cur                   map[string]*string
 	chg                   []Change
@@ -171,6 +173,7 @@ func (f *fakeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		f.lastPushEpoch = req.BaselineEpoch
+		f.pushCounts = append(f.pushCounts, len(req.Ops))
 		if !f.omitEpoch && NormalizeEpoch(req.BaselineEpoch) != f.effectiveEpoch() {
 			w.WriteHeader(http.StatusConflict)
 			writeJSONTest(w, map[string]any{"error": "baseline_epoch_mismatch", "baseline_seq": f.baseline, "baseline_epoch": f.effectiveEpoch()})
@@ -197,6 +200,7 @@ func (f *fakeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		res.Results = make([]OpResult, len(req.Ops))
 		for _, g := range groups {
 			conflict := false
+			groupFailed := false
 			for _, i := range g.idx {
 				op := req.Ops[i]
 				key := op.Table + "|" + op.Key
@@ -204,12 +208,23 @@ func (f *fakeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					res.Results[i] = OpResult{OpID: op.OpID, Status: "duplicate", Seq: seq}
 					continue
 				}
+				if f.validateCommitTasks && op.Table == "commit_tasks" && op.Op != "delete" {
+					var parts []string
+					if json.Unmarshal([]byte(op.Key), &parts) == nil && len(parts) == 2 {
+						ck := `["` + parts[0] + `"]`
+						if f.revs["commits|"+ck] == 0 {
+							res.Results[i] = OpResult{OpID: op.OpID, Status: "error", Error: `commit_tasks commit_id "` + parts[0] + `" does not exist on server`}
+							groupFailed = true
+							break
+						}
+					}
+				}
 				if f.revs[key] != op.BaseVersion {
 					res.Results[i] = OpResult{OpID: op.OpID, Status: "conflict", Version: f.revs[key], CurrentPayload: f.cur[key]}
 					conflict = true
 				}
 			}
-			if conflict {
+			if conflict || groupFailed {
 				for _, i := range g.idx {
 					if res.Results[i].Status == "" {
 						res.Results[i] = OpResult{OpID: req.Ops[i].OpID, Status: "blocked", Reason: "txn_aborted"}

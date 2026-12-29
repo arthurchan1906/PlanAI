@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 
 	"aipmc/u"
@@ -23,9 +24,32 @@ type tableSpec struct {
 	where       string // optional local row filter (commits: full SHA only)
 }
 
+// pendingOp is one coalesced batch op plus the outbox rows it represents.
+type pendingOp struct {
+	op    Op
+	spec  tableSpec
+	rowid int64
+	opIDs []string // every outbox row coalesced into this op
+}
+
 const (
 	commitSyncWhere     = `length(commit_hash) IN (40,64) AND commit_hash NOT GLOB '*[^0-9a-f]*'`
 	commitTaskSyncWhere = `EXISTS (SELECT 1 FROM commits c WHERE c.id=commit_tasks.commit_id AND length(c.commit_hash) IN (40,64) AND c.commit_hash NOT GLOB '*[^0-9a-f]*')`
+
+	// pushFilterSQL selects outbox rows eligible for pushing (skips keys with a
+	// conflict and ops whose txn group is paused). Used by the initial page
+	// query and by the txn/key group expansions below.
+	pushFilterSQL = `NOT EXISTS (SELECT 1 FROM _aipmc_sync_conflicts c WHERE c.table_name=o.table_name AND c.record_key=o.record_key)
+   AND NOT EXISTS (SELECT 1 FROM _aipmc_sync_conflicts c2
+     JOIN _aipmc_sync_outbox ob ON ob.op_id=c2.op_id
+     WHERE ob.txn_id<>'' AND ob.txn_id=o.txn_id)`
+
+	// Server push caps (aipmc-server/server/sync.go): >1000 ops or >8 MiB
+	// body returns HTTP 413. We leave headroom and split oversized txn groups.
+	pushMaxOps        = 1000
+	pushMaxBodyBytes  = 7 << 20
+	pushTxnChunkOps   = 300
+	pushTxnChunkBytes = 3 << 20
 )
 
 var syncedTables = []tableSpec{
@@ -226,18 +250,11 @@ func (e *Engine) PushOnce(ctx context.Context, limit int) (pushSummary, error) {
 	if limit <= 0 {
 		limit = 200
 	}
-	type pendingOp struct {
-		op    Op
-		spec  tableSpec
-		opIDs []string // every outbox row coalesced into this op
+	if err := e.splitOversizedTxnGroups(); err != nil {
+		return sum, err
 	}
-	const selectSQL = `SELECT o.op_id, o.table_name, o.record_key, o.op, o.base_version, o.payload_json, o.txn_id
- FROM _aipmc_sync_outbox o
- WHERE NOT EXISTS (SELECT 1 FROM _aipmc_sync_conflicts c WHERE c.table_name=o.table_name AND c.record_key=o.record_key)
-   AND NOT EXISTS (SELECT 1 FROM _aipmc_sync_conflicts c2
-     JOIN _aipmc_sync_outbox ob ON ob.op_id=c2.op_id
-     WHERE ob.txn_id<>'' AND ob.txn_id=o.txn_id)
- ORDER BY o.rowid LIMIT ?`
+	selectSQL := `SELECT o.rowid, o.op_id, o.table_name, o.record_key, o.op, o.base_version, o.payload_json, o.txn_id
+ FROM _aipmc_sync_outbox o WHERE ` + pushFilterSQL + ` ORDER BY o.rowid LIMIT ?`
 	rows, err := e.DB.Query(selectSQL, limit)
 	if err != nil {
 		return sum, err
@@ -245,14 +262,17 @@ func (e *Engine) PushOnce(ctx context.Context, limit int) (pushSummary, error) {
 	var raw []pendingOp
 	var unknown []Op
 	seen := map[string]bool{}
+	fetched := 0
 	for rows.Next() {
 		var op Op
 		var tableName string
 		var payload sql.NullString
-		if err := rows.Scan(&op.OpID, &tableName, &op.Key, &op.Op, &op.BaseVersion, &payload, &op.TxnID); err != nil {
+		var rowid int64
+		if err := rows.Scan(&rowid, &op.OpID, &tableName, &op.Key, &op.Op, &op.BaseVersion, &payload, &op.TxnID); err != nil {
 			rows.Close()
 			return sum, err
 		}
+		fetched++
 		spec, ok := specFor(tableName)
 		if !ok {
 			op.Table = tableName
@@ -265,7 +285,7 @@ func (e *Engine) PushOnce(ctx context.Context, limit int) (pushSummary, error) {
 			v := payload.String
 			op.Payload = &v
 		}
-		raw = append(raw, pendingOp{op: op, spec: spec})
+		raw = append(raw, pendingOp{op: op, spec: spec, rowid: rowid})
 		seen[op.OpID] = true
 	}
 	if err := rows.Err(); err != nil {
@@ -285,26 +305,37 @@ func (e *Engine) PushOnce(ctx context.Context, limit int) (pushSummary, error) {
 		}
 	}
 
-	// Never cut a txn group: if the LIMIT landed inside a non-empty txn_id,
-	// append the remaining ops of that txn.
-	var boundaryTable, boundaryKey string
-	if len(raw) == limit {
-		if len(raw) > 0 {
-			boundaryTable, boundaryKey = raw[len(raw)-1].op.Table, raw[len(raw)-1].op.Key
-		}
-		if lastTxn := raw[len(raw)-1].op.TxnID; lastTxn != "" {
-			erows, xerr := e.DB.Query(`SELECT o.op_id, o.table_name, o.record_key, o.op, o.base_version, o.payload_json, o.txn_id
- FROM _aipmc_sync_outbox o WHERE o.txn_id=? ORDER BY o.rowid`, lastTxn)
-			if xerr != nil {
-				return sum, xerr
+	// Never cut a txn group or a (table, record_key) group across the LIMIT
+	// boundary: expand every distinct txn_id and every distinct (table,key)
+	// present in the first page, iteratively to a fixed point, so coalescing
+	// always sees the newest snapshot of every key. Expanding only the very
+	// last row's key left stale siblings for other keys in the outbox, which
+	// a later push could use to overwrite fields a field3 merge just took
+	// from the remote (Critical review finding 2026-12-29).
+	if fetched == limit {
+		type keyPair struct{ table, key string }
+		keys := map[string]keyPair{}
+		txns := map[string]bool{}
+		register := func(op Op, tableName string) {
+			keys[tableName+"\x00"+op.Key] = keyPair{tableName, op.Key}
+			if op.TxnID != "" {
+				txns[op.TxnID] = true
 			}
-			for erows.Next() {
+		}
+		for _, r := range raw {
+			register(r.op, r.spec.name)
+		}
+		expandedTxn := map[string]bool{}
+		expandedKey := map[string]bool{}
+		scanExpanded := func(rows *sql.Rows) error {
+			defer rows.Close()
+			for rows.Next() {
 				var op Op
 				var tableName string
 				var payload sql.NullString
-				if err := erows.Scan(&op.OpID, &tableName, &op.Key, &op.Op, &op.BaseVersion, &payload, &op.TxnID); err != nil {
-					erows.Close()
-					return sum, err
+				var rowid int64
+				if err := rows.Scan(&rowid, &op.OpID, &tableName, &op.Key, &op.Op, &op.BaseVersion, &payload, &op.TxnID); err != nil {
+					return err
 				}
 				if seen[op.OpID] {
 					continue
@@ -318,57 +349,49 @@ func (e *Engine) PushOnce(ctx context.Context, limit int) (pushSummary, error) {
 					v := payload.String
 					op.Payload = &v
 				}
-				raw = append(raw, pendingOp{op: op, spec: spec})
+				raw = append(raw, pendingOp{op: op, spec: spec, rowid: rowid})
 				seen[op.OpID] = true
+				register(op, tableName)
 			}
-			if err := erows.Err(); err != nil {
-				erows.Close()
-				return sum, err
-			}
-			erows.Close()
+			return rows.Err()
 		}
-	}
-	// Never split a (table, record_key) group across the LIMIT boundary:
-	// coalescing must see the newest snapshot of that key, otherwise a stale
-	// sibling left in the outbox would later overwrite merged remote fields
-	// (Claude 17:14 #2).
-	if boundaryTable != "" {
-		erows, xerr := e.DB.Query(`SELECT o.op_id, o.table_name, o.record_key, o.op, o.base_version, o.payload_json, o.txn_id
- FROM _aipmc_sync_outbox o
- WHERE o.table_name=? AND o.record_key=?
-   AND NOT EXISTS (SELECT 1 FROM _aipmc_sync_conflicts c WHERE c.table_name=o.table_name AND c.record_key=o.record_key)
- ORDER BY o.rowid`, boundaryTable, boundaryKey)
-		if xerr != nil {
-			return sum, xerr
+		for {
+			progress := false
+			for txn := range txns {
+				if expandedTxn[txn] {
+					continue
+				}
+				expandedTxn[txn] = true
+				progress = true
+				erows, xerr := e.DB.Query(`SELECT o.rowid, o.op_id, o.table_name, o.record_key, o.op, o.base_version, o.payload_json, o.txn_id
+ FROM _aipmc_sync_outbox o WHERE `+pushFilterSQL+` AND o.txn_id=? ORDER BY o.rowid`, txn)
+				if xerr != nil {
+					return sum, xerr
+				}
+				if err := scanExpanded(erows); err != nil {
+					return sum, err
+				}
+			}
+			for gk, kp := range keys {
+				if expandedKey[gk] {
+					continue
+				}
+				expandedKey[gk] = true
+				progress = true
+				erows, xerr := e.DB.Query(`SELECT o.rowid, o.op_id, o.table_name, o.record_key, o.op, o.base_version, o.payload_json, o.txn_id
+ FROM _aipmc_sync_outbox o WHERE `+pushFilterSQL+` AND o.table_name=? AND o.record_key=? ORDER BY o.rowid`, kp.table, kp.key)
+				if xerr != nil {
+					return sum, xerr
+				}
+				if err := scanExpanded(erows); err != nil {
+					return sum, err
+				}
+			}
+			if !progress {
+				break
+			}
 		}
-		for erows.Next() {
-			var op Op
-			var tableName string
-			var payload sql.NullString
-			if err := erows.Scan(&op.OpID, &tableName, &op.Key, &op.Op, &op.BaseVersion, &payload, &op.TxnID); err != nil {
-				erows.Close()
-				return sum, err
-			}
-			if seen[op.OpID] {
-				continue
-			}
-			spec, ok := specFor(tableName)
-			if !ok {
-				continue
-			}
-			op.Table = tableName
-			if payload.Valid {
-				v := payload.String
-				op.Payload = &v
-			}
-			raw = append(raw, pendingOp{op: op, spec: spec})
-			seen[op.OpID] = true
-		}
-		if err := erows.Err(); err != nil {
-			erows.Close()
-			return sum, err
-		}
-		erows.Close()
+		sort.Slice(raw, func(i, j int) bool { return raw[i].rowid < raw[j].rowid })
 	}
 
 	// Coalesce multiple pending ops for the same (table, record_key) into a
@@ -424,6 +447,7 @@ func (e *Engine) PushOnce(ctx context.Context, limit int) (pushSummary, error) {
 	if len(pending) == 0 {
 		return sum, nil
 	}
+	pending = trimPendingToPushLimits(pending)
 	ops := make([]Op, len(pending))
 	for i, p := range pending {
 		ops[i] = p.op
@@ -481,6 +505,82 @@ func (e *Engine) PushOnce(ctx context.Context, limit int) (pushSummary, error) {
 				return sum, err
 			}
 		case "conflict":
+			// A newer pending row for this key may have been appended while the
+			// HTTP push was in flight (concurrent local write). Collapse the
+			// key's pending rows to the newest snapshot so the merge/conflict
+			// below never works from a stale payload and no stale sibling is
+			// left to overwrite remote fields on the next push.
+			crows, cerr := tx.Query(`SELECT o.rowid, o.op_id, o.table_name, o.record_key, o.op, o.base_version, o.payload_json, o.txn_id
+ FROM _aipmc_sync_outbox o WHERE o.table_name=? AND o.record_key=? ORDER BY o.rowid`, p.op.Table, p.op.Key)
+			if cerr != nil {
+				return sum, cerr
+			}
+			var newest Op
+			haveNewest := false
+			for crows.Next() {
+				var op Op
+				var tableName string
+				var payload sql.NullString
+				var rowid int64
+				if err := crows.Scan(&rowid, &op.OpID, &tableName, &op.Key, &op.Op, &op.BaseVersion, &payload, &op.TxnID); err != nil {
+					crows.Close()
+					return sum, err
+				}
+				op.Table = tableName
+				if payload.Valid {
+					v := payload.String
+					op.Payload = &v
+				}
+				newest = op
+				haveNewest = true
+			}
+			if err := crows.Err(); err != nil {
+				crows.Close()
+				return sum, err
+			}
+			crows.Close()
+			if haveNewest && newest.OpID != p.op.OpID {
+				if _, err := tx.Exec("DELETE FROM _aipmc_sync_outbox WHERE table_name=? AND record_key=? AND op_id<>?",
+					p.op.Table, p.op.Key, newest.OpID); err != nil {
+					return sum, err
+				}
+				if p.op.BaseVersion < newest.BaseVersion {
+					newest.BaseVersion = p.op.BaseVersion
+				}
+				p.op = newest
+				p.opIDs = []string{newest.OpID}
+			}
+			if r.Version == 0 {
+				// The server has no revision for this key (cur == 0): the local
+				// revision (e.g. a pre-upgrade seed of a row that was never part
+				// of the server baseline) is ahead of the server. An update with
+				// base 0 is accepted by the server (cur == 0), and a delete has
+				// nothing to remove server-side — converge instead of dead-ending
+				// in an unresolvable version-0 conflict.
+				if p.op.Op == "delete" {
+					if _, err := tx.Exec("DELETE FROM _aipmc_sync_outbox WHERE table_name=? AND record_key=?", p.op.Table, p.op.Key); err != nil {
+						return sum, err
+					}
+					if _, err := tx.Exec("DELETE FROM _aipmc_sync_revisions WHERE table_name=? AND record_key=?", p.op.Table, p.op.Key); err != nil {
+						return sum, err
+					}
+					sum.Merged++
+					break
+				}
+				if _, err := tx.Exec("UPDATE _aipmc_sync_outbox SET base_version=0 WHERE table_name=? AND record_key=?", p.op.Table, p.op.Key); err != nil {
+					return sum, err
+				}
+				var vbase *string
+				if p.spec.capture == "full" {
+					vbase = p.op.Payload
+				}
+				if _, err := tx.Exec(`INSERT INTO _aipmc_sync_revisions (table_name, record_key, version, deleted, base_json) VALUES (?, ?, 0, 0, ?)
+ ON CONFLICT(table_name, record_key) DO UPDATE SET version=0, deleted=0, base_json=excluded.base_json`, p.op.Table, p.op.Key, vbase); err != nil {
+					return sum, err
+				}
+				sum.Merged++
+				break
+			}
 			// Two devices may independently create the same semantic row
 			// (notably commit_tasks): the server still reports a base-version
 			// conflict even though both snapshots are identical. Converge
@@ -541,6 +641,21 @@ func (e *Engine) PushOnce(ctx context.Context, limit int) (pushSummary, error) {
 		case "blocked":
 			sum.Blocked++
 		default:
+			// A commit_tasks op rejected because its parent commit does not
+			// exist on the server (e.g. a pre-upgrade local-only commit seeded
+			// at baseline_seq, or ordering across groups): queue the parent
+			// commit insert ahead of the relation and retry instead of
+			// poisoning the relation forever.
+			if p.spec.name == "commit_tasks" && strings.Contains(r.Error, "does not exist on server") {
+				healed, herr := e.healMissingCommitParent(tx, p)
+				if herr != nil {
+					return sum, herr
+				}
+				if healed {
+					sum.Merged++
+					break
+				}
+			}
 			sum.Errors++
 			// Poison op: pause the key so it does not spin on every push.
 			id := "err-" + p.op.OpID
@@ -558,6 +673,75 @@ func (e *Engine) PushOnce(ctx context.Context, limit int) (pushSummary, error) {
 		return sum, err
 	}
 	return sum, nil
+}
+
+// healMissingCommitParent reacts to a commit_tasks push rejected because the
+// parent commit does not exist on the server. It re-queues the parent commit
+// insert (base 0) ahead of the relation op (rowid order) and rebases the
+// relation to base 0, so the next push carries commit then relation.
+func (e *Engine) healMissingCommitParent(tx *sql.Tx, p pendingOp) (bool, error) {
+	cid := keyComponent(p.op.Key, 0)
+	if cid == "" || p.op.Payload == nil {
+		return false, nil
+	}
+	var fullHash string
+	if err := tx.QueryRow(`SELECT commit_hash FROM commits WHERE id=?`, cid).Scan(&fullHash); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		return false, err
+	}
+	if len(fullHash) != 40 && len(fullHash) != 64 {
+		return false, nil
+	}
+	for i := 0; i < len(fullHash); i++ {
+		c := fullHash[i]
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false, nil
+		}
+	}
+	cKeyBytes, err := json.Marshal([]string{cid})
+	if err != nil {
+		return false, nil
+	}
+	cKey := string(cKeyBytes)
+	// Drop all pending rows for the relation; re-insert it after the commit op.
+	if _, err := tx.Exec("DELETE FROM _aipmc_sync_outbox WHERE table_name=? AND record_key=?", "commit_tasks", p.op.Key); err != nil {
+		return false, err
+	}
+	var pend int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM _aipmc_sync_outbox WHERE table_name='commits' AND record_key=?`, cKey).Scan(&pend); err != nil {
+		return false, err
+	}
+	if pend == 0 {
+		cols, err := tableColumns(tx, "commits")
+		if err != nil {
+			return false, err
+		}
+		var payload sql.NullString
+		if err := tx.QueryRow("SELECT "+jsonObjectSQL(cols)+" FROM commits WHERE id=?", cid).Scan(&payload); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return false, nil
+			}
+			return false, err
+		}
+		if !payload.Valid {
+			return false, nil
+		}
+		if _, err := tx.Exec(`INSERT INTO _aipmc_sync_outbox (op_id, table_name, record_key, op, base_version, payload_json, txn_id, created_at) VALUES (?, 'commits', ?, 'insert', 0, ?, '', ?)`,
+			NewID("op"), cKey, payload.String, u.NowISO()); err != nil {
+			return false, err
+		}
+	}
+	relOp := p.op.Op
+	if relOp == "" || relOp == "delete" {
+		relOp = "update"
+	}
+	if _, err := tx.Exec(`INSERT INTO _aipmc_sync_outbox (op_id, table_name, record_key, op, base_version, payload_json, txn_id, created_at) VALUES (?, 'commit_tasks', ?, ?, 0, ?, '', ?)`,
+		NewID("op"), p.op.Key, relOp, *p.op.Payload, u.NowISO()); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // tryField3Merge attempts an automatic column-level three-way merge for a
@@ -597,26 +781,23 @@ func (e *Engine) tryField3Merge(tx *sql.Tx, spec tableSpec, op Op, r OpResult, o
 	if err != nil {
 		return false, nil, err
 	}
-	if len(conflicts) == 0 {
-		// Re-check lightweight business constraints on the merged row; any
-		// violation becomes a field conflict for explicit resolution.
-		if mergedMap, perr := parseJSONObject(merged); perr == nil {
+	if mergedMap, perr := parseJSONObject(merged); perr == nil {
+		if len(conflicts) == 0 {
+			// Re-check lightweight business constraints on the merged row; any
+			// violation becomes a field conflict for explicit resolution.
 			conflicts = validateMergedRow(spec.name, mergedMap)
-			// Cross-device done-gate recheck (task-111925): a merge that turns
-			// a non-done local task into done must be backed by a verified
-			// syncable commit in the local DB; otherwise fall back to a manual
-			// status conflict instead of silently accepting done.
-			if len(conflicts) == 0 && spec.name == "tasks" &&
-				asString(mergedMap["status"]) == "done" && asString(localMap["status"]) != "done" {
-				ok, gerr := taskHasVerifiedCommitTx(tx, asString(mergedMap["id"]))
-				if gerr != nil {
-					return false, nil, gerr
-				}
-				if !ok {
-					conflicts = []string{"status"}
-				}
-			}
 		}
+		// Cross-device done-gate recheck (task-111925): a merge that turns a
+		// non-done local task into done must be backed by a verified syncable
+		// commit in the local DB; otherwise surface status as a synthetic
+		// conflict — even when other fields already conflict, so a later
+		// field_select cannot silently land done.
+		gate, gerr := doneGateConflict(tx, spec.name, localMap, mergedMap)
+		if gerr != nil {
+			return false, nil, gerr
+		}
+		conflicts = appendUniqueStrings(conflicts, gate...)
+		sort.Strings(conflicts)
 	}
 	if len(conflicts) > 0 {
 		return false, conflicts, nil
@@ -958,4 +1139,138 @@ func boolInt(b bool) int {
 		return 1
 	}
 	return 0
+}
+
+func opWireBytes(op Op) int {
+	n := len(op.Table) + len(op.Key) + len(op.OpID) + len(op.TxnID) + 128
+	if op.Payload != nil {
+		n += len(*op.Payload)
+	}
+	return n
+}
+
+// splitOversizedTxnGroups keeps any single transaction group within the
+// server's per-request caps (1000 ops / 8 MiB body). Larger groups are split
+// into ordered sub-groups (<txn>~1, <txn>~2, ...) that can each be pushed
+// atomically; otherwise the whole group gets a permanent HTTP 413 and the
+// outbox stalls forever (e.g. BatchCreateCommits with >=501 commits creates
+// >1000 ops under one txn_id).
+func (e *Engine) splitOversizedTxnGroups() error {
+	rows, err := e.DB.Query(`SELECT op_id, table_name, record_key, payload_json, txn_id
+ FROM _aipmc_sync_outbox WHERE txn_id<>'' ORDER BY rowid`)
+	if err != nil {
+		return err
+	}
+	type row struct {
+		opID, table, key string
+		payload          sql.NullString
+	}
+	groups := map[string][]row{}
+	var order []string
+	for rows.Next() {
+		var r row
+		var txn string
+		if err := rows.Scan(&r.opID, &r.table, &r.key, &r.payload, &txn); err != nil {
+			rows.Close()
+			return err
+		}
+		if _, ok := groups[txn]; !ok {
+			order = append(order, txn)
+		}
+		groups[txn] = append(groups[txn], r)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	tx, err := e.DB.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	changed := false
+	for _, txn := range order {
+		rs := groups[txn]
+		total := 0
+		for _, r := range rs {
+			total += len(r.table) + len(r.key) + len(r.payload.String) + 96
+		}
+		if len(rs) <= pushTxnChunkOps && total <= pushTxnChunkBytes {
+			continue
+		}
+		chunk := 0
+		count, bytes := 0, 0
+		for _, r := range rs {
+			rb := len(r.table) + len(r.key) + len(r.payload.String) + 96
+			if count > 0 && (count >= pushTxnChunkOps || bytes+rb > pushTxnChunkBytes) {
+				chunk++
+				count, bytes = 0, 0
+			}
+			if chunk > 0 {
+				newTxn := fmt.Sprintf("%s~%d", txn, chunk)
+				if _, err := tx.Exec("UPDATE _aipmc_sync_outbox SET txn_id=? WHERE op_id=?", newTxn, r.opID); err != nil {
+					return err
+				}
+				changed = true
+			}
+			count++
+			bytes += rb
+		}
+	}
+	if !changed {
+		return nil
+	}
+	return tx.Commit()
+}
+
+// trimPendingToPushLimits keeps a single push request under the server's
+// op/body caps by taking a prefix of whole transaction groups (groups have
+// already been capped by splitOversizedTxnGroups; this handles the case where
+// expanding several keys/txns in one page pushes the batch over the limit).
+func trimPendingToPushLimits(pending []pendingOp) []pendingOp {
+	if len(pending) <= pushMaxOps {
+		total := 0
+		for _, p := range pending {
+			total += opWireBytes(p.op)
+		}
+		if total <= pushMaxBodyBytes {
+			return pending
+		}
+	}
+	type unit struct{ idxs []int }
+	var units []unit
+	unitIdx := map[string]int{}
+	for i, p := range pending {
+		if p.op.TxnID == "" {
+			units = append(units, unit{idxs: []int{i}})
+			continue
+		}
+		if k, ok := unitIdx[p.op.TxnID]; ok {
+			units[k].idxs = append(units[k].idxs, i)
+			continue
+		}
+		unitIdx[p.op.TxnID] = len(units)
+		units = append(units, unit{idxs: []int{i}})
+	}
+	out := make([]pendingOp, 0, len(pending))
+	ops, bytes := 0, 0
+	for _, u := range units {
+		ub := 0
+		for _, i := range u.idxs {
+			ub += opWireBytes(pending[i].op)
+		}
+		if ops+len(u.idxs) > pushMaxOps || bytes+ub > pushMaxBodyBytes {
+			break
+		}
+		for _, i := range u.idxs {
+			out = append(out, pending[i])
+		}
+		ops += len(u.idxs)
+		bytes += ub
+	}
+	if len(out) == 0 {
+		return pending[:1] // safety valve; cannot happen after txn splitting
+	}
+	return out
 }

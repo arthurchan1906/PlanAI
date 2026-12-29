@@ -281,6 +281,7 @@ type ConfirmError struct {
 	Baseline      map[string]int
 	LocalTotal    int
 	BaselineTotal int
+	Rebind        bool // true when the existing local DB would be preserved/replayed, not discarded
 }
 
 func (e *ConfirmError) Error() string {
@@ -381,6 +382,10 @@ func Bind(ctx context.Context, opts BindOptions) (BindResult, error) {
 	res.BaselineCounts = baseCounts
 	res.BaselineTotal = baseTotal
 
+	cfg, err := LoadConfig(opts.ProjectRoot)
+	if err != nil {
+		return res, err
+	}
 	// Count local data (if the DB exists).
 	var localCounts map[string]int
 	localTotal := 0
@@ -410,21 +415,16 @@ func Bind(ctx context.Context, opts BindOptions) (BindResult, error) {
 	res.LocalCounts = localCounts
 	res.LocalTotal = localTotal
 	res.LocalHadData = localTotal > 0
+	rebind := isRebindScenario(cfg, st, opts.ProjectID, opts.ServerURL, statErr == nil)
 	if res.LocalHadData && !opts.AllowDiscard {
-		return res, &ConfirmError{Local: localCounts, Baseline: baseCounts, LocalTotal: localTotal, BaselineTotal: baseTotal}
+		return res, &ConfirmError{Local: localCounts, Baseline: baseCounts, LocalTotal: localTotal, BaselineTotal: baseTotal, Rebind: rebind}
 	}
 	res.BaselineSeq = st.BaselineSeq
 	res.BaselineEpoch = st.BaselineEpoch
-
-	cfg, err := LoadConfig(opts.ProjectRoot)
-	if err != nil {
-		return res, err
-	}
-	rebind := isRebindScenario(cfg, st, opts.ProjectID, opts.ServerURL, statErr == nil)
 	if rebind && !opts.HardDiscard {
 		// Make sure the old DB is at the current schema before archiving so
 		// the ATTACH-based preservation sees identical tables/columns.
-		olddb, oerr := pmdb.OpenProject(opts.ProjectRoot)
+		olddb, oerr := pmdb.OpenPath(opts.DBPath)
 		if oerr != nil {
 			return res, fmt.Errorf("upgrade old db before rebind: %w", oerr)
 		}
@@ -529,7 +529,7 @@ func Bind(ctx context.Context, opts BindOptions) (BindResult, error) {
 	// The installed baseline may be an older schema and its local revisions
 	// may predate newly registered tables (commits/commit_tasks). Upgrade and
 	// rebuild local revisions from the final rows at the server baseline seq.
-	updb, err := pmdb.OpenProject(opts.ProjectRoot)
+	updb, err := pmdb.OpenPath(opts.DBPath)
 	if err != nil {
 		return res, err
 	}

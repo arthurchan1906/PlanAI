@@ -118,3 +118,36 @@ func touchedTaskIDs(q syncQueryer, table, key string) ([]string, error) {
 	}
 	return nil, nil
 }
+
+// doneGateConflict reports the synthetic "status" conflict when a field3 merge
+// turns a non-done local task into done without a verified syncable commit in
+// the local DB. Shared by push auto-merge, conflict field_select and rebind
+// replay so all merge paths enforce the same cross-device done-gate rule.
+func doneGateConflict(tx *sql.Tx, table string, localMap, mergedMap map[string]any) ([]string, error) {
+	if table != "tasks" || asString(mergedMap["status"]) != "done" || asString(localMap["status"]) == "done" {
+		return nil, nil
+	}
+	ok, err := taskHasVerifiedCommitTx(tx, asString(mergedMap["id"]))
+	if err != nil {
+		return nil, err
+	}
+	if ok {
+		return nil, nil
+	}
+	return []string{"status"}, nil
+}
+
+// appendUniqueStrings appends extra entries not already present in list.
+func appendUniqueStrings(list []string, extra ...string) []string {
+	seen := make(map[string]bool, len(list))
+	for _, s := range list {
+		seen[s] = true
+	}
+	for _, s := range extra {
+		if s != "" && !seen[s] {
+			list = append(list, s)
+			seen[s] = true
+		}
+	}
+	return list
+}

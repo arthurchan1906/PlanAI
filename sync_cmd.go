@@ -17,7 +17,7 @@ import (
 // syncCommand handles the M2a minimal command set: status | enable | disable | bind.
 func syncCommand(args []string) int {
 	if len(args) == 0 {
-		fmt.Println("Usage: aipmc sync status | enable [--server URL --yes] | disable | bind --project-id ID [--yes] | conflicts | resolve <id> --keep-local|--accept-remote|--discard-local")
+		fmt.Println("Usage: aipmc sync status | enable [--server URL --yes] | disable | bind [--project-id ID] [--yes] [--discard-local] | conflicts | resolve <id> --keep-local|--accept-remote|--discard-local|--select field=local|remote,...")
 		return 1
 	}
 	dbPath, err := pmdb.FindPath()
@@ -150,7 +150,7 @@ func syncCommand(args []string) int {
 		fs := flag.NewFlagSet("sync bind", flag.ContinueOnError)
 		serverURL := fs.String("server", os.Getenv("AIPMC_SYNC_SERVER"), "aipmc-server base URL")
 		token := fs.String("token", os.Getenv("AIPMC_SYNC_TOKEN"), "bearer token (or AIPMC_SYNC_TOKEN)")
-		projectID := fs.String("project-id", "", "master project id (required)")
+		projectID := fs.String("project-id", "", "master project id (default: local .pmai/sync.json project_id)")
 		deviceID := fs.String("device-id", "", "device id (default: ~/.aipmc/device_id)")
 		yes := fs.Bool("yes", false, "confirm archiving the existing local database and installing the remote baseline")
 		discardLocal := fs.Bool("discard-local", false, "hard-delete the existing local database instead of archiving")
@@ -179,7 +179,11 @@ func syncCommand(args []string) int {
 		if err != nil {
 			var ce *syncpkg.ConfirmError
 			if errors.As(err, &ce) {
-				fmt.Println("Local database has data that will be discarded:")
+				if ce.Rebind {
+					fmt.Println("Local database will be archived and its local-only data + pending changes preserved/replayed onto the new baseline:")
+				} else {
+					fmt.Println("Local database has data that will be discarded:")
+				}
 				fmt.Printf("  local:    %d rows (tasks=%d discussion_log=%d commits=%d links=%d)\n",
 					ce.LocalTotal, ce.Local["tasks"], ce.Local["discussion_log"], ce.Local["commits"], ce.Local["links"])
 				fmt.Printf("  baseline: %d rows (tasks=%d discussion_log=%d commits=%d links=%d)\n",

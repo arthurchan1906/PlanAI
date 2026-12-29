@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 )
 
@@ -91,6 +92,13 @@ func ResolveConflict(db *sql.DB, conflictID, resolution string) error {
 	remoteVersion := c.RemoteVersion
 	remotePayload := c.RemoteJSON
 	remoteDeleted := false
+	// capture=full tables store payload_json only for live rows: a conflict at
+	// a positive version with no payload means the row was deleted on the
+	// server (current_payload=nil / reason=payload_unavailable). Without this,
+	// accept_remote on an update-vs-remote-delete conflict failed forever.
+	if remotePayload == nil && remoteVersion > 0 {
+		remoteDeleted = true
+	}
 	if known && c.Key != "" {
 		var seq sql.NullInt64
 		var payload sql.NullString
@@ -99,7 +107,7 @@ func ResolveConflict(db *sql.DB, conflictID, resolution string) error {
 			c.Table, c.Key).Scan(&seq, &payload, &deleted)
 		switch {
 		case err == nil:
-			if seq.Valid && seq.Int64 > remoteVersion {
+			if seq.Valid && (seq.Int64 > remoteVersion || (seq.Int64 == remoteVersion && deleted == 1)) {
 				remoteVersion = seq.Int64
 				remoteDeleted = deleted == 1
 				if remoteDeleted {
@@ -183,11 +191,20 @@ func ResolveConflict(db *sql.DB, conflictID, resolution string) error {
 		if remoteVersion <= 0 {
 			return fmt.Errorf("conflict %s has no remote version; cannot apply remote", c.ID)
 		}
+		// Suppress capture while applying the remote value (all other apply
+		// paths do this too): without remote=1, applying commit_tasks triggers
+		// recomputeCommitTaskMirror's UPDATE commits, which would leak a
+		// spurious commits outbox op under a different key.
+		if _, err := tx.Exec("UPDATE _aipmc_sync_state SET remote=1 WHERE id=1"); err != nil {
+			return err
+		}
 		if remoteDeleted {
 			if !spec.allowDelete {
 				return fmt.Errorf("remote delete is not supported for %s", c.Table)
 			}
-			if _, err := tx.Exec("DELETE FROM "+quoteIdent(spec.name)+" WHERE "+keySQL(spec)+" = ?", c.Key); err != nil {
+			// Route through applyChange so commit_tasks deletes recompute the
+			// legacy commits.task_id mirror too.
+			if err := applyChange(tx, spec, Change{Table: c.Table, Key: c.Key, Op: "delete"}); err != nil {
 				return err
 			}
 		} else {
@@ -197,6 +214,9 @@ func ResolveConflict(db *sql.DB, conflictID, resolution string) error {
 			if err := applyChange(tx, spec, Change{Table: c.Table, Key: c.Key, Op: "update", Payload: remotePayload, Seq: remoteVersion}); err != nil {
 				return err
 			}
+		}
+		if _, err := tx.Exec("UPDATE _aipmc_sync_state SET remote=0 WHERE id=1"); err != nil {
+			return err
 		}
 		var base *string
 		if spec.capture == "full" && !remoteDeleted {
@@ -220,8 +240,15 @@ func ResolveConflict(db *sql.DB, conflictID, resolution string) error {
 		if !strings.HasPrefix(c.ID, "err-") {
 			return fmt.Errorf("conflict %s is a merge conflict; use keep_local or accept_remote", c.ID)
 		}
+		// A poison result pauses the whole coalesced key; drop every pending
+		// outbox row for that key (not just the latest op_id), otherwise older
+		// coalesced siblings re-push and immediately become a new err- conflict.
 		if c.OpID != "" {
-			if _, err := tx.Exec("DELETE FROM _aipmc_sync_outbox WHERE op_id=?", c.OpID); err != nil {
+			if c.Table != "" && c.Key != "" {
+				if _, err := tx.Exec("DELETE FROM _aipmc_sync_outbox WHERE table_name=? AND record_key=?", c.Table, c.Key); err != nil {
+					return err
+				}
+			} else if _, err := tx.Exec("DELETE FROM _aipmc_sync_outbox WHERE op_id=?", c.OpID); err != nil {
 				return err
 			}
 		}
@@ -300,12 +327,22 @@ func ResolveConflictSelect(db *sql.DB, conflictID string, choices map[string]str
 	if err != nil {
 		return err
 	}
-	if len(conflicts) == 0 {
-		return fmt.Errorf("conflict %s has no conflicting fields to select", c.ID)
-	}
 	mergedMap, err := parseJSONObject(mergedJSON)
 	if err != nil {
 		return err
+	}
+	// The done-gate fallback in tryField3Merge stores "status" as a synthetic
+	// conflict even though the pure merge has no conflicting column. Recompute
+	// it here so --select must make an explicit local/remote choice for status
+	// (and cannot silently land done through another field's selection).
+	if gate, gerr := doneGateConflict(tx, c.Table, localMap, mergedMap); gerr != nil {
+		return gerr
+	} else if len(gate) > 0 {
+		conflicts = appendUniqueStrings(conflicts, gate...)
+		sort.Strings(conflicts)
+	}
+	if len(conflicts) == 0 {
+		return fmt.Errorf("conflict %s has no conflicting fields to select", c.ID)
 	}
 	conflictSet := map[string]bool{}
 	for _, f := range conflicts {
