@@ -1467,92 +1467,83 @@ END`,
   ON CONFLICT(table_name, record_key) DO NOTHING`, baseSeq); err != nil {
 		return fmt.Errorf("sync commit_tasks baseline revisions: %w", err)
 	}
-	// v14 (R5): seed decisions/bugs baselines for existing synced databases.
-	if _, err := tx.Exec(`INSERT INTO _aipmc_sync_revisions (table_name, record_key, version, deleted, base_json)
-  SELECT 'decisions', json_array(id), ?, 0,
-         json_object('id', id, 'title', title, 'date', date, 'status', status, 'background', background,
-           'decision_text', decision_text, 'impact_json', impact_json, 'alternatives_json', alternatives_json,
-           'related_tasks_json', related_tasks_json, 'updates_canon', updates_canon)
-  FROM decisions
-  WHERE COALESCE((SELECT cursor FROM _aipmc_sync_state WHERE id=1), 0) > 0
-    AND NOT EXISTS (SELECT 1 FROM _aipmc_sync_revisions r
-      WHERE r.table_name='decisions' AND r.record_key=json_array(decisions.id))
-  ON CONFLICT(table_name, record_key) DO NOTHING`, baseSeq); err != nil {
-		return fmt.Errorf("sync decisions baseline revisions: %w", err)
+	// Before v14 these tables were private and absent from filtered
+	// baselines. Never invent a remote version for an unconfirmed row.
+	// Downloaded baselines have capture disabled and are seeded by InitLocal.
+	var version int
+	if err := tx.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
+		return err
 	}
-	if _, err := tx.Exec(`INSERT INTO _aipmc_sync_revisions (table_name, record_key, version, deleted, base_json)
-  SELECT 'bugs', json_array(id), ?, 0,
-         json_object('id', id, 'title', title, 'description', description, 'severity', severity,
-           'status', status, 'commit_id', commit_id, 'task_id', task_id, 'error', error, 'files', files,
-           'root_cause', root_cause, 'fix', fix, 'tags', tags, 'created_at', created_at, 'updated_at', updated_at)
-  FROM bugs
-  WHERE COALESCE((SELECT cursor FROM _aipmc_sync_state WHERE id=1), 0) > 0
-    AND NOT EXISTS (SELECT 1 FROM _aipmc_sync_revisions r
-      WHERE r.table_name='bugs' AND r.record_key=json_array(bugs.id))
-  ON CONFLICT(table_name, record_key) DO NOTHING`, baseSeq); err != nil {
-		return fmt.Errorf("sync bugs baseline revisions: %w", err)
-	}
-	if _, err := tx.Exec(`INSERT INTO _aipmc_sync_revisions (table_name, record_key, version, deleted, base_json)
-  SELECT 'visions', json_array(id), ?, 0,
-         json_object('id', id, 'title', title, 'summary', summary, 'status', status, 'horizon', horizon, 'created_at', created_at, 'updated_at', updated_at)
-  FROM visions
-  WHERE COALESCE((SELECT cursor FROM _aipmc_sync_state WHERE id=1), 0) > 0
-    AND NOT EXISTS (SELECT 1 FROM _aipmc_sync_revisions r
-      WHERE r.table_name='visions' AND r.record_key=json_array(visions.id))
-  ON CONFLICT(table_name, record_key) DO NOTHING`, baseSeq); err != nil {
-		return fmt.Errorf("sync visions baseline revisions: %w", err)
-	}
-	if _, err := tx.Exec(`INSERT INTO _aipmc_sync_revisions (table_name, record_key, version, deleted, base_json)
-  SELECT 'roadmap', json_array(id), ?, 0,
-         json_object('id', id, 'vision_id', vision_id, 'title', title, 'target_date', target_date, 'status', status, 'priority', priority, 'created_at', created_at, 'updated_at', updated_at)
-  FROM roadmap
-  WHERE COALESCE((SELECT cursor FROM _aipmc_sync_state WHERE id=1), 0) > 0
-    AND NOT EXISTS (SELECT 1 FROM _aipmc_sync_revisions r
-      WHERE r.table_name='roadmap' AND r.record_key=json_array(roadmap.id))
-  ON CONFLICT(table_name, record_key) DO NOTHING`, baseSeq); err != nil {
-		return fmt.Errorf("sync roadmap baseline revisions: %w", err)
-	}
-	if _, err := tx.Exec(`INSERT INTO _aipmc_sync_revisions (table_name, record_key, version, deleted, base_json)
-  SELECT 'plans', json_array(id), ?, 0,
-         json_object('id', id, 'roadmap_id', roadmap_id, 'vision_id', vision_id, 'title', title, 'goal', goal, 'status', status, 'priority', priority, 'scope_json', scope_json, 'risks_json', risks_json, 'assumptions_json', assumptions_json, 'task_ids_json', task_ids_json, 'source', source, 'created_at', created_at, 'updated_at', updated_at)
-  FROM plans
-  WHERE COALESCE((SELECT cursor FROM _aipmc_sync_state WHERE id=1), 0) > 0
-    AND NOT EXISTS (SELECT 1 FROM _aipmc_sync_revisions r
-      WHERE r.table_name='plans' AND r.record_key=json_array(plans.id))
-  ON CONFLICT(table_name, record_key) DO NOTHING`, baseSeq); err != nil {
-		return fmt.Errorf("sync plans baseline revisions: %w", err)
-	}
-	if _, err := tx.Exec(`INSERT INTO _aipmc_sync_revisions (table_name, record_key, version, deleted, base_json)
-  SELECT 'principles', json_array(id), ?, 0,
-         json_object('id', id, 'title', title, 'summary', summary, 'kind', kind, 'status', status, 'created_at', created_at, 'updated_at', updated_at)
-  FROM principles
-  WHERE COALESCE((SELECT cursor FROM _aipmc_sync_state WHERE id=1), 0) > 0
-    AND NOT EXISTS (SELECT 1 FROM _aipmc_sync_revisions r
-      WHERE r.table_name='principles' AND r.record_key=json_array(principles.id))
-  ON CONFLICT(table_name, record_key) DO NOTHING`, baseSeq); err != nil {
-		return fmt.Errorf("sync principles baseline revisions: %w", err)
-	}
-	if _, err := tx.Exec(`INSERT INTO _aipmc_sync_revisions (table_name, record_key, version, deleted, base_json)
-  SELECT 'ideas', json_array(id), ?, 0,
-         json_object('id', id, 'title', title, 'summary', summary, 'impact', impact, 'source', source, 'status', status, 'canon_conflict', canon_conflict, 'current_summary', current_summary, 'main_question', main_question, 'recommended_next_action', recommended_next_action, 'updated_at', updated_at, 'created_at', created_at)
-  FROM ideas
-  WHERE COALESCE((SELECT cursor FROM _aipmc_sync_state WHERE id=1), 0) > 0
-    AND NOT EXISTS (SELECT 1 FROM _aipmc_sync_revisions r
-      WHERE r.table_name='ideas' AND r.record_key=json_array(ideas.id))
-  ON CONFLICT(table_name, record_key) DO NOTHING`, baseSeq); err != nil {
-		return fmt.Errorf("sync ideas baseline revisions: %w", err)
-	}
-	if _, err := tx.Exec(`INSERT INTO _aipmc_sync_revisions (table_name, record_key, version, deleted, base_json)
-  SELECT 'verification_log', json_array(id), ?, 0,
-         json_object('id', id, 'scene', scene, 'device', device, 'ksn', ksn, 'result', result, 'detail', detail, 'session_id', session_id, 'project', project, 'task_id', task_id, 'created_at', created_at, 'updated_at', updated_at)
-  FROM verification_log
-  WHERE COALESCE((SELECT cursor FROM _aipmc_sync_state WHERE id=1), 0) > 0
-    AND NOT EXISTS (SELECT 1 FROM _aipmc_sync_revisions r
-      WHERE r.table_name='verification_log' AND r.record_key=json_array(verification_log.id))
-  ON CONFLICT(table_name, record_key) DO NOTHING`, baseSeq); err != nil {
-		return fmt.Errorf("sync verification_log baseline revisions: %w", err)
+	if version < 14 {
+		if err := enqueueV14History(tx); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
+}
+
+// ResumeSyncCapture reactivates a verified existing binding without
+// resetting its cursor, revisions, conflicts or pending operations. Rows
+// created while capture was off have no revision, including pre-v14 history.
+func ResumeSyncCapture(d *sql.DB, cursor int64) error {
+	tx, err := d.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	res, err := tx.Exec("UPDATE _aipmc_sync_state SET enabled=1 WHERE id=1 AND cursor=? AND cursor>0 AND remote=0", cursor)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return errors.New("sync state changed during resume")
+	}
+	if err := enqueueV14History(tx); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// enqueueV14History uses base zero so a pre-existing server row follows
+// normal conflict handling. Keep retries safe if migration stops before
+// user_version is written. Only identifiers from this fixed list enter SQL.
+func enqueueV14History(tx *sql.Tx) error {
+	var active bool
+	if err := tx.QueryRow("SELECT enabled=1 AND cursor>0 FROM _aipmc_sync_state WHERE id=1").Scan(&active); err != nil {
+		return err
+	}
+	if !active {
+		return nil
+	}
+	for _, spec := range []struct{ table, payload string }{
+		{"decisions", `json_object('id', id, 'title', title, 'date', date, 'status', status, 'background', background,
+           'decision_text', decision_text, 'impact_json', impact_json, 'alternatives_json', alternatives_json,
+           'related_tasks_json', related_tasks_json, 'updates_canon', updates_canon)`},
+		{"bugs", `json_object('id', id, 'title', title, 'description', description, 'severity', severity,
+           'status', status, 'commit_id', commit_id, 'task_id', task_id, 'error', error, 'files', files,
+           'root_cause', root_cause, 'fix', fix, 'tags', tags, 'created_at', created_at, 'updated_at', updated_at)`},
+		{"visions", `json_object('id', id, 'title', title, 'summary', summary, 'status', status, 'horizon', horizon, 'created_at', created_at, 'updated_at', updated_at)`},
+		{"roadmap", `json_object('id', id, 'vision_id', vision_id, 'title', title, 'target_date', target_date, 'status', status, 'priority', priority, 'created_at', created_at, 'updated_at', updated_at)`},
+		{"plans", `json_object('id', id, 'roadmap_id', roadmap_id, 'vision_id', vision_id, 'title', title, 'goal', goal, 'status', status, 'priority', priority, 'scope_json', scope_json, 'risks_json', risks_json, 'assumptions_json', assumptions_json, 'task_ids_json', task_ids_json, 'source', source, 'created_at', created_at, 'updated_at', updated_at)`},
+		{"principles", `json_object('id', id, 'title', title, 'summary', summary, 'kind', kind, 'status', status, 'created_at', created_at, 'updated_at', updated_at)`},
+		{"ideas", `json_object('id', id, 'title', title, 'summary', summary, 'impact', impact, 'source', source, 'status', status, 'canon_conflict', canon_conflict, 'current_summary', current_summary, 'main_question', main_question, 'recommended_next_action', recommended_next_action, 'updated_at', updated_at, 'created_at', created_at)`},
+		{"verification_log", `json_object('id', id, 'scene', scene, 'device', device, 'ksn', ksn, 'result', result, 'detail', detail, 'session_id', session_id, 'project', project, 'task_id', task_id, 'created_at', created_at, 'updated_at', updated_at)`},
+	} {
+		_, err := tx.Exec(`INSERT INTO _aipmc_sync_outbox
+            (op_id, table_name, record_key, op, base_version, payload_json, txn_id, created_at)
+            SELECT lower(hex(randomblob(16))), ?1, json_array(src.id), 'insert', 0, `+spec.payload+`, '', strftime('%Y-%m-%dT%H:%M:%SZ','now')
+            FROM `+spec.table+` AS src
+            WHERE NOT EXISTS (SELECT 1 FROM _aipmc_sync_revisions WHERE table_name=?1 AND record_key=json_array(src.id))
+              AND NOT EXISTS (SELECT 1 FROM _aipmc_sync_outbox WHERE table_name=?1 AND record_key=json_array(src.id))`, spec.table)
+		if err != nil {
+			return fmt.Errorf("queue legacy %s: %w", spec.table, err)
+		}
+	}
+	return nil
 }
 
 // CanonicalLinkID returns the deterministic links.id for a semantic record key

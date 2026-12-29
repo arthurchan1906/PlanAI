@@ -1,5 +1,3 @@
-//go:build !windows
-
 package sync
 
 import (
@@ -16,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	stdsync "sync"
@@ -48,6 +47,7 @@ func TestRealServerThreeDeviceE2E(t *testing.T) {
 	)
 	ctx := context.Background()
 	home := t.TempDir()
+	defer pmdb.ResetSharedForTest()
 	t.Setenv("HOME", home)
 	t.Setenv("AIPMC_SYNC_TOKEN", token)
 	client := NewClient(baseURL, token)
@@ -104,6 +104,7 @@ func TestRealServerThreeDeviceE2E(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer dbB.Close()
 	assertState(t, dbB, 1, true)
 	assertRow(t, dbB, "SELECT content FROM discussion_log WHERE id='d0'", "baseline")
 	if got := pmdb.LoadProjects()[rootB].ProjectID; got != projectID {
@@ -174,6 +175,7 @@ func TestRealServerThreeDeviceE2E(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer dbA.Close()
 	execT(t, dbA, `INSERT INTO discussion_log (id, session_id, role, source, content, created_at) VALUES ('d1','s1','user','claude-code','from A','2026-12-28T01:00:00Z')`)
 	execT(t, dbA, `UPDATE links SET note='n0-a' WHERE source_id='t0'`)
 	execT(t, dbA, `INSERT INTO links (id, source_type, source_id, relation, target_type, target_id, note, created_at) VALUES ('link-1','task','t1','rel','idea','i1','n1','2026-12-28T01:00:00Z')`)
@@ -330,6 +332,9 @@ func startRealServer(t *testing.T) (baseURL, dataDir string) {
 		t.Skipf("aipmc-server not found at %s: %v", serverDir, err)
 	}
 	bin := filepath.Join(t.TempDir(), "aipmc-server")
+	if runtime.GOOS == "windows" {
+		bin += ".exe"
+	}
 	build := exec.Command("go", "build", "-o", bin, ".")
 	build.Dir = serverDir
 	build.Env = append(os.Environ(), "CGO_ENABLED=0")
@@ -390,6 +395,7 @@ func TestRealLargeDBSyncDrill(t *testing.T) {
 	)
 	ctx := context.Background()
 	home := t.TempDir()
+	defer pmdb.ResetSharedForTest()
 	t.Setenv("HOME", home)
 	client := NewClient(baseURL, token)
 	workerOpts := func(db *sql.DB) WorkerOptions {
@@ -412,6 +418,7 @@ func TestRealLargeDBSyncDrill(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open drill db: %v", err)
 	}
+	defer dbA.Close()
 	var rowsA, linksA, nonCanon int
 	if err := dbA.QueryRow("SELECT COUNT(*) FROM discussion_log").Scan(&rowsA); err != nil {
 		t.Fatal(err)
@@ -484,6 +491,7 @@ func TestRealLargeDBSyncDrill(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer dbB.Close()
 	assertState(t, dbB, 1, true)
 	assertCount(t, dbB, "SELECT COUNT(*) FROM discussion_log", rowsA)
 	assertCount(t, dbB, "SELECT COUNT(*) FROM links", linksA)
@@ -560,6 +568,7 @@ func TestRealServerUpgradeBackfillE2E(t *testing.T) {
 	)
 	ctx := context.Background()
 	home := t.TempDir()
+	defer pmdb.ResetSharedForTest()
 	t.Setenv("HOME", home)
 	client := NewClient(baseURL, token)
 
@@ -638,6 +647,7 @@ func TestRealServerUpgradeBackfillE2E(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer dbA.Close()
 	execT(t, dbA, "DELETE FROM _aipmc_sync_revisions WHERE table_name IN ('tasks','task_notes')")
 	if err := pmdb.EnsureSchema(dbA); err != nil {
 		t.Fatalf("EnsureSchema upgrade backfill: %v", err)
@@ -685,6 +695,7 @@ func TestRealBacklogSyncDrill(t *testing.T) {
 	)
 	ctx := context.Background()
 	home := t.TempDir()
+	defer pmdb.ResetSharedForTest()
 	t.Setenv("HOME", home)
 	client := NewClient(baseURL, token)
 	workerOpts := func(db *sql.DB) WorkerOptions {
@@ -705,6 +716,7 @@ func TestRealBacklogSyncDrill(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer dbA.Close()
 	if _, err := EnableSync(ctx, EnableOptions{
 		DB: dbA, DBPath: dbPathA, ProjectRoot: rootA,
 		ServerURL: baseURL, Token: token,
@@ -747,6 +759,7 @@ func TestRealBacklogSyncDrill(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer dbB.Close()
 	start = time.Now()
 	stB, err := SyncOnce(ctx, workerOpts(dbB))
 	if err != nil || stB.Pulled != rows || stB.Applied != rows {
@@ -783,6 +796,7 @@ func TestRealPullLatencyWithForegroundWrites(t *testing.T) {
 	)
 	ctx := context.Background()
 	home := t.TempDir()
+	defer pmdb.ResetSharedForTest()
 	t.Setenv("HOME", home)
 	client := NewClient(baseURL, token)
 
@@ -799,6 +813,7 @@ func TestRealPullLatencyWithForegroundWrites(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer dbA.Close()
 	if _, err := EnableSync(ctx, EnableOptions{
 		DB: dbA, DBPath: dbPathA, ProjectRoot: rootA,
 		ServerURL: baseURL, Token: token,
@@ -821,6 +836,7 @@ func TestRealPullLatencyWithForegroundWrites(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer dbB.Close()
 	engB := &Engine{DB: dbB, ProjectID: projectID, Client: client}
 
 	var latencies []time.Duration
@@ -908,6 +924,7 @@ func TestRealServerCommitsSyncE2E(t *testing.T) {
 	)
 	ctx := context.Background()
 	home := t.TempDir()
+	defer pmdb.ResetSharedForTest()
 	t.Setenv("HOME", home)
 	client := NewClient(baseURL, token)
 	workerOpts := func(db *sql.DB) WorkerOptions {
@@ -961,6 +978,7 @@ func TestRealServerCommitsSyncE2E(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer dbA.Close()
 	key, err := pmdb.CommitRecordKey(dbA, hash)
 	if err != nil {
 		t.Fatal(err)
@@ -976,6 +994,7 @@ func TestRealServerCommitsSyncE2E(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer dbB.Close()
 	if st, err := SyncOnce(ctx, workerOpts(dbB)); err != nil || st.Applied != 2 {
 		t.Fatalf("B commit pull: %+v %v", st, err)
 	}
@@ -1034,6 +1053,7 @@ func TestRealServerV12BaselineMigrationE2E(t *testing.T) {
 	)
 	ctx := context.Background()
 	home := t.TempDir()
+	defer pmdb.ResetSharedForTest()
 	t.Setenv("HOME", home)
 	client := NewClient(baseURL, token)
 
@@ -1222,17 +1242,6 @@ func assertState(t *testing.T, db *sql.DB, cursor int64, enabled bool) {
 	}
 }
 
-func assertRow(t *testing.T, db *sql.DB, query, want string) {
-	t.Helper()
-	var got string
-	if err := db.QueryRow(query).Scan(&got); err != nil {
-		t.Fatalf("%s: %v", query, err)
-	}
-	if got != want {
-		t.Fatalf("%s = %q, want %q", query, got, want)
-	}
-}
-
 func assertCount(t *testing.T, db *sql.DB, query string, want int) {
 	t.Helper()
 	var got int
@@ -1312,6 +1321,7 @@ func TestRealServerRebaselineE2E(t *testing.T) {
 	)
 	ctx := context.Background()
 	home := t.TempDir()
+	defer pmdb.ResetSharedForTest()
 	t.Setenv("HOME", home)
 	t.Setenv("AIPMC_SYNC_TOKEN", token)
 	client := NewClient(baseURL, token)
@@ -1320,7 +1330,7 @@ func TestRealServerRebaselineE2E(t *testing.T) {
 	}
 	taskInsert := `INSERT INTO tasks (id, title, status, priority, phase, acceptance_json, related_docs_json, related_decisions_json, last_note, updated_at, roadmap_id, plan_id, created_at) VALUES (?, ?, 'in_progress', 'P1', 'p', '[]', '[]', '[]', '', '2026-12-29', NULL, 'plan-1', '2026-12-29')`
 
-	// A (master): 2 tasks + a local-only bug, then enable sync.
+	// A (master): 2 tasks + a shared bug, then enable sync.
 	rootA := filepath.Join(home, "projA")
 	t.Setenv("PMAI_HOME", filepath.Join(rootA, ".pmai"))
 	if _, err := pmdb.Bootstrap(); err != nil {
@@ -1354,13 +1364,12 @@ func TestRealServerRebaselineE2E(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Bind B: %v", err)
 	}
-	// R0-C baseline isolation: B's fresh bind must not inherit A's
-	// device-local tables (bug-a / session data) from the shared baseline.
+	// v14 shares bugs, but session summaries remain private.
 	dbBCheck, err := pmdb.OpenProject(rootB)
 	if err != nil {
 		t.Fatal(err)
 	}
-	assertCount(t, dbBCheck, `SELECT COUNT(*) FROM bugs`, 0)
+	assertCount(t, dbBCheck, `SELECT COUNT(*) FROM bugs WHERE id='bug-a'`, 1)
 	assertCount(t, dbBCheck, `SELECT COUNT(*) FROM session_summaries`, 0)
 	dbBCheck.Close()
 
@@ -1461,7 +1470,7 @@ func TestRealServerRebaselineE2E(t *testing.T) {
 			hasBugs = true
 		}
 	}
-	if !hasBugs {
+	if hasBugs {
 		t.Fatalf("B NonSyncedTables = %v", resB.Rebind.NonSyncedTables)
 	}
 	if cfg, _ := LoadConfig(rootB); cfg.BaselineEpoch != 2 || cfg.BaselineSeq != oldHead {
@@ -1471,7 +1480,7 @@ func TestRealServerRebaselineE2E(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	assertCount(t, dbB, `SELECT COUNT(*) FROM bugs WHERE id='bug-b'`, 1)
+	assertCount(t, dbB, `SELECT COUNT(*) FROM bugs WHERE id IN ('bug-a','bug-b')`, 2)
 	assertCount(t, dbB, `SELECT COUNT(*) FROM commits WHERE id='local-short'`, 1)
 	assertCount(t, dbB, `SELECT COUNT(*) FROM tasks WHERE id='task-b-local'`, 1)
 	if st, err := SyncOnce(ctx, workerOpts(dbB, 2)); err != nil || st.Accepted < 1 {
@@ -1523,9 +1532,9 @@ func TestRealServerRebaselineE2E(t *testing.T) {
 	}
 	assertCount(t, dbC, `SELECT COUNT(*) FROM tasks WHERE id='task-b-local'`, 1)
 	assertCount(t, dbC, `SELECT COUNT(*) FROM commits WHERE id='`+cid+`'`, 1)
-	// Rebaseline rebuilt the baseline from the scrubbed shared state: C must
-	// not receive A's/B's device-local rows (bug-a/bug-b, local-short commit).
-	assertCount(t, dbC, `SELECT COUNT(*) FROM bugs`, 0)
+	// C receives both bugs without private session data or short commits.
+	assertCount(t, dbC, `SELECT COUNT(*) FROM bugs WHERE id IN ('bug-a','bug-b')`, 2)
+	assertCount(t, dbC, `SELECT COUNT(*) FROM session_summaries`, 0)
 	assertCount(t, dbC, `SELECT COUNT(*) FROM commits WHERE id='local-short'`, 0)
 	dbC.Close()
 
@@ -1533,5 +1542,83 @@ func TestRealServerRebaselineE2E(t *testing.T) {
 	final := getSyncStatus(t, baseURL, token, projectID)
 	if final["changes_count"].(float64) != final["head_seq"].(float64)-final["baseline_seq"].(float64) {
 		t.Fatalf("final status invariant broken: %v", final)
+	}
+}
+
+// Fail after the server has staged the first fragment.
+type interruptedUpload struct{ posts int }
+
+func (tr *interruptedUpload) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/sync/chunk") {
+		tr.posts++
+		if tr.posts == 2 {
+			req.Body.Close()
+			return nil, io.ErrUnexpectedEOF
+		}
+	}
+	return http.DefaultTransport.RoundTrip(req)
+}
+
+func TestRealServerInterruptedUploadE2E(t *testing.T) {
+	if os.Getenv("AIPMC_REAL_E2E") != "1" || testing.Short() {
+		t.Skip("requires AIPMC_REAL_E2E=1")
+	}
+	url, _ := startRealServer(t)
+	const token = "e2e-token-20261228"
+	const project = "prj_retry"
+	ctx := context.Background()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("AIPMC_SYNC_TOKEN", token)
+	rootA, rootB := filepath.Join(home, "a"), filepath.Join(home, "b")
+	t.Setenv("PMAI_HOME", filepath.Join(rootA, ".pmai"))
+	if _, err := pmdb.Bootstrap(); err != nil {
+		t.Fatal(err)
+	}
+	path, err := pmdb.FindPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := pmdb.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	if _, err := EnableSync(ctx, EnableOptions{DB: a, DBPath: path, ProjectRoot: rootA, ServerURL: url, Token: token, ProjectID: project, DeviceID: "dev_a", ProjectName: "Retry"}); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PMAI_HOME", filepath.Join(rootB, ".pmai"))
+	if _, err := Bind(ctx, BindOptions{ProjectRoot: rootB, DBPath: filepath.Join(rootB, ".pmai", "data", "pmai.db"), ServerURL: url, Token: token, ProjectID: project, DeviceID: "dev_b"}); err != nil {
+		t.Fatal(err)
+	}
+	b, err := pmdb.OpenProject(rootB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	execT(t, a, legacyDecisionSQL, "small", "first")
+	large := strings.Repeat("chunk", 120000)
+	execT(t, a, legacyDecisionSQL, "large", large)
+	client := NewClient(url, token)
+	client.HTTP.Transport = &interruptedUpload{}
+	opts := WorkerOptions{DB: a, ProjectID: project, Client: client, BaselineEpoch: 1, Pause: time.Millisecond}
+	if _, err := SyncOnce(ctx, opts); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("expected interrupted upload, got %v", err)
+	}
+	assertCount(t, a, "SELECT COUNT(*) FROM _aipmc_sync_outbox", 1)
+	execT(t, a, "UPDATE decisions SET title='second' WHERE id='small'")
+	opts.Client = NewClient(url, token)
+	for _, d := range []*sql.DB{a, b} {
+		opts.DB = d
+		if st, err := SyncOnce(ctx, opts); err != nil || st.Conflicts != 0 || st.Errors != 0 {
+			t.Fatalf("sync %+v: %v", st, err)
+		}
+		assertCount(t, d, "SELECT COUNT(*) FROM _aipmc_sync_outbox", 0)
+		assertRow(t, d, "SELECT title FROM decisions WHERE id='small'", "second")
+		var got string
+		if err := d.QueryRow("SELECT title FROM decisions WHERE id='large'").Scan(&got); err != nil || got != large {
+			t.Fatalf("large payload length %d, err=%v", len(got), err)
+		}
 	}
 }

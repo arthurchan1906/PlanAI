@@ -61,13 +61,19 @@ func EnableSync(ctx context.Context, opts EnableOptions) (EnableResult, error) {
 	if opts.DB == nil || opts.DBPath == "" || opts.ProjectRoot == "" || opts.ProjectID == "" {
 		return res, errors.New("DB, DBPath, ProjectRoot and ProjectID are required")
 	}
-	// A non-empty outbox must be caught BEFORE any network write: InitLocal
-	// would reject it only after the server baseline was already created.
+	cfg, err := LoadConfig(opts.ProjectRoot)
+	if err != nil {
+		return res, err
+	}
 	local, err := LocalStateOf(opts.DB)
 	if err != nil {
 		return res, err
 	}
-	if local.Outbox > 0 {
+	// Only a paused binding may retain pending work. Never bootstrap or
+	// reset it, even if the remote server has lost its baseline.
+	paused := !cfg.Enabled && !cfg.PendingEnable && cfg.BaselineSeq > 0 && local.Cursor >= cfg.BaselineSeq &&
+		cfg.ProjectID == opts.ProjectID && sameServerURL(cfg.ServerURL, opts.ServerURL)
+	if local.Outbox > 0 && !paused {
 		return res, fmt.Errorf("local outbox is not empty (%d pending ops); push pending changes before enabling sync", local.Outbox)
 	}
 	// Canonicalize commit ids first (the rewrite changes commit ids referenced
@@ -96,14 +102,16 @@ func EnableSync(ctx context.Context, opts EnableOptions) (EnableResult, error) {
 	if opts.HTTP != nil {
 		client.HTTP = opts.HTTP
 	}
-	// Register first (idempotent): /sync/status returns 404 for projects that
-	// have never been registered on the server.
-	name := opts.ProjectName
-	if name == "" {
-		name = filepath.Base(opts.ProjectRoot)
-	}
-	if rerr := client.RegisterProject(ctx, opts.ProjectID, name); rerr != nil {
-		return res, fmt.Errorf("register project: %w", rerr)
+	if !paused {
+		// Register first (idempotent): /sync/status returns 404 for projects that
+		// have never been registered on the server.
+		name := opts.ProjectName
+		if name == "" {
+			name = filepath.Base(opts.ProjectRoot)
+		}
+		if rerr := client.RegisterProject(ctx, opts.ProjectID, name); rerr != nil {
+			return res, fmt.Errorf("register project: %w", rerr)
+		}
 	}
 	st, err := client.Status(ctx, opts.ProjectID)
 	if err != nil {
@@ -112,9 +120,8 @@ func EnableSync(ctx context.Context, opts EnableOptions) (EnableResult, error) {
 	if st.SchemaVersion != SchemaVersion {
 		return res, fmt.Errorf("server schema v%d does not match client schema v%d; upgrade aipmc-server and all devices to the same version before sync", st.SchemaVersion, SchemaVersion)
 	}
-	cfg, err := LoadConfig(opts.ProjectRoot)
-	if err != nil {
-		return res, err
+	if paused && (!st.HasBaseline || local.Cursor > st.HeadSeq || cfg.BaselineSeq != st.BaselineSeq || NormalizeEpoch(cfg.BaselineEpoch) != NormalizeEpoch(st.BaselineEpoch)) {
+		return res, errors.New("cannot resume: server baseline missing, changed or behind local cursor; verify server and sync bind before continuing")
 	}
 	if st.HasBaseline {
 		res.BaselineSeq = st.BaselineSeq
@@ -130,7 +137,7 @@ func EnableSync(ctx context.Context, opts EnableOptions) (EnableResult, error) {
 		if !ownBaseline && !resumingOwn {
 			return res, fmt.Errorf("server already has a baseline for project %s (baseline_seq=%d, baseline_epoch=%d) that this device did not create or that has been rebaselined; run `aipmc sync bind --project-id %s` to join (your local data is archived after confirmation)", opts.ProjectID, st.BaselineSeq, st.BaselineEpoch, opts.ProjectID)
 		}
-		if cfg.Enabled && sameEpoch && cfg.BaselineSeq == st.BaselineSeq && local.Cursor >= st.BaselineSeq {
+		if cfg.Enabled && local.Enabled && sameEpoch && cfg.BaselineSeq == st.BaselineSeq && local.Cursor >= st.BaselineSeq {
 			res.AlreadyReady = true
 			return res, nil
 		}
@@ -173,7 +180,11 @@ func EnableSync(ctx context.Context, opts EnableOptions) (EnableResult, error) {
 		res.BaselineSeq = br.BaselineSeq
 		res.BaselineEpoch = br.BaselineEpoch
 	}
-	if err := InitLocal(opts.DB, res.BaselineSeq); err != nil {
+	if paused {
+		if err := pmdb.ResumeSyncCapture(opts.DB, local.Cursor); err != nil {
+			return res, err
+		}
+	} else if err := InitLocal(opts.DB, res.BaselineSeq); err != nil {
 		return res, err
 	}
 	cfg.ServerURL = opts.ServerURL
@@ -532,7 +543,9 @@ func Bind(ctx context.Context, opts BindOptions) (BindResult, error) {
 		db.Close()
 		return res, fmt.Errorf("baseline cursor %d != server baseline_seq %d", cur, st.BaselineSeq)
 	}
-	if _, err := db.Exec("UPDATE _aipmc_sync_state SET enabled=1, remote=0, txn_id='' WHERE id=1"); err != nil {
+	// Keep capture off through OpenPath so an older downloaded baseline
+	// is not queued as local history during upgrade. InitLocal enables it.
+	if _, err := db.Exec("UPDATE _aipmc_sync_state SET enabled=0, remote=0, txn_id='' WHERE id=1"); err != nil {
 		db.Close()
 		return res, err
 	}

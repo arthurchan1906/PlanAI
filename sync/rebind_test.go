@@ -77,14 +77,10 @@ func TestBindRebindPreservesNonSyncedAndLocalOnly(t *testing.T) {
 	if res.Rebind == nil || res.Rebind.LocalOnlyRows < 1 {
 		t.Fatalf("rebind summary: %+v", res.Rebind)
 	}
-	hasBugs := false
 	for _, tbl := range res.Rebind.NonSyncedTables {
-		if tbl == "bugs" {
-			hasBugs = true
+		if _, shared := specFor(tbl); shared {
+			t.Fatalf("shared table copied wholesale: %s", tbl)
 		}
-	}
-	if !hasBugs {
-		t.Fatalf("NonSyncedTables = %v", res.Rebind.NonSyncedTables)
 	}
 	if res.ArchivedTo == "" {
 		t.Fatal("old DB should be archived")
@@ -267,9 +263,9 @@ func TestBindEnvModePMAIHOME(t *testing.T) {
 // between the old upgraded DB and the freshly installed baseline.
 func TestRebindPreservationHandlesColumnOrderDifference(t *testing.T) {
 	main, old, oldPath := newReplayDBs(t)
-	execT(t, old, `DROP TABLE bugs`)
-	execT(t, old, `CREATE TABLE bugs (status TEXT NOT NULL, id TEXT PRIMARY KEY, title TEXT NOT NULL, description TEXT NOT NULL, severity TEXT NOT NULL, commit_id TEXT, task_id TEXT, error TEXT NOT NULL DEFAULT '', files TEXT NOT NULL DEFAULT '', root_cause TEXT NOT NULL DEFAULT '', fix TEXT NOT NULL DEFAULT '', tags TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`)
-	execT(t, old, `INSERT INTO bugs (id,title,description,severity,status,created_at,updated_at) VALUES ('b1','old bug','desc','major','open','2026-01-01','2026-01-01')`)
+	execT(t, old, `DROP TABLE canon`)
+	execT(t, old, `CREATE TABLE canon (architecture TEXT, id INTEGER PRIMARY KEY, engineering_focus TEXT, updated_at TEXT, product_goal TEXT)`)
+	execT(t, old, `INSERT INTO canon VALUES ('arch',1,'focus','2026-01-01','goal')`)
 	if err := InitLocal(main, 5); err != nil {
 		t.Fatal(err)
 	}
@@ -281,8 +277,8 @@ func TestRebindPreservationHandlesColumnOrderDifference(t *testing.T) {
 	if len(sum.NonSyncedTables) == 0 {
 		t.Fatal("non-synced tables not copied")
 	}
-	var title, status string
-	if err := main.QueryRow(`SELECT title, status FROM bugs WHERE id='b1'`).Scan(&title, &status); err != nil || title != "old bug" || status != "open" {
-		t.Fatalf("bugs row after reorder copy = %q/%q %v", title, status, err)
+	var goal, arch string
+	if err := main.QueryRow(`SELECT product_goal, architecture FROM canon WHERE id=1`).Scan(&goal, &arch); err != nil || goal != "goal" || arch != "arch" {
+		t.Fatalf("canon row after reorder copy = %q/%q %v", goal, arch, err)
 	}
 }

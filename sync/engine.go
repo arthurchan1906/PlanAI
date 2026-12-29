@@ -419,6 +419,9 @@ func (e *Engine) PushOnce(ctx context.Context, limit int) (pushSummary, error) {
 			if r.op.BaseVersion < g.op.BaseVersion {
 				g.op.BaseVersion = r.op.BaseVersion
 			}
+			// A prior snapshot may have reached the server even if its reply
+			// was lost. Associate the new snapshot with its own idempotency key.
+			g.op.OpID = r.op.OpID
 			g.op.Op = r.op.Op
 			g.op.Payload = r.op.Payload
 			g.op.TxnID = r.op.TxnID
@@ -482,9 +485,6 @@ func (e *Engine) PushOnce(ctx context.Context, limit int) (pushSummary, error) {
 			normal = append(normal, p)
 		}
 	}
-	var applyPending []pendingOp
-	var results []OpResult
-	var lastRes PushResult
 	if len(normal) > 0 {
 		normal = trimPendingToPushLimits(normal)
 		ops := make([]Op, len(normal))
@@ -505,9 +505,11 @@ func (e *Engine) PushOnce(ctx context.Context, limit int) (pushSummary, error) {
 		if len(res.Results) != len(ops) {
 			return sum, fmt.Errorf("push response has %d results for %d ops", len(res.Results), len(ops))
 		}
-		applyPending = append(applyPending, normal...)
-		results = append(results, res.Results...)
-		lastRes = res
+		// Commit each response before sending the next independent request.
+		sum, err = e.applyPushResults(sum, normal, res.Results)
+		if err != nil {
+			return sum, err
+		}
 	}
 	// Large payloads: upload in transport chunks; the final chunk applies the
 	// op and returns its normal PushResult.
@@ -544,21 +546,22 @@ func (e *Engine) PushOnce(ctx context.Context, limit int) (pushSummary, error) {
 			return sum, fmt.Errorf("chunked push did not complete")
 		}
 		sum.Sent++
-		applyPending = append(applyPending, p)
-		results = append(results, final.Results[0])
-		lastRes = final
+		var err error
+		sum, err = e.applyPushResults(sum, []pendingOp{p}, final.Results)
+		if err != nil {
+			return sum, err
+		}
 	}
-	if len(applyPending) == 0 {
-		return sum, nil
-	}
-	pending = applyPending
-	res := PushResult{Results: results, HeadSeq: lastRes.HeadSeq, BaselineSeq: lastRes.BaselineSeq, BaselineEpoch: lastRes.BaselineEpoch}
+	return sum, nil
+}
+
+func (e *Engine) applyPushResults(sum pushSummary, pending []pendingOp, results []OpResult) (pushSummary, error) {
 	tx, err := e.DB.Begin()
 	if err != nil {
 		return sum, err
 	}
 	defer tx.Rollback()
-	for i, r := range res.Results {
+	for i, r := range results {
 		p := pending[i]
 		switch r.Status {
 		case "accepted", "duplicate":
@@ -626,7 +629,7 @@ func (e *Engine) PushOnce(ctx context.Context, limit int) (pushSummary, error) {
 				return sum, err
 			}
 			crows.Close()
-			if haveNewest && newest.OpID != p.op.OpID {
+			if haveNewest && (len(p.opIDs) > 1 || newest.OpID != p.op.OpID) {
 				if _, err := tx.Exec("DELETE FROM _aipmc_sync_outbox WHERE table_name=? AND record_key=? AND op_id<>?",
 					p.op.Table, p.op.Key, newest.OpID); err != nil {
 					return sum, err

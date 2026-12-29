@@ -159,6 +159,16 @@ aipmc sync resolve <id> --select title=remote,status=local
 aipmc sync resolve <id> --discard-local   # 仅 err-* 毒丸
 ```
 
+### 暂停同步后升级到 v14
+
+暂停期间升级不会上传数据。对原服务器、原项目重新运行 `sync enable --yes` 时，
+客户端会检查基线序号、代次和服务端进度。检查通过后保留原游标、待发操作和冲突，
+并为 v14 新增的八张共享表中没有版本记录且尚未排队的本地行生成待发操作。
+下次同步时，同键内容有差异的记录按正常冲突流程处理。
+
+若服务端基线已改变或进度落后，恢复会停止。请先核对服务器和本地备份。
+已被早期 v14 客户端写入版本记录的行不会自动重发，需另行核对。
+
 ## 7. 冲突语义
 
 - `discussion_log` / `links`：LWW + 冲突留档（`keep_local` 重定基重推；`accept_remote` 应用远端）。

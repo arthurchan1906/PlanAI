@@ -513,6 +513,18 @@ func (s *Server) syncAPINow(w http.ResponseWriter, r *http.Request) {
 			s.deps.SyncStart()
 		}
 	}()
+	// SyncStop only stops this serve process. Exclude a separate daemon
+	// for the entire cycle, releasing before the deferred worker restart.
+	lock, err := pmdb.AcquireProcessLock(filepath.Join(root, ".pmai", "sync", "daemon.lock"))
+	if errors.Is(err, pmdb.ErrLockHeld) {
+		web.SendError(w, http.StatusConflict, "another process owns project sync")
+		return
+	}
+	if err != nil {
+		web.SendError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	defer lock.Release()
 	db, err := pmdb.OpenPath(dbPath)
 	if err != nil {
 		web.SendError(w, 500, err.Error())

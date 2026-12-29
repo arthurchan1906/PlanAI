@@ -1,9 +1,11 @@
 package api
 
 import (
+	syncpkg "aipmc/sync"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -117,5 +119,31 @@ func TestSyncControlPanelAPI(t *testing.T) {
 	rec = syncAPICall(t, s, "POST", "/pmai/sync/rebaseline", `{"confirm":true}`)
 	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "not configured") {
 		t.Fatalf("rebaseline when disabled = %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestSyncNowHonorsDaemonLock(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("PMAI_HOME", filepath.Join(root, ".pmai"))
+	t.Setenv("AIPMC_SYNC_TOKEN", "test")
+	if _, err := pmdb.Bootstrap(); err != nil {
+		t.Fatal(err)
+	}
+	s := New(Deps{})
+	_, root, err := s.syncDBInfo()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := syncpkg.SaveConfig(root, syncpkg.Config{Enabled: true, ProjectID: "p", ServerURL: "http://127.0.0.1:1"}); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := pmdb.AcquireProcessLock(filepath.Join(root, ".pmai", "sync", "daemon.lock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Release()
+	rec := syncAPICall(t, s, "POST", "/pmai/sync/now", "{}")
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "owns project sync") {
+		t.Fatalf("%d %s", rec.Code, rec.Body.String())
 	}
 }

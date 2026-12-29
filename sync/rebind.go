@@ -32,9 +32,9 @@ type RebindSummary struct {
 // carried over wholesale from the old database on rebind. They are device
 // local authority: no cross-device merge happens.
 var rebindNonSyncedTables = []string{
-	"canon", "canon_items", "visions", "roadmap", "plans", "principles", "decisions",
-	"ideas", "idea_comments", "doc_records", "daily_notes", "bugs", "events", "threads",
-	"thread_items", "inject_log", "verification_log", "agent_profiles", "agent_status",
+	"canon", "canon_items",
+	"idea_comments", "doc_records", "daily_notes", "events", "threads",
+	"thread_items", "inject_log", "agent_profiles", "agent_status",
 	"audit_log", "graph_edges", "session_summaries",
 }
 
@@ -90,6 +90,10 @@ func applyRebindPreservation(db *sql.DB, oldDBPath string, baselineSeq int64) (s
 	}
 
 	for _, t := range rebindNonSyncedTables {
+		// Never replace shared baseline rows when promoting a private table.
+		if _, shared := specFor(t); shared {
+			continue
+		}
 		okMain, err := sqliteTableExistsTx(tx, "main", t)
 		if err != nil {
 			return sum, err
