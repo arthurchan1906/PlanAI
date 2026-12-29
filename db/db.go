@@ -469,7 +469,7 @@ func ensureSchema(d *sql.DB, repoRoot string) error {
 	if _, err := MigrateCommitCanonicalIDs(d, repoRoot); err != nil {
 		return fmt.Errorf("migration commit ids: %w", err)
 	}
-	if err := migrateSync(d); err != nil {
+	if err := migrateSync(d, repoRoot); err != nil {
 		return fmt.Errorf("migration sync: %w", err)
 	}
 	if deduped, err := migrateLinkCanonicalIDs(d); err != nil {
@@ -832,7 +832,26 @@ func ColumnExists(d *sql.DB, table, column string) bool {
 
 // migrateSync installs the M2a local sync triggers (opt-in: they only fire
 // when _aipmc_sync_state.enabled=1 and remote=0). See M2-DESIGN.md.
-func migrateSync(d *sql.DB) error {
+// syncBaselineSeqFromConfig reads baseline_seq from <repoRoot>/.pmai/sync.json.
+// Missing file / parse error / non-positive value / empty repoRoot → 1.
+func syncBaselineSeqFromConfig(repoRoot string) int64 {
+	if repoRoot == "" {
+		return 1
+	}
+	b, err := os.ReadFile(filepath.Join(repoRoot, ".pmai", "sync.json"))
+	if err != nil {
+		return 1
+	}
+	var cfg struct {
+		BaselineSeq int64 `json:"baseline_seq"`
+	}
+	if err := json.Unmarshal(b, &cfg); err != nil || cfg.BaselineSeq <= 0 {
+		return 1
+	}
+	return cfg.BaselineSeq
+}
+
+func migrateSync(d *sql.DB, repoRoot string) error {
 	tx, err := d.Begin()
 	if err != nil {
 		return err
@@ -1032,14 +1051,16 @@ END`,
 			return fmt.Errorf("sync trigger: %w", err)
 		}
 	}
+	// Baseline version for seeds: read from the local .pmai/sync.json
+	// (default 1 for pre-rebaseline devices). After a rebaseline
+	// (baseline_seq>1) the seed must match the server-side backfill version.
+	baseSeq := syncBaselineSeqFromConfig(repoRoot)
 	// v11 (M2b): an existing synced database (cursor>0) may predate the tasks
-	// registry; seed tasks revisions at the M2 baseline version (1) with
+	// registry; seed tasks revisions at the local baseline version with
 	// base_json = row JSON so post-upgrade edits share the same base as the
-	// server-side EnsureRegistryTables backfill (which reads the real
-	// baseline_seq). Assumes M2's baseline_seq==1: if M3 introduces rebaseline
-	// (baseline_seq>1), persist baseline_seq locally and seed with it instead.
+	// server-side EnsureRegistryTables backfill.
 	if _, err := tx.Exec(`INSERT INTO _aipmc_sync_revisions (table_name, record_key, version, deleted, base_json)
-  SELECT 'tasks', json_array(id), 1, 0,
+  SELECT 'tasks', json_array(id), ?, 0,
          json_object('id', id, 'title', title, 'status', status, 'priority', priority, 'phase', phase,
            'acceptance_json', acceptance_json, 'related_docs_json', related_docs_json,
            'related_decisions_json', related_decisions_json, 'last_note', last_note,
@@ -1048,24 +1069,24 @@ END`,
   WHERE COALESCE((SELECT cursor FROM _aipmc_sync_state WHERE id=1), 0) > 0
     AND NOT EXISTS (SELECT 1 FROM _aipmc_sync_revisions r
       WHERE r.table_name='tasks' AND r.record_key=json_array(tasks.id))
-  ON CONFLICT(table_name, record_key) DO NOTHING`); err != nil {
+  ON CONFLICT(table_name, record_key) DO NOTHING`, baseSeq); err != nil {
 		return fmt.Errorf("sync tasks baseline revisions: %w", err)
 	}
 	// v12 (M2b): same backfill for append-only task_notes.
 	if _, err := tx.Exec(`INSERT INTO _aipmc_sync_revisions (table_name, record_key, version, deleted, base_json)
-  SELECT 'task_notes', json_array(id), 1, 0, NULL
+  SELECT 'task_notes', json_array(id), ?, 0, NULL
   FROM task_notes
   WHERE COALESCE((SELECT cursor FROM _aipmc_sync_state WHERE id=1), 0) > 0
     AND NOT EXISTS (SELECT 1 FROM _aipmc_sync_revisions r
       WHERE r.table_name='task_notes' AND r.record_key=json_array(task_notes.id))
-  ON CONFLICT(table_name, record_key) DO NOTHING`); err != nil {
+  ON CONFLICT(table_name, record_key) DO NOTHING`, baseSeq); err != nil {
 		return fmt.Errorf("sync task_notes baseline revisions: %w", err)
 	}
 	// v13 (M3): seed commits/commit_tasks for existing synced databases. Rows
 	// without a normalized full SHA are intentionally local-only (their
 	// triggers do not fire and selectRowKeys filters them out).
 	if _, err := tx.Exec(`INSERT INTO _aipmc_sync_revisions (table_name, record_key, version, deleted, base_json)
-  SELECT 'commits', json_array(id), 1, 0,
+  SELECT 'commits', json_array(id), ?, 0,
          json_object('id', id, 'title', title, 'summary', summary, 'evidence_summary', evidence_summary,
            'review_notes', review_notes, 'branch', branch, 'commit_hash', commit_hash, 'task_id', task_id,
            'decision_id', decision_id, 'status', status, 'test_status', test_status,
@@ -1076,11 +1097,11 @@ END`,
     AND length(commit_hash) IN (40,64) AND commit_hash NOT GLOB '*[^0-9a-f]*'
     AND NOT EXISTS (SELECT 1 FROM _aipmc_sync_revisions r
       WHERE r.table_name='commits' AND r.record_key=json_array(commits.id))
-  ON CONFLICT(table_name, record_key) DO NOTHING`); err != nil {
+  ON CONFLICT(table_name, record_key) DO NOTHING`, baseSeq); err != nil {
 		return fmt.Errorf("sync commits baseline revisions: %w", err)
 	}
 	if _, err := tx.Exec(`INSERT INTO _aipmc_sync_revisions (table_name, record_key, version, deleted, base_json)
-  SELECT 'commit_tasks', json_array(ct.commit_id, ct.task_id), 1, 0,
+  SELECT 'commit_tasks', json_array(ct.commit_id, ct.task_id), ?, 0,
          json_object('commit_id', ct.commit_id, 'task_id', ct.task_id, 'created_at', ct.created_at)
   FROM commit_tasks ct
   JOIN commits c ON c.id = ct.commit_id
@@ -1088,7 +1109,7 @@ END`,
     AND length(c.commit_hash) IN (40,64) AND c.commit_hash NOT GLOB '*[^0-9a-f]*'
     AND NOT EXISTS (SELECT 1 FROM _aipmc_sync_revisions r
       WHERE r.table_name='commit_tasks' AND r.record_key=json_array(ct.commit_id, ct.task_id))
-  ON CONFLICT(table_name, record_key) DO NOTHING`); err != nil {
+  ON CONFLICT(table_name, record_key) DO NOTHING`, baseSeq); err != nil {
 		return fmt.Errorf("sync commit_tasks baseline revisions: %w", err)
 	}
 	return tx.Commit()

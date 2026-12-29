@@ -2,6 +2,8 @@ package db
 
 import (
 	"database/sql"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -197,7 +199,7 @@ func TestMigrateSyncSeedsExistingTasksAtBaseline(t *testing.T) {
 	}
 	mustExecT(t, d, `INSERT INTO tasks (id, title, status, priority, phase, acceptance_json, related_docs_json, related_decisions_json, last_note, updated_at, roadmap_id, plan_id, created_at) VALUES ('t1','Task 1','todo','P1','phase1','[]','[]','[]','','2026-12-28T00:00:00Z',NULL,'plan-1','2026-12-28T00:00:00Z')`)
 	// Unsynced (cursor=0): no backfill.
-	if err := migrateSync(d); err != nil {
+	if err := migrateSync(d, ""); err != nil {
 		t.Fatal(err)
 	}
 	var n int
@@ -206,7 +208,7 @@ func TestMigrateSyncSeedsExistingTasksAtBaseline(t *testing.T) {
 	}
 	// Synced DB upgrade: seed at version 1.
 	mustExecT(t, d, `UPDATE _aipmc_sync_state SET cursor=1 WHERE id=1`)
-	if err := migrateSync(d); err != nil {
+	if err := migrateSync(d, ""); err != nil {
 		t.Fatal(err)
 	}
 	var version int64
@@ -256,5 +258,56 @@ func TestCommitSyncTriggers(t *testing.T) {
 	var n int
 	if err := d.QueryRow("SELECT COUNT(*) FROM _aipmc_sync_outbox WHERE table_name='commits' AND record_key='[\"commit-short\"]'").Scan(&n); err != nil || n != 0 {
 		t.Fatalf("short hash captured %d rows (err=%v)", n, err)
+	}
+}
+
+// TestMigrateSyncSeedsFromSyncJSONBaseline: rebaseline 后本地 baseline_seq>1，
+// migrateSync 的补种版本必须取 sync.json 的 baseline_seq（缺省 1）。
+func TestMigrateSyncSeedsFromSyncJSONBaseline(t *testing.T) {
+	d := openDBT(t)
+	if err := EnsureSchema(d); err != nil {
+		t.Fatal(err)
+	}
+	mustExecT(t, d, `INSERT INTO tasks (id, title, status, priority, phase, acceptance_json, related_docs_json, related_decisions_json, last_note, updated_at, roadmap_id, plan_id, created_at) VALUES ('t1','Task 1','todo','P1','phase1','[]','[]','[]','','2026-12-28T00:00:00Z',NULL,'plan-1','2026-12-28T00:00:00Z')`)
+	mustExecT(t, d, `INSERT INTO commits (id, title, branch, commit_hash, status, test_status, review_status, files_json, created_at, updated_at) VALUES ('c1','C','main',?, 'committed','auto','auto','[]','2026-12-28T00:00:00Z','2026-12-28T00:00:00Z')`, strings.Repeat("a", 40))
+	mustExecT(t, d, `INSERT INTO commit_tasks (commit_id, task_id, created_at) VALUES ('c1','t1','2026-12-28T00:00:00Z')`)
+	mustExecT(t, d, `INSERT INTO task_notes (id, task_id, content, mode, created_at) VALUES ('n1','t1','note','append','2026-12-28T00:00:00Z')`)
+	mustExecT(t, d, `UPDATE _aipmc_sync_state SET cursor=1 WHERE id=1`)
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, ".pmai"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, ".pmai", "sync.json"), []byte(`{"baseline_seq": 5}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := migrateSync(d, root); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ table, key string }{
+		{"tasks", `["t1"]`},
+		{"task_notes", `["n1"]`},
+		{"commits", `["c1"]`},
+		{"commit_tasks", `["c1","t1"]`},
+	} {
+		var version int64
+		if err := d.QueryRow(`SELECT version FROM _aipmc_sync_revisions WHERE table_name=? AND record_key=?`, tc.table, tc.key).Scan(&version); err != nil || version != 5 {
+			t.Fatalf("%s seed version = %d %v, want 5", tc.table, version, err)
+		}
+	}
+	// 已存在的 revision 不被覆盖（on conflict do nothing）
+	if err := migrateSync(d, ""); err != nil {
+		t.Fatal(err)
+	}
+	var version int64
+	if err := d.QueryRow(`SELECT version FROM _aipmc_sync_revisions WHERE table_name='tasks' AND record_key='["t1"]'`).Scan(&version); err != nil || version != 5 {
+		t.Fatalf("tasks version after second migrate = %d %v, want 5", version, err)
+	}
+	// 缺省（无 sync.json / repoRoot 空）→ 1
+	mustExecT(t, d, `DELETE FROM _aipmc_sync_revisions WHERE table_name='task_notes'`)
+	if err := migrateSync(d, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.QueryRow(`SELECT version FROM _aipmc_sync_revisions WHERE table_name='task_notes' AND record_key='["n1"]'`).Scan(&version); err != nil || version != 1 {
+		t.Fatalf("default seed version = %d %v, want 1", version, err)
 	}
 }
