@@ -109,6 +109,9 @@ func EnableSync(ctx context.Context, opts EnableOptions) (EnableResult, error) {
 	if err != nil {
 		return res, fmt.Errorf("sync status: %w", err)
 	}
+	if st.SchemaVersion != SchemaVersion {
+		return res, fmt.Errorf("server schema v%d does not match client schema v%d; upgrade aipmc-server and all devices to the same version before sync", st.SchemaVersion, SchemaVersion)
+	}
 	cfg, err := LoadConfig(opts.ProjectRoot)
 	if err != nil {
 		return res, err
@@ -300,6 +303,9 @@ func Bind(ctx context.Context, opts BindOptions) (BindResult, error) {
 	}
 	if !st.HasBaseline {
 		return res, fmt.Errorf("project %s has no baseline yet (run `aipmc sync enable` on the master device first)", opts.ProjectID)
+	}
+	if st.SchemaVersion != SchemaVersion {
+		return res, fmt.Errorf("server schema v%d does not match client schema v%d; upgrade aipmc-server and all devices to the same version before bind", st.SchemaVersion, SchemaVersion)
 	}
 	tmpDir, err := os.MkdirTemp("", "aipmc-sync-bind-*")
 	if err != nil {

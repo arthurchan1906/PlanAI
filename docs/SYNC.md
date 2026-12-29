@@ -113,7 +113,9 @@ aipmc sync resolve <id> --discard-local   # 仅 err-* 毒丸
   `baseline.json` 的 sha256/size。客户端 `EnsureSchema` 补齐 sync 触发器并补种
   tasks/task_notes/commits/commit_tasks revisions v1。
   `AIPMC_REAL_E2E=1` 的 `TestRealServerUpgradeBackfillE2E` 与
-  `TestRealServerCommitsSyncE2E` 覆盖新旧路径。
+  `TestRealServerV12BaselineMigrationE2E` / `TestRealServerCommitsSyncE2E`
+  覆盖新旧路径（前者在真实 server 的 v12 baseline 文件上触发 commit canonical 化、
+  commit_tasks/links 迁移、sidecar digest 刷新，并验证新设备 Bind 成功）。
 - `sync enable` 前 outbox 必须为空；`bind` 会拒绝仍在运行的数据库实例（WAL 非空）。
 - 日志：`aipmc serve` / `sync` 的同步事件经 `u.LogShared("SYNC", ...)` 写入
   `<项目>/.pmai/logs/aipmc.log`（`grep '\[SYNC\]'`）。
@@ -134,6 +136,10 @@ aipmc sync resolve <id> --discard-local   # 仅 err-* 毒丸
   ~0.5s 的回放前段重叠。结论与 SPIKE-ATTRIBUTION 同量级（p95 ≈ 9.5ms / max ≈ 10–11ms）。
 - 升级回填 E2E（`TestRealServerUpgradeBackfillE2E`）：在 v12 baseline 上删
   registry/revisions/current 做**行级模拟**，并非真实 v10/v11 旧 schema 快照。
+- v12 baseline 原地迁移 E2E（`TestRealServerV12BaselineMigrationE2E`）：真实
+  `aipmc-server` 的 `baseline.db` 上构造 v12 + legacy commit id + link，调用
+  `/sync/status` 触发 `EnsureRegistryTablesReport` 迁移，校验 commit canonical、
+  `commit_tasks`/link 重写、`baseline.json` SHA 与文件一致，并验证新设备 `Bind`。
 - commits E2E（`TestRealServerCommitsSyncE2E`）：A 创建 commit + `commit_tasks` →
   B bind/pull → 双端分别改 review/test（approved/passed vs rejected/failed）→
   严格者胜自动合并并收敛；不覆盖真实 git 短 hash（服务端无仓库，短/空 hash 不同步）。

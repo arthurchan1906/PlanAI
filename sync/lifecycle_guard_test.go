@@ -4,12 +4,70 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	pmdb "aipmc/db"
 )
+
+// TestEnableAndBindRejectServerSchemaMismatch covers Claude 10:33: Bind used
+// to download/install a baseline before discovering a server/client schema
+// mismatch. Both lifecycle commands now preflight Status.SchemaVersion.
+func TestEnableAndBindRejectServerSchemaMismatch(t *testing.T) {
+	ctx := context.Background()
+	f := newFreshFakeServer()
+	f.schemaVersion = SchemaVersion - 1
+	hc := &http.Client{Transport: handlerTransport{h: f}}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	rootA := filepath.Join(home, "projA")
+	t.Setenv("PMAI_HOME", filepath.Join(rootA, ".pmai"))
+	if _, err := pmdb.Bootstrap(); err != nil {
+		t.Fatal(err)
+	}
+	dbPathA, err := pmdb.FindPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dbA, err := pmdb.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dbA.Close()
+	_, err = EnableSync(ctx, EnableOptions{
+		DB: dbA, DBPath: dbPathA, ProjectRoot: rootA,
+		ServerURL: "http://aipmc.test", Token: "tok",
+		ProjectID: "prj_test", DeviceID: "dev_a", HTTP: hc,
+	})
+	if err == nil || !strings.Contains(err.Error(), "server schema v12") {
+		t.Fatalf("EnableSync schema mismatch err = %v", err)
+	}
+	if len(f.snapshots) != 0 {
+		t.Fatalf("EnableSync uploaded %d snapshots before schema preflight", len(f.snapshots))
+	}
+	if st, _ := LocalStateOf(dbA); st.Enabled || st.Cursor != 0 {
+		t.Fatalf("EnableSync changed local state on schema mismatch: %+v", st)
+	}
+
+	rootB := filepath.Join(home, "projB")
+	dbPathB := filepath.Join(rootB, ".pmai", "data", "pmai.db")
+	f.registered = true
+	f.baseline = 1
+	_, err = Bind(ctx, BindOptions{
+		ProjectRoot: rootB, DBPath: dbPathB,
+		ServerURL: "http://aipmc.test", Token: "tok",
+		ProjectID: "prj_test", DeviceID: "dev_b", HTTP: hc,
+	})
+	if err == nil || !strings.Contains(err.Error(), "before bind") {
+		t.Fatalf("Bind schema mismatch err = %v", err)
+	}
+	if _, statErr := os.Stat(dbPathB); !os.IsNotExist(statErr) {
+		t.Fatalf("Bind touched destination DB on schema mismatch: %v", statErr)
+	}
+}
 
 // TestEnableSyncRejectsForeignBaselineAndResumesOwn covers Claude 16:36 #1/#9a:
 // another device with local history running `sync enable` must not InitLocal

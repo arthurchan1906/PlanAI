@@ -4,7 +4,10 @@ package sync
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -1008,6 +1011,181 @@ func TestRealServerCommitsSyncE2E(t *testing.T) {
 	}
 	assertRow(t, dbB, "SELECT review_status FROM commits WHERE id='"+cid+"'", "approved")
 	assertRow(t, dbB, "SELECT test_status FROM commits WHERE id='"+cid+"'", "passed")
+}
+
+// TestRealServerV12BaselineMigrationE2E covers the highest-risk M2→M3 upgrade
+// path on the real server: a v12 baseline containing a legacy commit id, a
+// link referencing it, and server-side links state is migrated in place when
+// /sync/status opens the project. We then verify the sidecar digest and bind a
+// fresh v13 device from the migrated baseline.
+func TestRealServerV12BaselineMigrationE2E(t *testing.T) {
+	if os.Getenv("AIPMC_REAL_E2E") != "1" {
+		t.Skip("set AIPMC_REAL_E2E=1 to run the real aipmc-server E2E")
+	}
+	if testing.Short() {
+		t.Skip("real E2E skipped in -short mode")
+	}
+	baseURL, dataDir := startRealServer(t)
+	const (
+		token     = "e2e-token-20261228"
+		projectID = "prj_v12migrate"
+	)
+	ctx := context.Background()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	client := NewClient(baseURL, token)
+
+	// Create a real project/baseline first.
+	rootA := filepath.Join(home, "projA")
+	t.Setenv("PMAI_HOME", filepath.Join(rootA, ".pmai"))
+	if _, err := pmdb.Bootstrap(); err != nil {
+		t.Fatal(err)
+	}
+	dbPathA, err := pmdb.FindPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dbA, err := pmdb.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := EnableSync(ctx, EnableOptions{
+		DB: dbA, DBPath: dbPathA, ProjectRoot: rootA,
+		ServerURL: baseURL, Token: token,
+		ProjectID: projectID, DeviceID: "dev_a", ProjectName: "V12 Upgrade",
+	}); err != nil {
+		t.Fatalf("EnableSync: %v", err)
+	}
+	_ = dbA.Close()
+
+	syncDir := filepath.Join(dataDir, "projects", projectID, "sync")
+	basePath := filepath.Join(syncDir, "baseline.db")
+	statePath := filepath.Join(syncDir, "state.db")
+	hash := strings.Repeat("a", 40)
+	// Simulate an M2 v12 baseline: legacy commit id, no commit_tasks, link to
+	// the legacy commit, and old server-side link state.
+	bdb, err := sql.Open("sqlite", basePath+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{
+		"DROP TABLE IF EXISTS commit_tasks",
+		"PRAGMA user_version = 12",
+		"DELETE FROM _aipmc_sync_revisions WHERE table_name IN ('commits','commit_tasks')",
+		"DELETE FROM _aipmc_sync_outbox",
+		`INSERT INTO commits (id, title, summary, evidence_summary, review_notes, branch, commit_hash, task_id, decision_id, status, test_status, review_status, files_json, created_at, updated_at)
+ VALUES ('commit-legacy','v12 commit','','','','main','` + hash + `','task-1','','committed','auto','auto','[]','2026-01-01','2026-01-01')`,
+		`INSERT INTO links (id, source_type, source_id, relation, target_type, target_id, note, created_at)
+ VALUES ('link-legacy','commit','commit-legacy','fixes','bug','bug-1','n','2026-01-01')`,
+	} {
+		if _, err := bdb.Exec(q); err != nil {
+			bdb.Close()
+			t.Fatalf("baseline fixture: %s: %v", q, err)
+		}
+	}
+	bdb.Close()
+	oldKey := `["commit","commit-legacy","fixes","bug","bug-1"]`
+	oldPayload := `{"id":"link-legacy","source_type":"commit","source_id":"commit-legacy","relation":"fixes","target_type":"bug","target_id":"bug-1","note":"n","created_at":"2026-01-01"}`
+	sdb, err := sql.Open("sqlite", statePath+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{
+		"DELETE FROM _aipmc_server_registry WHERE table_name IN ('commits','commit_tasks')",
+		"DELETE FROM _aipmc_server_revisions WHERE table_name IN ('commits','commit_tasks')",
+		"DELETE FROM _aipmc_server_current WHERE table_name IN ('commits','commit_tasks')",
+		`INSERT INTO _aipmc_server_revisions (table_name, record_key, version, deleted) VALUES ('links', '` + oldKey + `', 1, 0)`,
+		`INSERT INTO _aipmc_server_current (table_name, record_key, version, deleted, payload_json) VALUES ('links', '` + oldKey + `', 1, 0, '` + oldPayload + `')`,
+	} {
+		if _, err := sdb.Exec(q); err != nil {
+			sdb.Close()
+			t.Fatalf("state fixture: %s: %v", q, err)
+		}
+	}
+	sdb.Close()
+
+	// Any sync request triggers EnsureRegistryTablesReport (in-place baseline
+	// migration + server link-state remap + sidecar digest refresh).
+	if _, err := client.Status(ctx, projectID); err != nil {
+		t.Fatalf("status after v12 fixture: %v", err)
+	}
+	bdb, err = sql.Open("sqlite", basePath+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := pmdb.CommitRecordKey(bdb, hash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	canonical := pmdb.CanonicalCommitID(key)
+	var gotID, gotHash, linkSource, linkID, taskID string
+	if err := bdb.QueryRow("SELECT id, commit_hash FROM commits").Scan(&gotID, &gotHash); err != nil {
+		t.Fatal(err)
+	}
+	if err := bdb.QueryRow("SELECT task_id FROM commit_tasks WHERE commit_id=?", canonical).Scan(&taskID); err != nil {
+		t.Fatal(err)
+	}
+	if err := bdb.QueryRow("SELECT source_id, id FROM links WHERE source_type='commit'").Scan(&linkSource, &linkID); err != nil {
+		t.Fatal(err)
+	}
+	bdb.Close()
+	if gotID != canonical || gotHash != hash {
+		t.Fatalf("migrated commit = (%s,%s), want (%s,%s)", gotID, gotHash, canonical, hash)
+	}
+	if taskID != "task-1" || linkSource != canonical || linkID == "link-legacy" || !strings.HasPrefix(linkID, "link-") {
+		t.Fatalf("migrated relations: task=%q link=(%q,%q)", taskID, linkSource, linkID)
+	}
+	// baseline.json digest must match the rewritten file.
+	raw, err := os.ReadFile(basePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(raw)
+	metaRaw, err := os.ReadFile(filepath.Join(syncDir, "baseline.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var meta struct {
+		SHA256 string `json:"sha256"`
+	}
+	if err := json.Unmarshal(metaRaw, &meta); err != nil {
+		t.Fatal(err)
+	}
+	if meta.SHA256 != hex.EncodeToString(sum[:]) {
+		t.Fatalf("baseline.json sha = %s, want %s", meta.SHA256, hex.EncodeToString(sum[:]))
+	}
+
+	// A fresh device binding the migrated v12 baseline must succeed and end up
+	// on schema v13 with canonical commit/relation/link rows.
+	rootB := filepath.Join(home, "projB")
+	dbPathB := filepath.Join(rootB, ".pmai", "data", "pmai.db")
+	if _, err := Bind(ctx, BindOptions{
+		ProjectRoot: rootB, DBPath: dbPathB,
+		ServerURL: baseURL, Token: token, ProjectID: projectID, DeviceID: "dev_b",
+	}); err != nil {
+		t.Fatalf("Bind after migrated v12 baseline: %v", err)
+	}
+	dbB, err := sql.Open("sqlite", dbPathB+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dbB.Close()
+	var version int
+	if err := dbB.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != pmdb.SCHEMA_VERSION {
+		t.Fatalf("B schema = %d %v, want %d", version, err, pmdb.SCHEMA_VERSION)
+	}
+	if err := dbB.QueryRow("SELECT id, commit_hash FROM commits").Scan(&gotID, &gotHash); err != nil {
+		t.Fatal(err)
+	}
+	if err := dbB.QueryRow("SELECT task_id FROM commit_tasks WHERE commit_id=?", canonical).Scan(&taskID); err != nil {
+		t.Fatal(err)
+	}
+	if err := dbB.QueryRow("SELECT source_id FROM links WHERE source_type='commit'").Scan(&linkSource); err != nil {
+		t.Fatal(err)
+	}
+	if gotID != canonical || gotHash != hash || taskID != "task-1" || linkSource != canonical {
+		t.Fatalf("B migrated data = (%s,%s,%s,%s)", gotID, gotHash, taskID, linkSource)
+	}
 }
 
 func waitForHealth(t *testing.T, baseURL string) {

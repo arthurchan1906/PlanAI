@@ -23,16 +23,17 @@ import (
 
 // fakeServer implements the /api/v1/projects/{pid}/sync/* endpoints in memory.
 type fakeServer struct {
-	mu           stdsync.Mutex
-	registered   bool
-	baseline     int64
-	baselineSnap string
-	head         int64
-	revs         map[string]int64
-	cur          map[string]*string
-	chg          []Change
-	ops          map[string]int64
-	snapshots    map[string][]byte
+	mu            stdsync.Mutex
+	registered    bool
+	baseline      int64
+	baselineSnap  string
+	head          int64
+	revs          map[string]int64
+	cur           map[string]*string
+	chg           []Change
+	ops           map[string]int64
+	snapshots     map[string][]byte
+	schemaVersion int
 }
 
 func newFakeServer() *fakeServer {
@@ -95,9 +96,13 @@ func (f *fakeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeJSONTest(w, map[string]any{"error": "project not found"})
 			return
 		}
+		sv := f.schemaVersion
+		if sv == 0 {
+			sv = SchemaVersion
+		}
 		writeJSONTest(w, RemoteStatus{
 			BaselineSeq: f.baseline, HeadSeq: f.head, BaselineEpoch: 1,
-			SchemaVersion: SchemaVersion, HasBaseline: f.baseline > 0,
+			SchemaVersion: sv, HasBaseline: f.baseline > 0,
 			BaselineSnapshotID: f.baselineSnap,
 		})
 	case "bootstrap":
