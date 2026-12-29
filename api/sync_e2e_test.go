@@ -160,7 +160,9 @@ func newSyncProjectEnv(t *testing.T) (home, dbPath string) {
 // 成功路径 E2E：status → enable(预览→确认) → now → token → rebaseline → disable
 // → 第二设备 bind（无本地数据直接绑定 / 有本地数据需确认）。
 func TestSyncPanelSuccessPaths(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	homeRoot := t.TempDir()
+	t.Setenv("HOME", homeRoot)
+	t.Setenv("USERPROFILE", homeRoot)
 	fake := &fakeSyncServer{tmpDir: t.TempDir()}
 	srv := httptest.NewServer(fake)
 	defer srv.Close()
@@ -371,7 +373,9 @@ func TestSyncPanelResolveSuccessPaths(t *testing.T) {
 // A failed bind must not overwrite the existing encrypted sync token: the
 // token is persisted only after the remote bind succeeds.
 func TestSyncBindFailureKeepsExistingCredential(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	homeRoot := t.TempDir()
+	t.Setenv("HOME", homeRoot)
+	t.Setenv("USERPROFILE", homeRoot)
 	pmdb.Lock()
 	t.Cleanup(pmdb.Lock)
 	if err := pmdb.CreateProfile("default", "master-pw"); err != nil {

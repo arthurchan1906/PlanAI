@@ -333,6 +333,9 @@ func scanDiscussionDBs(dbPaths []string, sinceISO, untilISO string) (map[string]
 		if _, err := os.Stat(dbPath); os.IsNotExist(err) {
 			continue
 		}
+		if err := pmdb.CheckNotInMaintenance(dbPath); err != nil {
+			continue
+		}
 		d, err := sql.Open("sqlite", dbPath+"?mode=ro")
 		if err != nil {
 			continue

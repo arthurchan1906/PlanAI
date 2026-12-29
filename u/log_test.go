@@ -3,6 +3,7 @@ package u
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -10,6 +11,9 @@ import (
 // inode（已变为归档），必须 reopen 跟随新文件——否则会永久写入归档、被
 // metrics 漏统计，且归档可能在保留轮次后被 prune 删除。
 func TestMaybeRotateFollowsNewFile(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows cannot rename/delete an open log file")
+	}
 	dir := t.TempDir()
 	path := filepath.Join(dir, "aipmc.log")
 
@@ -63,6 +67,9 @@ func TestMaybeRotateFollowsNewFile(t *testing.T) {
 // 未超阈值时，fd 仍指向已删除 inode——写入进黑洞。修复：每次写前比对
 // 路径 inode，不一致即 reopen 跟随新文件（8/26 晚间日志 0 行的疑似根因）。
 func TestMaybeRotateReopensAfterExternalDelete(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows cannot rename/delete an open log file")
+	}
 	dir := t.TempDir()
 	path := filepath.Join(dir, "aipmc.log")
 
@@ -127,6 +134,9 @@ func TestFallbackLogWriterWritesSecondPath(t *testing.T) {
 
 // r19388 二次加固：正常路径打开成功时不应创建 fallback 文件（仅降级期使用）。
 func TestNormalPathNoFallbackFile(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows cannot rename/delete an open log file")
+	}
 	path := fallbackLogPath()
 	_ = os.Remove(path)
 	// 触发一次正常 init（AIPMC_LOG 非 off 且 ~/.aipmc/logs 可写时走正常路径）；

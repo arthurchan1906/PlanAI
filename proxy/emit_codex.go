@@ -46,8 +46,9 @@ type CodexEmitter struct {
 	flusher http.Flusher
 	model   string
 
-	sessionID      string // Codex session_id from request metadata
-	namespaceMap   map[string]string // short tool name → namespace
+	sessionID       string            // Codex session_id from request metadata
+	projectRoot     string            // project resolved from the request (never proxy cwd)
+	namespaceMap    map[string]string // short tool name → namespace
 	accumulatedText strings.Builder
 
 	responseID         string
@@ -64,15 +65,16 @@ type CodexEmitter struct {
 }
 
 // NewCodexEmitter creates a CodexEmitter ready to emit on w.
-func NewCodexEmitter(w http.ResponseWriter, model string, sessionID string, namespaceMap map[string]string) *CodexEmitter {
+func NewCodexEmitter(w http.ResponseWriter, model string, sessionID string, projectRoot string, namespaceMap map[string]string) *CodexEmitter {
 	flusher, _ := w.(http.Flusher)
 	return &CodexEmitter{
-		w:               w,
-		flusher:         flusher,
-		model:           model,
-		sessionID:       sessionID,
-		namespaceMap:    namespaceMap,
-		responseID:      "resp_ccswitch",
+		w:                w,
+		flusher:          flusher,
+		model:            model,
+		sessionID:        sessionID,
+		projectRoot:      projectRoot,
+		namespaceMap:     namespaceMap,
+		responseID:       "resp_ccswitch",
 		pendingToolCalls: map[int]*codexToolAcc{},
 	}
 }
@@ -225,9 +227,11 @@ func (e *CodexEmitter) Done(finishReason string, usage *UnifiedUsage) {
 	// Save accumulated assistant text to discussion_log
 	if e.sessionID != "" {
 		text := strings.TrimSpace(e.accumulatedText.String())
-		if text != "" {
+		// Only write when the project is unambiguous; never guess/fallback
+		// another project's discussion DB.
+		if text != "" && e.projectRoot != "" {
 			meta := fmt.Sprintf(`{"_type":"proxy_capture","source":"codex_proxy"}`)
-			store.LogDiscussion(e.sessionID, "assistant", "codex-cli", text, meta)
+			store.LogDiscussionForProject(e.projectRoot, e.sessionID, "assistant", "codex-cli", text, meta)
 		}
 	}
 

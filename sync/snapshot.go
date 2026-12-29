@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	pmdb "aipmc/db"
 )
 
 const snapshotMetaTable = "_aipmc_snapshot_meta"
@@ -47,6 +49,9 @@ func CreateSnapshot(dbPath, outPath, projectID, deviceID string) (SnapshotMeta, 
 	}
 	if _, err := os.Stat(outPath); err == nil {
 		return meta, fmt.Errorf("snapshot output already exists: %s", outPath)
+	}
+	if err := pmdb.CheckNotInMaintenance(dbPath); err != nil {
+		return meta, err
 	}
 	if err := os.MkdirAll(filepath.Dir(outPath), 0o700); err != nil {
 		return meta, err

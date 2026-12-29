@@ -39,6 +39,7 @@ func TestColumnOrderRoundTripOnEmptyTables(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer d.Close()
 	if _, err := d.Exec(`INSERT INTO doc_records (path, type, status, layer, source_of_truth, last_reviewed, superseded_by) VALUES (?, ?, ?, ?, ?, ?, ?)`,
 		"docs/path.md", "typeX", "statusX", "layerX", 1, "2026-01-02", "superX"); err != nil {
 		t.Fatal(err)

@@ -17,7 +17,9 @@ import (
 func TestSetAndClearCredentialToken(t *testing.T) {
 	pmdb.Lock()
 	t.Cleanup(pmdb.Lock)
-	t.Setenv("HOME", t.TempDir())
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	t.Setenv("AIPMC_SYNC_TOKEN", "")
 	proj := t.TempDir()
 	if err := SaveConfig(proj, Config{Token: "plain-token", ServerURL: "http://s", ProjectID: "p"}); err != nil {
@@ -57,7 +59,9 @@ func TestSetAndClearCredentialToken(t *testing.T) {
 func TestDynamicClientUsesRotatedToken(t *testing.T) {
 	pmdb.Lock()
 	t.Cleanup(pmdb.Lock)
-	t.Setenv("HOME", t.TempDir())
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	t.Setenv("AIPMC_SYNC_TOKEN", "")
 	var mu stdsync.Mutex
 	current := "old-token"
@@ -128,7 +132,9 @@ func TestSaveConfigNeverPersistsToken(t *testing.T) {
 func TestLegacyPlaintextTokenIgnoredAndAdopted(t *testing.T) {
 	pmdb.Lock()
 	t.Cleanup(pmdb.Lock)
-	t.Setenv("HOME", t.TempDir())
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	t.Setenv("AIPMC_SYNC_TOKEN", "")
 	proj := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(proj, ".pmai"), 0o700); err != nil {

@@ -12,7 +12,10 @@ import (
 func setupProjectDB(t *testing.T) {
 	t.Helper()
 	root := t.TempDir()
+	t.Cleanup(pmdb.ResetSharedForTest)
 	t.Setenv("HOME", root)
+	t.Setenv("USERPROFILE", root)
+	t.Setenv("AIPMC_LOG", "off")
 	t.Setenv("PMAI_HOME", filepath.Join(root, ".pmai"))
 	if err := os.MkdirAll(filepath.Join(root, ".pmai", "data"), 0o755); err != nil {
 		t.Fatal(err)
@@ -164,6 +167,7 @@ func TestUpdateCommitHashRekeysLegacyRow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer d.Close()
 	if _, err := d.Exec(`INSERT INTO bugs (id, title, description, severity, status, commit_id, created_at, updated_at)
  VALUES ('bug-1','b','d','major','open','commit-legacy','2026-01-01','2026-01-01')`); err != nil {
 		t.Fatal(err)
@@ -209,6 +213,7 @@ func TestCreateCommitDedupRekeysUnresolvedShortRow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer d.Close()
 	key, err := pmdb.CommitRecordKey(d, full)
 	if err != nil {
 		t.Fatal(err)
@@ -232,6 +237,7 @@ func TestUpdateCommitHashRejectsAlreadySyncedCommit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer d.Close()
 	if _, err := d.Exec(`UPDATE _aipmc_sync_state SET enabled=1 WHERE id=1`); err != nil {
 		t.Fatal(err)
 	}
@@ -262,6 +268,7 @@ func TestRekeyShortHashStaysLocalWhenSyncEnabled(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer d.Close()
 	if _, err := d.Exec(`UPDATE _aipmc_sync_state SET enabled=1 WHERE id=1`); err != nil {
 		t.Fatal(err)
 	}

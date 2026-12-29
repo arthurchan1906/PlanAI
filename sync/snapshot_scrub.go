@@ -9,12 +9,20 @@ import (
 // sharedSnapshotTables are the only tables whose rows belong in the uploaded
 // shared baseline (the six synced tables).
 var sharedSnapshotTables = map[string]bool{
-	"discussion_log": true,
-	"links":          true,
-	"tasks":          true,
-	"task_notes":     true,
-	"commits":        true,
-	"commit_tasks":   true,
+	"discussion_log":   true,
+	"links":            true,
+	"tasks":            true,
+	"task_notes":       true,
+	"commits":          true,
+	"commit_tasks":     true,
+	"decisions":        true,
+	"bugs":             true,
+	"plans":            true,
+	"roadmap":          true,
+	"visions":          true,
+	"principles":       true,
+	"ideas":            true,
+	"verification_log": true,
 }
 
 // snapshotEmptyTables are standard-schema tables kept (schema only, rows

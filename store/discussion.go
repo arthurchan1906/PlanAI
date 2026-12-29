@@ -96,6 +96,9 @@ func openDiscussionDB() (*sql.DB, error) {
 	if _, err := os.Stat(dbPath); os.IsNotExist(err) {
 		return nil, fmt.Errorf("PMAI database not found: %s — run aipmc init first", dbPath)
 	}
+	if err := pmdb.CheckNotInMaintenance(dbPath); err != nil {
+		return nil, err
+	}
 	d, err := sql.Open("sqlite", dbPath+"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(2000)&_pragma=synchronous(NORMAL)")
 	if err != nil {
 		return nil, err
@@ -349,6 +352,12 @@ func logDiscussionOnce(sessionID, role, source, content, metadataJSON, now strin
 		return nil, err
 	}
 	defer db.Close()
+	return logDiscussionOnceOnDB(db, sessionID, role, source, content, metadataJSON, now)
+}
+
+// logDiscussionOnceOnDB performs the insert/dedup/FTS side effects on an
+// already-open discussion database connection.
+func logDiscussionOnceOnDB(db *sql.DB, sessionID, role, source, content, metadataJSON, now string) (map[string]any, error) {
 	id := u.Slug("disc")
 	sid := sessionID
 	if sid == "" {
@@ -363,7 +372,7 @@ func logDiscussionOnce(sessionID, role, source, content, metadataJSON, now strin
 		}
 	}
 
-	_, err = execBusy(db, "INSERT INTO discussion_log (id, session_id, role, source, content, metadata, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)", id, sid, role, source, content, metadataJSON, now)
+	_, err := execBusy(db, "INSERT INTO discussion_log (id, session_id, role, source, content, metadata, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)", id, sid, role, source, content, metadataJSON, now)
 	if err != nil {
 		return nil, err
 	}
@@ -378,6 +387,35 @@ func logDiscussionOnce(sessionID, role, source, content, metadataJSON, now strin
 	}
 	_ = pmdb.SyncFTS5Entity(db, "discussion", id, "["+role+"]["+source+"] "+preview, content)
 	return map[string]any{"id": id, "status": "created"}, nil
+}
+
+// LogDiscussionForProject records a discussion entry in an explicit project's
+// database instead of the process cwd database. Proxy stream emitters use
+// this so session attribution follows the request's project, not the proxy
+// process working directory.
+func LogDiscussionForProject(projectPath, sessionID, role, source, content, metadataJSON string) (map[string]any, error) {
+	if projectPath == "" {
+		return LogDiscussion(sessionID, role, source, content, metadataJSON)
+	}
+	dbPath := filepath.Join(projectPath, ".pmai", "data", "pmai.db")
+	if _, err := os.Stat(dbPath); err != nil {
+		return nil, fmt.Errorf("project database not found: %s", dbPath)
+	}
+	if err := pmdb.CheckNotInMaintenance(dbPath); err != nil {
+		return nil, err
+	}
+	db, err := sql.Open("sqlite", dbPath+"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(2000)&_pragma=synchronous(NORMAL)")
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+	if err := db.Ping(); err != nil {
+		return nil, err
+	}
+	if err := pmdb.EnsureSchemaIfNeeded(db); err != nil {
+		return nil, err
+	}
+	return logDiscussionOnceOnDB(db, sessionID, role, source, content, metadataJSON, u.NowISO())
 }
 
 // touchAgentStatus upserts the session's current status. Auto updates (from
@@ -1459,6 +1497,9 @@ func openOrCurrentDB(projectPath string) (*sql.DB, error) {
 	dbPath := filepath.Join(projectPath, ".pmai", "data", "pmai.db")
 	if _, err := os.Stat(dbPath); os.IsNotExist(err) {
 		return nil, fmt.Errorf("project not found at %s", projectPath)
+	}
+	if err := pmdb.CheckNotInMaintenance(dbPath); err != nil {
+		return nil, err
 	}
 	return sql.Open("sqlite", dbPath+"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)")
 }

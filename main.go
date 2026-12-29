@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -254,6 +255,12 @@ func main() {
 			os.Exit(1)
 		}
 		return
+	case "daemon":
+		if err := runDaemon(os.Args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "aipmc daemon: %v\n", err)
+			os.Exit(1)
+		}
+		return
 	case "serve":
 		os.Exit(serveCommand())
 	case "chat":
@@ -412,6 +419,10 @@ func main() {
 		if dbPath != "" {
 			if db != nil {
 				db.Close()
+			}
+			if merr := pmdb.CheckNotInMaintenance(dbPath); merr != nil {
+				fmt.Fprintf(os.Stderr, "eval: %v\n", merr)
+				os.Exit(1)
 			}
 			db, err = sql.Open("sqlite", dbPath+"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(15000)&_pragma=synchronous(NORMAL)")
 		}
@@ -1083,6 +1094,7 @@ type syncWorkerController struct {
 	mu     stdsync.Mutex
 	cancel context.CancelFunc
 	done   chan struct{}
+	lock   *pmdb.ProcessLock
 }
 
 func (c *syncWorkerController) start() {
@@ -1117,14 +1129,28 @@ func (c *syncWorkerController) start() {
 		// AIPMC_MASTER_PASSWORD), the next cycle authenticates.
 		u.LogShared("SYNC", "worker waiting for token unlock (credential store locked)")
 	}
+	// Project-level sync ownership: aipmc daemon and serve must not run two
+	// sync loops for the same project. Whoever holds <root>/.pmai/sync/daemon.lock
+	// owns the sync loop; if the daemon owns it, serve skips its worker.
+	lock, lerr := pmdb.AcquireProcessLock(filepath.Join(root, ".pmai", "sync", "daemon.lock"))
+	if lerr != nil {
+		if errors.Is(lerr, pmdb.ErrLockHeld) {
+			u.LogShared("SYNC", "worker skipped: sync owner lock held by another process (aipmc daemon?)")
+		} else {
+			u.LogShared("SYNC", "worker skipped: sync owner lock error=%v", lerr)
+		}
+		return
+	}
 	db, err := pmdb.Open()
 	if err != nil {
+		lock.Release()
 		u.LogShared("SYNC", "worker skipped: open db err=%v", err)
 		return
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	c.cancel, c.done = cancel, done
+	c.lock = lock
 	client := syncpkg.NewDynamicClient(cfg.ServerURL, root)
 	go func() {
 		defer close(done)
@@ -1152,6 +1178,10 @@ func (c *syncWorkerController) stop() {
 	c.cancel()
 	<-c.done
 	c.cancel, c.done = nil, nil
+	if c.lock != nil {
+		c.lock.Release()
+		c.lock = nil
+	}
 }
 
 func resolveProjectPath(projectFlag, cwd string) string {

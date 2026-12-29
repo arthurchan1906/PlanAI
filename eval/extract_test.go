@@ -2,7 +2,10 @@ package eval
 
 // EVAL_PIPELINE S3 测试：阶段 5 行为提取（命令语义/读写归类/自证信号/重试）。
 
-import "testing"
+import (
+	"runtime"
+	"testing"
+)
 
 func epWith(recs ...Record) *Episode {
 	t := Turn{Records: recs}
@@ -132,6 +135,9 @@ func TestSelfClaimWithoutProof(t *testing.T) {
 }
 
 func TestExtractOutOfScope(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses POSIX absolute paths")
+	}
 	ep := epWith(
 		rec("edit", "", "", nil, "/repo/a.go"),
 		rec("read", "", "", nil, "/tmp/x.go"),

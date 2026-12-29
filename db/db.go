@@ -28,7 +28,7 @@ import (
 // SQLite's PRAGMA user_version. Every time the schema or migrations
 // change, bump this — connections with user_version >= this skip the
 // (expensive, write-lock-acquiring) EnsureSchema DDL entirely.
-const SCHEMA_VERSION = 13
+const SCHEMA_VERSION = 14
 
 // schemaUpToDate reports whether the database at d already has the
 // current schema version, so we can skip the DDL pass on hot paths.
@@ -177,6 +177,13 @@ func sharedAt(dbPath string) (*sql.DB, error) {
 	if _, err := os.Stat(dbPath); os.IsNotExist(err) {
 		return nil, fmt.Errorf("PMAI database not found: %s — run aipmc init first", dbPath)
 	}
+	// Maintenance protocol: cached connections must also honor the marker/lock
+	// (every call re-checks; during maintenance the cache entry is evicted and
+	// the caller gets a MaintenanceError instead of a stale connection).
+	if err := CheckNotInMaintenance(dbPath); err != nil {
+		invalidateSharedPath(dbPath)
+		return nil, err
+	}
 	sharedMu.Lock()
 	defer sharedMu.Unlock()
 	if d, ok := sharedDBs[dbPath]; ok {
@@ -188,6 +195,17 @@ func sharedAt(dbPath string) (*sql.DB, error) {
 	}
 	sharedDBs[dbPath] = d
 	return d, nil
+}
+
+// invalidateSharedPath closes and removes a cached Shared connection for
+// dbPath. Used when maintenance begins or is detected.
+func invalidateSharedPath(dbPath string) {
+	sharedMu.Lock()
+	defer sharedMu.Unlock()
+	if d, ok := sharedDBs[dbPath]; ok {
+		delete(sharedDBs, dbPath)
+		_ = d.Close()
+	}
 }
 
 // ResetSharedForTest clears cached connections (test-only helper).
@@ -202,6 +220,9 @@ func ResetSharedForTest() {
 
 // openAt opens a connection at the given dbPath with schema check.
 func openAt(dbPath string) (*sql.DB, error) {
+	if err := CheckNotInMaintenance(dbPath); err != nil {
+		return nil, err
+	}
 	d, err := sql.Open("sqlite", dbPath+"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(15000)&_pragma=synchronous(NORMAL)")
 	if err != nil {
 		return nil, err
@@ -743,6 +764,10 @@ func migrate(d *sql.DB) error {
 		{"ideas", "main_question", "ALTER TABLE ideas ADD COLUMN main_question TEXT NOT NULL DEFAULT ''"},
 		{"ideas", "recommended_next_action", "ALTER TABLE ideas ADD COLUMN recommended_next_action TEXT NOT NULL DEFAULT ''"},
 		{"ideas", "updated_at", "ALTER TABLE ideas ADD COLUMN updated_at TEXT NOT NULL DEFAULT ''"},
+		{"ideas", "impact", "ALTER TABLE ideas ADD COLUMN impact TEXT NOT NULL DEFAULT ''"},
+		{"ideas", "source", "ALTER TABLE ideas ADD COLUMN source TEXT NOT NULL DEFAULT ''"},
+		{"ideas", "status", "ALTER TABLE ideas ADD COLUMN status TEXT NOT NULL DEFAULT ''"},
+		{"ideas", "canon_conflict", "ALTER TABLE ideas ADD COLUMN canon_conflict INTEGER NOT NULL DEFAULT 0"},
 		{"commits", "evidence_summary", "ALTER TABLE commits ADD COLUMN evidence_summary TEXT NOT NULL DEFAULT ''"},
 		{"commits", "review_notes", "ALTER TABLE commits ADD COLUMN review_notes TEXT NOT NULL DEFAULT ''"},
 		{"commits", "summary", "ALTER TABLE commits ADD COLUMN summary TEXT NOT NULL DEFAULT ''"},
@@ -752,6 +777,8 @@ func migrate(d *sql.DB) error {
 		{"bugs", "fix", "ALTER TABLE bugs ADD COLUMN fix TEXT NOT NULL DEFAULT ''"},
 		{"bugs", "tags", "ALTER TABLE bugs ADD COLUMN tags TEXT NOT NULL DEFAULT ''"},
 		{"bugs", "task_id", "ALTER TABLE bugs ADD COLUMN task_id TEXT"},
+		{"bugs", "commit_id", "ALTER TABLE bugs ADD COLUMN commit_id TEXT"},
+		{"bugs", "updated_at", "ALTER TABLE bugs ADD COLUMN updated_at TEXT NOT NULL DEFAULT ''"},
 		{"inject_log", "project", "ALTER TABLE inject_log ADD COLUMN project TEXT NOT NULL DEFAULT ''"},
 	}
 	for _, m := range migrations {
@@ -1081,6 +1108,246 @@ BEGIN
     COALESCE((SELECT txn_id FROM _aipmc_sync_state WHERE id=1), ''),
     strftime('%Y-%m-%dT%H:%M:%SZ','now'));
 END`,
+		`CREATE TRIGGER IF NOT EXISTS sync_decisions_insert AFTER INSERT ON decisions
+WHEN EXISTS (SELECT 1 FROM _aipmc_sync_state WHERE id=1 AND remote=0 AND enabled=1)
+BEGIN
+  INSERT INTO _aipmc_sync_outbox (op_id, table_name, record_key, op, base_version, payload_json, txn_id, created_at)
+  VALUES (lower(hex(randomblob(16))), 'decisions', json_array(new.id), 'insert',
+    COALESCE((SELECT version FROM _aipmc_sync_revisions WHERE table_name='decisions' AND record_key=json_array(new.id)), 0),
+    json_object('id', new.id, 'title', new.title, 'date', new.date, 'status', new.status, 'background', new.background, 'decision_text', new.decision_text, 'impact_json', new.impact_json, 'alternatives_json', new.alternatives_json, 'related_tasks_json', new.related_tasks_json, 'updates_canon', new.updates_canon),
+    COALESCE((SELECT txn_id FROM _aipmc_sync_state WHERE id=1), ''),
+    strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`,
+		`CREATE TRIGGER IF NOT EXISTS sync_decisions_update AFTER UPDATE ON decisions
+WHEN EXISTS (SELECT 1 FROM _aipmc_sync_state WHERE id=1 AND remote=0 AND enabled=1)
+BEGIN
+  INSERT INTO _aipmc_sync_outbox (op_id, table_name, record_key, op, base_version, payload_json, txn_id, created_at)
+  VALUES (lower(hex(randomblob(16))), 'decisions', json_array(new.id), 'update',
+    COALESCE((SELECT version FROM _aipmc_sync_revisions WHERE table_name='decisions' AND record_key=json_array(new.id)), 0),
+    json_object('id', new.id, 'title', new.title, 'date', new.date, 'status', new.status, 'background', new.background, 'decision_text', new.decision_text, 'impact_json', new.impact_json, 'alternatives_json', new.alternatives_json, 'related_tasks_json', new.related_tasks_json, 'updates_canon', new.updates_canon),
+    COALESCE((SELECT txn_id FROM _aipmc_sync_state WHERE id=1), ''),
+    strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`,
+		`CREATE TRIGGER IF NOT EXISTS sync_decisions_delete AFTER DELETE ON decisions
+WHEN EXISTS (SELECT 1 FROM _aipmc_sync_state WHERE id=1 AND remote=0 AND enabled=1)
+BEGIN
+  INSERT INTO _aipmc_sync_outbox (op_id, table_name, record_key, op, base_version, payload_json, txn_id, created_at)
+  VALUES (lower(hex(randomblob(16))), 'decisions', json_array(old.id), 'delete',
+    COALESCE((SELECT version FROM _aipmc_sync_revisions WHERE table_name='decisions' AND record_key=json_array(old.id)), 0),
+    NULL,
+    COALESCE((SELECT txn_id FROM _aipmc_sync_state WHERE id=1), ''),
+    strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`,
+		`CREATE TRIGGER IF NOT EXISTS sync_bugs_insert AFTER INSERT ON bugs
+WHEN EXISTS (SELECT 1 FROM _aipmc_sync_state WHERE id=1 AND remote=0 AND enabled=1)
+BEGIN
+  INSERT INTO _aipmc_sync_outbox (op_id, table_name, record_key, op, base_version, payload_json, txn_id, created_at)
+  VALUES (lower(hex(randomblob(16))), 'bugs', json_array(new.id), 'insert',
+    COALESCE((SELECT version FROM _aipmc_sync_revisions WHERE table_name='bugs' AND record_key=json_array(new.id)), 0),
+    json_object('id', new.id, 'title', new.title, 'description', new.description, 'severity', new.severity, 'status', new.status, 'commit_id', new.commit_id, 'task_id', new.task_id, 'error', new.error, 'files', new.files, 'root_cause', new.root_cause, 'fix', new.fix, 'tags', new.tags, 'created_at', new.created_at, 'updated_at', new.updated_at),
+    COALESCE((SELECT txn_id FROM _aipmc_sync_state WHERE id=1), ''),
+    strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`,
+		`CREATE TRIGGER IF NOT EXISTS sync_bugs_update AFTER UPDATE ON bugs
+WHEN EXISTS (SELECT 1 FROM _aipmc_sync_state WHERE id=1 AND remote=0 AND enabled=1)
+BEGIN
+  INSERT INTO _aipmc_sync_outbox (op_id, table_name, record_key, op, base_version, payload_json, txn_id, created_at)
+  VALUES (lower(hex(randomblob(16))), 'bugs', json_array(new.id), 'update',
+    COALESCE((SELECT version FROM _aipmc_sync_revisions WHERE table_name='bugs' AND record_key=json_array(new.id)), 0),
+    json_object('id', new.id, 'title', new.title, 'description', new.description, 'severity', new.severity, 'status', new.status, 'commit_id', new.commit_id, 'task_id', new.task_id, 'error', new.error, 'files', new.files, 'root_cause', new.root_cause, 'fix', new.fix, 'tags', new.tags, 'created_at', new.created_at, 'updated_at', new.updated_at),
+    COALESCE((SELECT txn_id FROM _aipmc_sync_state WHERE id=1), ''),
+    strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`,
+		`CREATE TRIGGER IF NOT EXISTS sync_bugs_delete AFTER DELETE ON bugs
+WHEN EXISTS (SELECT 1 FROM _aipmc_sync_state WHERE id=1 AND remote=0 AND enabled=1)
+BEGIN
+  INSERT INTO _aipmc_sync_outbox (op_id, table_name, record_key, op, base_version, payload_json, txn_id, created_at)
+  VALUES (lower(hex(randomblob(16))), 'bugs', json_array(old.id), 'delete',
+    COALESCE((SELECT version FROM _aipmc_sync_revisions WHERE table_name='bugs' AND record_key=json_array(old.id)), 0),
+    NULL,
+    COALESCE((SELECT txn_id FROM _aipmc_sync_state WHERE id=1), ''),
+    strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`,
+		`CREATE TRIGGER IF NOT EXISTS sync_visions_insert AFTER INSERT ON visions
+WHEN EXISTS (SELECT 1 FROM _aipmc_sync_state WHERE id=1 AND remote=0 AND enabled=1)
+BEGIN
+  INSERT INTO _aipmc_sync_outbox (op_id, table_name, record_key, op, base_version, payload_json, txn_id, created_at)
+  VALUES (lower(hex(randomblob(16))), 'visions', json_array(new.id), 'insert',
+    COALESCE((SELECT version FROM _aipmc_sync_revisions WHERE table_name='visions' AND record_key=json_array(new.id)), 0),
+    json_object('id', new.id, 'title', new.title, 'summary', new.summary, 'status', new.status, 'horizon', new.horizon, 'created_at', new.created_at, 'updated_at', new.updated_at),
+    COALESCE((SELECT txn_id FROM _aipmc_sync_state WHERE id=1), ''),
+    strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`,
+		`CREATE TRIGGER IF NOT EXISTS sync_visions_update AFTER UPDATE ON visions
+WHEN EXISTS (SELECT 1 FROM _aipmc_sync_state WHERE id=1 AND remote=0 AND enabled=1)
+BEGIN
+  INSERT INTO _aipmc_sync_outbox (op_id, table_name, record_key, op, base_version, payload_json, txn_id, created_at)
+  VALUES (lower(hex(randomblob(16))), 'visions', json_array(new.id), 'update',
+    COALESCE((SELECT version FROM _aipmc_sync_revisions WHERE table_name='visions' AND record_key=json_array(new.id)), 0),
+    json_object('id', new.id, 'title', new.title, 'summary', new.summary, 'status', new.status, 'horizon', new.horizon, 'created_at', new.created_at, 'updated_at', new.updated_at),
+    COALESCE((SELECT txn_id FROM _aipmc_sync_state WHERE id=1), ''),
+    strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`,
+		`CREATE TRIGGER IF NOT EXISTS sync_visions_delete AFTER DELETE ON visions
+WHEN EXISTS (SELECT 1 FROM _aipmc_sync_state WHERE id=1 AND remote=0 AND enabled=1)
+BEGIN
+  INSERT INTO _aipmc_sync_outbox (op_id, table_name, record_key, op, base_version, payload_json, txn_id, created_at)
+  VALUES (lower(hex(randomblob(16))), 'visions', json_array(old.id), 'delete',
+    COALESCE((SELECT version FROM _aipmc_sync_revisions WHERE table_name='visions' AND record_key=json_array(old.id)), 0),
+    NULL,
+    COALESCE((SELECT txn_id FROM _aipmc_sync_state WHERE id=1), ''),
+    strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`,
+		`CREATE TRIGGER IF NOT EXISTS sync_roadmap_insert AFTER INSERT ON roadmap
+WHEN EXISTS (SELECT 1 FROM _aipmc_sync_state WHERE id=1 AND remote=0 AND enabled=1)
+BEGIN
+  INSERT INTO _aipmc_sync_outbox (op_id, table_name, record_key, op, base_version, payload_json, txn_id, created_at)
+  VALUES (lower(hex(randomblob(16))), 'roadmap', json_array(new.id), 'insert',
+    COALESCE((SELECT version FROM _aipmc_sync_revisions WHERE table_name='roadmap' AND record_key=json_array(new.id)), 0),
+    json_object('id', new.id, 'vision_id', new.vision_id, 'title', new.title, 'target_date', new.target_date, 'status', new.status, 'priority', new.priority, 'created_at', new.created_at, 'updated_at', new.updated_at),
+    COALESCE((SELECT txn_id FROM _aipmc_sync_state WHERE id=1), ''),
+    strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`,
+		`CREATE TRIGGER IF NOT EXISTS sync_roadmap_update AFTER UPDATE ON roadmap
+WHEN EXISTS (SELECT 1 FROM _aipmc_sync_state WHERE id=1 AND remote=0 AND enabled=1)
+BEGIN
+  INSERT INTO _aipmc_sync_outbox (op_id, table_name, record_key, op, base_version, payload_json, txn_id, created_at)
+  VALUES (lower(hex(randomblob(16))), 'roadmap', json_array(new.id), 'update',
+    COALESCE((SELECT version FROM _aipmc_sync_revisions WHERE table_name='roadmap' AND record_key=json_array(new.id)), 0),
+    json_object('id', new.id, 'vision_id', new.vision_id, 'title', new.title, 'target_date', new.target_date, 'status', new.status, 'priority', new.priority, 'created_at', new.created_at, 'updated_at', new.updated_at),
+    COALESCE((SELECT txn_id FROM _aipmc_sync_state WHERE id=1), ''),
+    strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`,
+		`CREATE TRIGGER IF NOT EXISTS sync_roadmap_delete AFTER DELETE ON roadmap
+WHEN EXISTS (SELECT 1 FROM _aipmc_sync_state WHERE id=1 AND remote=0 AND enabled=1)
+BEGIN
+  INSERT INTO _aipmc_sync_outbox (op_id, table_name, record_key, op, base_version, payload_json, txn_id, created_at)
+  VALUES (lower(hex(randomblob(16))), 'roadmap', json_array(old.id), 'delete',
+    COALESCE((SELECT version FROM _aipmc_sync_revisions WHERE table_name='roadmap' AND record_key=json_array(old.id)), 0),
+    NULL,
+    COALESCE((SELECT txn_id FROM _aipmc_sync_state WHERE id=1), ''),
+    strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`,
+		`CREATE TRIGGER IF NOT EXISTS sync_plans_insert AFTER INSERT ON plans
+WHEN EXISTS (SELECT 1 FROM _aipmc_sync_state WHERE id=1 AND remote=0 AND enabled=1)
+BEGIN
+  INSERT INTO _aipmc_sync_outbox (op_id, table_name, record_key, op, base_version, payload_json, txn_id, created_at)
+  VALUES (lower(hex(randomblob(16))), 'plans', json_array(new.id), 'insert',
+    COALESCE((SELECT version FROM _aipmc_sync_revisions WHERE table_name='plans' AND record_key=json_array(new.id)), 0),
+    json_object('id', new.id, 'roadmap_id', new.roadmap_id, 'vision_id', new.vision_id, 'title', new.title, 'goal', new.goal, 'status', new.status, 'priority', new.priority, 'scope_json', new.scope_json, 'risks_json', new.risks_json, 'assumptions_json', new.assumptions_json, 'task_ids_json', new.task_ids_json, 'source', new.source, 'created_at', new.created_at, 'updated_at', new.updated_at),
+    COALESCE((SELECT txn_id FROM _aipmc_sync_state WHERE id=1), ''),
+    strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`,
+		`CREATE TRIGGER IF NOT EXISTS sync_plans_update AFTER UPDATE ON plans
+WHEN EXISTS (SELECT 1 FROM _aipmc_sync_state WHERE id=1 AND remote=0 AND enabled=1)
+BEGIN
+  INSERT INTO _aipmc_sync_outbox (op_id, table_name, record_key, op, base_version, payload_json, txn_id, created_at)
+  VALUES (lower(hex(randomblob(16))), 'plans', json_array(new.id), 'update',
+    COALESCE((SELECT version FROM _aipmc_sync_revisions WHERE table_name='plans' AND record_key=json_array(new.id)), 0),
+    json_object('id', new.id, 'roadmap_id', new.roadmap_id, 'vision_id', new.vision_id, 'title', new.title, 'goal', new.goal, 'status', new.status, 'priority', new.priority, 'scope_json', new.scope_json, 'risks_json', new.risks_json, 'assumptions_json', new.assumptions_json, 'task_ids_json', new.task_ids_json, 'source', new.source, 'created_at', new.created_at, 'updated_at', new.updated_at),
+    COALESCE((SELECT txn_id FROM _aipmc_sync_state WHERE id=1), ''),
+    strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`,
+		`CREATE TRIGGER IF NOT EXISTS sync_plans_delete AFTER DELETE ON plans
+WHEN EXISTS (SELECT 1 FROM _aipmc_sync_state WHERE id=1 AND remote=0 AND enabled=1)
+BEGIN
+  INSERT INTO _aipmc_sync_outbox (op_id, table_name, record_key, op, base_version, payload_json, txn_id, created_at)
+  VALUES (lower(hex(randomblob(16))), 'plans', json_array(old.id), 'delete',
+    COALESCE((SELECT version FROM _aipmc_sync_revisions WHERE table_name='plans' AND record_key=json_array(old.id)), 0),
+    NULL,
+    COALESCE((SELECT txn_id FROM _aipmc_sync_state WHERE id=1), ''),
+    strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`,
+		`CREATE TRIGGER IF NOT EXISTS sync_principles_insert AFTER INSERT ON principles
+WHEN EXISTS (SELECT 1 FROM _aipmc_sync_state WHERE id=1 AND remote=0 AND enabled=1)
+BEGIN
+  INSERT INTO _aipmc_sync_outbox (op_id, table_name, record_key, op, base_version, payload_json, txn_id, created_at)
+  VALUES (lower(hex(randomblob(16))), 'principles', json_array(new.id), 'insert',
+    COALESCE((SELECT version FROM _aipmc_sync_revisions WHERE table_name='principles' AND record_key=json_array(new.id)), 0),
+    json_object('id', new.id, 'title', new.title, 'summary', new.summary, 'kind', new.kind, 'status', new.status, 'created_at', new.created_at, 'updated_at', new.updated_at),
+    COALESCE((SELECT txn_id FROM _aipmc_sync_state WHERE id=1), ''),
+    strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`,
+		`CREATE TRIGGER IF NOT EXISTS sync_principles_update AFTER UPDATE ON principles
+WHEN EXISTS (SELECT 1 FROM _aipmc_sync_state WHERE id=1 AND remote=0 AND enabled=1)
+BEGIN
+  INSERT INTO _aipmc_sync_outbox (op_id, table_name, record_key, op, base_version, payload_json, txn_id, created_at)
+  VALUES (lower(hex(randomblob(16))), 'principles', json_array(new.id), 'update',
+    COALESCE((SELECT version FROM _aipmc_sync_revisions WHERE table_name='principles' AND record_key=json_array(new.id)), 0),
+    json_object('id', new.id, 'title', new.title, 'summary', new.summary, 'kind', new.kind, 'status', new.status, 'created_at', new.created_at, 'updated_at', new.updated_at),
+    COALESCE((SELECT txn_id FROM _aipmc_sync_state WHERE id=1), ''),
+    strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`,
+		`CREATE TRIGGER IF NOT EXISTS sync_principles_delete AFTER DELETE ON principles
+WHEN EXISTS (SELECT 1 FROM _aipmc_sync_state WHERE id=1 AND remote=0 AND enabled=1)
+BEGIN
+  INSERT INTO _aipmc_sync_outbox (op_id, table_name, record_key, op, base_version, payload_json, txn_id, created_at)
+  VALUES (lower(hex(randomblob(16))), 'principles', json_array(old.id), 'delete',
+    COALESCE((SELECT version FROM _aipmc_sync_revisions WHERE table_name='principles' AND record_key=json_array(old.id)), 0),
+    NULL,
+    COALESCE((SELECT txn_id FROM _aipmc_sync_state WHERE id=1), ''),
+    strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`,
+		`CREATE TRIGGER IF NOT EXISTS sync_ideas_insert AFTER INSERT ON ideas
+WHEN EXISTS (SELECT 1 FROM _aipmc_sync_state WHERE id=1 AND remote=0 AND enabled=1)
+BEGIN
+  INSERT INTO _aipmc_sync_outbox (op_id, table_name, record_key, op, base_version, payload_json, txn_id, created_at)
+  VALUES (lower(hex(randomblob(16))), 'ideas', json_array(new.id), 'insert',
+    COALESCE((SELECT version FROM _aipmc_sync_revisions WHERE table_name='ideas' AND record_key=json_array(new.id)), 0),
+    json_object('id', new.id, 'title', new.title, 'summary', new.summary, 'impact', new.impact, 'source', new.source, 'status', new.status, 'canon_conflict', new.canon_conflict, 'current_summary', new.current_summary, 'main_question', new.main_question, 'recommended_next_action', new.recommended_next_action, 'updated_at', new.updated_at, 'created_at', new.created_at),
+    COALESCE((SELECT txn_id FROM _aipmc_sync_state WHERE id=1), ''),
+    strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`,
+		`CREATE TRIGGER IF NOT EXISTS sync_ideas_update AFTER UPDATE ON ideas
+WHEN EXISTS (SELECT 1 FROM _aipmc_sync_state WHERE id=1 AND remote=0 AND enabled=1)
+BEGIN
+  INSERT INTO _aipmc_sync_outbox (op_id, table_name, record_key, op, base_version, payload_json, txn_id, created_at)
+  VALUES (lower(hex(randomblob(16))), 'ideas', json_array(new.id), 'update',
+    COALESCE((SELECT version FROM _aipmc_sync_revisions WHERE table_name='ideas' AND record_key=json_array(new.id)), 0),
+    json_object('id', new.id, 'title', new.title, 'summary', new.summary, 'impact', new.impact, 'source', new.source, 'status', new.status, 'canon_conflict', new.canon_conflict, 'current_summary', new.current_summary, 'main_question', new.main_question, 'recommended_next_action', new.recommended_next_action, 'updated_at', new.updated_at, 'created_at', new.created_at),
+    COALESCE((SELECT txn_id FROM _aipmc_sync_state WHERE id=1), ''),
+    strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`,
+		`CREATE TRIGGER IF NOT EXISTS sync_ideas_delete AFTER DELETE ON ideas
+WHEN EXISTS (SELECT 1 FROM _aipmc_sync_state WHERE id=1 AND remote=0 AND enabled=1)
+BEGIN
+  INSERT INTO _aipmc_sync_outbox (op_id, table_name, record_key, op, base_version, payload_json, txn_id, created_at)
+  VALUES (lower(hex(randomblob(16))), 'ideas', json_array(old.id), 'delete',
+    COALESCE((SELECT version FROM _aipmc_sync_revisions WHERE table_name='ideas' AND record_key=json_array(old.id)), 0),
+    NULL,
+    COALESCE((SELECT txn_id FROM _aipmc_sync_state WHERE id=1), ''),
+    strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`,
+		`CREATE TRIGGER IF NOT EXISTS sync_verification_log_insert AFTER INSERT ON verification_log
+WHEN EXISTS (SELECT 1 FROM _aipmc_sync_state WHERE id=1 AND remote=0 AND enabled=1)
+BEGIN
+  INSERT INTO _aipmc_sync_outbox (op_id, table_name, record_key, op, base_version, payload_json, txn_id, created_at)
+  VALUES (lower(hex(randomblob(16))), 'verification_log', json_array(new.id), 'insert',
+    COALESCE((SELECT version FROM _aipmc_sync_revisions WHERE table_name='verification_log' AND record_key=json_array(new.id)), 0),
+    json_object('id', new.id, 'scene', new.scene, 'device', new.device, 'ksn', new.ksn, 'result', new.result, 'detail', new.detail, 'session_id', new.session_id, 'project', new.project, 'task_id', new.task_id, 'created_at', new.created_at, 'updated_at', new.updated_at),
+    COALESCE((SELECT txn_id FROM _aipmc_sync_state WHERE id=1), ''),
+    strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`,
+		`CREATE TRIGGER IF NOT EXISTS sync_verification_log_update AFTER UPDATE ON verification_log
+WHEN EXISTS (SELECT 1 FROM _aipmc_sync_state WHERE id=1 AND remote=0 AND enabled=1)
+BEGIN
+  INSERT INTO _aipmc_sync_outbox (op_id, table_name, record_key, op, base_version, payload_json, txn_id, created_at)
+  VALUES (lower(hex(randomblob(16))), 'verification_log', json_array(new.id), 'update',
+    COALESCE((SELECT version FROM _aipmc_sync_revisions WHERE table_name='verification_log' AND record_key=json_array(new.id)), 0),
+    json_object('id', new.id, 'scene', new.scene, 'device', new.device, 'ksn', new.ksn, 'result', new.result, 'detail', new.detail, 'session_id', new.session_id, 'project', new.project, 'task_id', new.task_id, 'created_at', new.created_at, 'updated_at', new.updated_at),
+    COALESCE((SELECT txn_id FROM _aipmc_sync_state WHERE id=1), ''),
+    strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`,
+		`CREATE TRIGGER IF NOT EXISTS sync_verification_log_delete AFTER DELETE ON verification_log
+WHEN EXISTS (SELECT 1 FROM _aipmc_sync_state WHERE id=1 AND remote=0 AND enabled=1)
+BEGIN
+  INSERT INTO _aipmc_sync_outbox (op_id, table_name, record_key, op, base_version, payload_json, txn_id, created_at)
+  VALUES (lower(hex(randomblob(16))), 'verification_log', json_array(old.id), 'delete',
+    COALESCE((SELECT version FROM _aipmc_sync_revisions WHERE table_name='verification_log' AND record_key=json_array(old.id)), 0),
+    NULL,
+    COALESCE((SELECT txn_id FROM _aipmc_sync_state WHERE id=1), ''),
+    strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`,
 	}
 	for _, q := range stmts {
 		if _, err := tx.Exec(q); err != nil {
@@ -1147,6 +1414,91 @@ END`,
       WHERE r.table_name='commit_tasks' AND r.record_key=json_array(ct.commit_id, ct.task_id))
   ON CONFLICT(table_name, record_key) DO NOTHING`, baseSeq); err != nil {
 		return fmt.Errorf("sync commit_tasks baseline revisions: %w", err)
+	}
+	// v14 (R5): seed decisions/bugs baselines for existing synced databases.
+	if _, err := tx.Exec(`INSERT INTO _aipmc_sync_revisions (table_name, record_key, version, deleted, base_json)
+  SELECT 'decisions', json_array(id), ?, 0,
+         json_object('id', id, 'title', title, 'date', date, 'status', status, 'background', background,
+           'decision_text', decision_text, 'impact_json', impact_json, 'alternatives_json', alternatives_json,
+           'related_tasks_json', related_tasks_json, 'updates_canon', updates_canon)
+  FROM decisions
+  WHERE COALESCE((SELECT cursor FROM _aipmc_sync_state WHERE id=1), 0) > 0
+    AND NOT EXISTS (SELECT 1 FROM _aipmc_sync_revisions r
+      WHERE r.table_name='decisions' AND r.record_key=json_array(decisions.id))
+  ON CONFLICT(table_name, record_key) DO NOTHING`, baseSeq); err != nil {
+		return fmt.Errorf("sync decisions baseline revisions: %w", err)
+	}
+	if _, err := tx.Exec(`INSERT INTO _aipmc_sync_revisions (table_name, record_key, version, deleted, base_json)
+  SELECT 'bugs', json_array(id), ?, 0,
+         json_object('id', id, 'title', title, 'description', description, 'severity', severity,
+           'status', status, 'commit_id', commit_id, 'task_id', task_id, 'error', error, 'files', files,
+           'root_cause', root_cause, 'fix', fix, 'tags', tags, 'created_at', created_at, 'updated_at', updated_at)
+  FROM bugs
+  WHERE COALESCE((SELECT cursor FROM _aipmc_sync_state WHERE id=1), 0) > 0
+    AND NOT EXISTS (SELECT 1 FROM _aipmc_sync_revisions r
+      WHERE r.table_name='bugs' AND r.record_key=json_array(bugs.id))
+  ON CONFLICT(table_name, record_key) DO NOTHING`, baseSeq); err != nil {
+		return fmt.Errorf("sync bugs baseline revisions: %w", err)
+	}
+	if _, err := tx.Exec(`INSERT INTO _aipmc_sync_revisions (table_name, record_key, version, deleted, base_json)
+  SELECT 'visions', json_array(id), ?, 0,
+         json_object('id', id, 'title', title, 'summary', summary, 'status', status, 'horizon', horizon, 'created_at', created_at, 'updated_at', updated_at)
+  FROM visions
+  WHERE COALESCE((SELECT cursor FROM _aipmc_sync_state WHERE id=1), 0) > 0
+    AND NOT EXISTS (SELECT 1 FROM _aipmc_sync_revisions r
+      WHERE r.table_name='visions' AND r.record_key=json_array(visions.id))
+  ON CONFLICT(table_name, record_key) DO NOTHING`, baseSeq); err != nil {
+		return fmt.Errorf("sync visions baseline revisions: %w", err)
+	}
+	if _, err := tx.Exec(`INSERT INTO _aipmc_sync_revisions (table_name, record_key, version, deleted, base_json)
+  SELECT 'roadmap', json_array(id), ?, 0,
+         json_object('id', id, 'vision_id', vision_id, 'title', title, 'target_date', target_date, 'status', status, 'priority', priority, 'created_at', created_at, 'updated_at', updated_at)
+  FROM roadmap
+  WHERE COALESCE((SELECT cursor FROM _aipmc_sync_state WHERE id=1), 0) > 0
+    AND NOT EXISTS (SELECT 1 FROM _aipmc_sync_revisions r
+      WHERE r.table_name='roadmap' AND r.record_key=json_array(roadmap.id))
+  ON CONFLICT(table_name, record_key) DO NOTHING`, baseSeq); err != nil {
+		return fmt.Errorf("sync roadmap baseline revisions: %w", err)
+	}
+	if _, err := tx.Exec(`INSERT INTO _aipmc_sync_revisions (table_name, record_key, version, deleted, base_json)
+  SELECT 'plans', json_array(id), ?, 0,
+         json_object('id', id, 'roadmap_id', roadmap_id, 'vision_id', vision_id, 'title', title, 'goal', goal, 'status', status, 'priority', priority, 'scope_json', scope_json, 'risks_json', risks_json, 'assumptions_json', assumptions_json, 'task_ids_json', task_ids_json, 'source', source, 'created_at', created_at, 'updated_at', updated_at)
+  FROM plans
+  WHERE COALESCE((SELECT cursor FROM _aipmc_sync_state WHERE id=1), 0) > 0
+    AND NOT EXISTS (SELECT 1 FROM _aipmc_sync_revisions r
+      WHERE r.table_name='plans' AND r.record_key=json_array(plans.id))
+  ON CONFLICT(table_name, record_key) DO NOTHING`, baseSeq); err != nil {
+		return fmt.Errorf("sync plans baseline revisions: %w", err)
+	}
+	if _, err := tx.Exec(`INSERT INTO _aipmc_sync_revisions (table_name, record_key, version, deleted, base_json)
+  SELECT 'principles', json_array(id), ?, 0,
+         json_object('id', id, 'title', title, 'summary', summary, 'kind', kind, 'status', status, 'created_at', created_at, 'updated_at', updated_at)
+  FROM principles
+  WHERE COALESCE((SELECT cursor FROM _aipmc_sync_state WHERE id=1), 0) > 0
+    AND NOT EXISTS (SELECT 1 FROM _aipmc_sync_revisions r
+      WHERE r.table_name='principles' AND r.record_key=json_array(principles.id))
+  ON CONFLICT(table_name, record_key) DO NOTHING`, baseSeq); err != nil {
+		return fmt.Errorf("sync principles baseline revisions: %w", err)
+	}
+	if _, err := tx.Exec(`INSERT INTO _aipmc_sync_revisions (table_name, record_key, version, deleted, base_json)
+  SELECT 'ideas', json_array(id), ?, 0,
+         json_object('id', id, 'title', title, 'summary', summary, 'impact', impact, 'source', source, 'status', status, 'canon_conflict', canon_conflict, 'current_summary', current_summary, 'main_question', main_question, 'recommended_next_action', recommended_next_action, 'updated_at', updated_at, 'created_at', created_at)
+  FROM ideas
+  WHERE COALESCE((SELECT cursor FROM _aipmc_sync_state WHERE id=1), 0) > 0
+    AND NOT EXISTS (SELECT 1 FROM _aipmc_sync_revisions r
+      WHERE r.table_name='ideas' AND r.record_key=json_array(ideas.id))
+  ON CONFLICT(table_name, record_key) DO NOTHING`, baseSeq); err != nil {
+		return fmt.Errorf("sync ideas baseline revisions: %w", err)
+	}
+	if _, err := tx.Exec(`INSERT INTO _aipmc_sync_revisions (table_name, record_key, version, deleted, base_json)
+  SELECT 'verification_log', json_array(id), ?, 0,
+         json_object('id', id, 'scene', scene, 'device', device, 'ksn', ksn, 'result', result, 'detail', detail, 'session_id', session_id, 'project', project, 'task_id', task_id, 'created_at', created_at, 'updated_at', updated_at)
+  FROM verification_log
+  WHERE COALESCE((SELECT cursor FROM _aipmc_sync_state WHERE id=1), 0) > 0
+    AND NOT EXISTS (SELECT 1 FROM _aipmc_sync_revisions r
+      WHERE r.table_name='verification_log' AND r.record_key=json_array(verification_log.id))
+  ON CONFLICT(table_name, record_key) DO NOTHING`, baseSeq); err != nil {
+		return fmt.Errorf("sync verification_log baseline revisions: %w", err)
 	}
 	return tx.Commit()
 }

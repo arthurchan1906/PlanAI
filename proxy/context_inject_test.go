@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
@@ -218,6 +219,7 @@ func TestExtractSessionIDClaudeHeader(t *testing.T) {
 // InjectSessionContext 应注入且 inject_log 记录 header 解析出的 session（不再恒空）。
 func TestInjectSessionContextClaudeHeader(t *testing.T) {
 	dir := t.TempDir()
+	t.Cleanup(pmdb.ResetSharedForTest)
 	if err := os.WriteFile(filepath.Join(dir, "guidelines.md"), []byte("claude guideline\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -465,6 +467,7 @@ func TestBuildFileAssocRelevanceOrder(t *testing.T) {
 // 字节实证）。正确语义：内容未变时重新注入同一 block，SP 全程一致。
 func TestInjectSameContentStillInjectsBlock(t *testing.T) {
 	dir := t.TempDir()
+	t.Cleanup(pmdb.ResetSharedForTest)
 	if err := os.WriteFile(filepath.Join(dir, "guidelines.md"), []byte("test guideline content\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -500,6 +503,7 @@ func TestInjectSameContentStillInjectsBlock(t *testing.T) {
 // S2（HARNESS §1.3）：实际注入的请求写 inject_log 一行；same_content 跳过不写。
 func TestInjectWritesInjectLog(t *testing.T) {
 	dir := t.TempDir()
+	t.Cleanup(pmdb.ResetSharedForTest)
 	if err := os.WriteFile(filepath.Join(dir, "guidelines.md"), []byte("test guideline content\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -580,6 +584,7 @@ func injectLogCount(t *testing.T) int {
 // （原 T7「suppressed 不写表」废弃——实测 98.9% 注入带裁剪，不写表则表恒空）。
 func TestWriteInjectLogSuppressed(t *testing.T) {
 	t.Setenv("PMAI_HOME", t.TempDir())
+	t.Cleanup(pmdb.ResetSharedForTest)
 	if _, err := pmdb.Bootstrap(); err != nil {
 		t.Fatalf("Bootstrap: %v", err)
 	}
@@ -931,6 +936,7 @@ func TestAnchorCacheSweep(t *testing.T) {
 
 func TestInjectRejectsForeignProject(t *testing.T) {
 	root := t.TempDir()
+	t.Cleanup(pmdb.ResetSharedForTest)
 	a, b := filepath.Join(root, "A"), filepath.Join(root, "B")
 	t.Setenv("AIPMC_INJECT", "1")
 	if err := os.MkdirAll(filepath.Join(b, ".pmai"), 0700); err != nil {
@@ -946,7 +952,10 @@ func TestInjectRejectsForeignProject(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(home, "guidelines.md"), []byte(guide), 0600); err != nil {
 			t.Fatal(err)
 		}
-		body := func(path string) []byte { return []byte(fmt.Sprintf(`{"instructions":"review","input":"%s"}`, path)) }
+		body := func(path string) []byte {
+			b, _ := json.Marshal(map[string]string{"instructions": "review", "input": path})
+			return b
+		}
 		own := InjectSessionContext(body(proj+"/.pmai/data"), "codex", nil)
 		if !bytes.Contains(own, []byte(guide)) {
 			t.Errorf("wrong local context: %s", own)

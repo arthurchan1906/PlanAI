@@ -13,7 +13,7 @@ import (
 )
 
 // SchemaVersion is the aipmc DB schema version expected by M3 sync.
-const SchemaVersion = 13
+const SchemaVersion = 14
 
 type tableSpec struct {
 	name        string
@@ -59,6 +59,14 @@ var syncedTables = []tableSpec{
 	{name: "task_notes", pk: []string{"id"}, capture: "key", conflict: "append"},
 	{name: "commits", pk: []string{"id"}, capture: "full", conflict: "field3", allowDelete: true, where: commitSyncWhere},
 	{name: "commit_tasks", pk: []string{"commit_id", "task_id"}, capture: "full", conflict: "field3", allowDelete: true, where: commitTaskSyncWhere},
+	{name: "decisions", pk: []string{"id"}, capture: "full", conflict: "field3", allowDelete: true},
+	{name: "bugs", pk: []string{"id"}, capture: "full", conflict: "field3", allowDelete: true},
+	{name: "plans", pk: []string{"id"}, capture: "full", conflict: "field3", allowDelete: true},
+	{name: "roadmap", pk: []string{"id"}, capture: "full", conflict: "field3", allowDelete: true},
+	{name: "visions", pk: []string{"id"}, capture: "full", conflict: "field3", allowDelete: true},
+	{name: "principles", pk: []string{"id"}, capture: "full", conflict: "field3", allowDelete: true},
+	{name: "ideas", pk: []string{"id"}, capture: "full", conflict: "field3", allowDelete: true},
+	{name: "verification_log", pk: []string{"id"}, capture: "full", conflict: "field3", allowDelete: true},
 }
 
 func specFor(table string) (tableSpec, bool) {

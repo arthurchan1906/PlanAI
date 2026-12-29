@@ -1,11 +1,14 @@
 package session
 
 import (
+	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"aipmc/ai"
+	pmdb "aipmc/db"
 	"aipmc/u"
 )
 
@@ -68,7 +71,34 @@ func dedupeProjects(home string, paths []string) []string {
 	return result
 }
 
+// RunProjectOnce runs one review/reconcile/emerge pipeline pass for a single
+// project. Used by `aipmc daemon` for background session analysis ownership;
+// the project-level lock inside runOnce prevents duplicate concurrent runs.
+// Panics are recovered so one project cannot kill the caller's scheduler.
+func RunProjectOnce(projectPath string, summarizer ai.Summarizer) {
+	defer func() {
+		if r := recover(); r != nil {
+			u.LogShared("PIPELINE", "panic recovered: %v", r)
+		}
+	}()
+	runOnce(projectPath, summarizer)
+}
+
 func runOnce(projectPath string, summarizer ai.Summarizer) {
+	// Per-project session-analysis ownership: only one process may run the
+	// review/reconcile/emerge pipeline for a project at a time (serve primary
+	// vs daemon vs CLI). A held lock means another owner is active; skip this
+	// tick instead of duplicating work.
+	lock, lerr := pmdb.AcquireProcessLock(filepath.Join(projectPath, ".pmai", "session-pipeline.lock"))
+	if lerr != nil {
+		if errors.Is(lerr, pmdb.ErrLockHeld) {
+			u.LogShared("PIPELINE", "project=%s skip: session pipeline owned by another process", projectPath)
+		} else {
+			u.LogShared("PIPELINE", "project=%s skip: pipeline lock error: %v", projectPath, lerr)
+		}
+		return
+	}
+	defer lock.Release()
 	u.LogShared("PIPELINE", "scan start since=24h")
 
 	var result RunResult
@@ -94,7 +124,7 @@ func runOnce(projectPath string, summarizer ai.Summarizer) {
 	var recResult ReconcileResult
 	recErr := retryPipelineBusy(func() error {
 		r, rerr := Reconcile(
-			time.Now().Add(-6 * time.Hour).Format("2006-01-02T15:04:05"),
+			time.Now().Add(-6*time.Hour).Format("2006-01-02T15:04:05"),
 			projectPath,
 		)
 		if rerr == nil {

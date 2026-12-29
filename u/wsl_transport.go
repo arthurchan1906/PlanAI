@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -128,5 +129,8 @@ func isConnectRefused(err error) bool {
 	if errors.As(err, &sysErr) {
 		return isConnectRefused(sysErr.Err)
 	}
-	return false
+	// Windows WSAECONNREFUSED does not satisfy errors.Is(syscall.ECONNREFUSED)
+	// in all Go versions; fall back to the stable OS message.
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "actively refused") || strings.Contains(msg, "connection refused")
 }

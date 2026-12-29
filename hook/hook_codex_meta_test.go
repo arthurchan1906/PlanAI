@@ -63,12 +63,15 @@ func TestExtractFileOpMetaStructuredTools(t *testing.T) {
 	t.Setenv("PMAI_HOME", filepath.Join(root, ".pmai"))
 	projectRootCache = ""
 
-	if meta := extractFileOpMeta("Read", json.RawMessage(`{"file_path":"/abs/outside.go"}`), nil); meta != "" {
+	outside := filepath.Join(t.TempDir(), "outside.go")
+	payload, _ := json.Marshal(map[string]string{"file_path": outside})
+	if meta := extractFileOpMeta("Read", json.RawMessage(payload), nil); meta != "" {
 		t.Fatalf("project-external Read should not write meta, got %q", meta)
 	}
 
 	abs := filepath.Join(root, "EncryptDrive", "x.swift")
-	meta := extractFileOpMeta("Write", json.RawMessage(`{"file_path":"`+abs+`"}`), nil)
+	writePayload, _ := json.Marshal(map[string]string{"file_path": abs})
+	meta := extractFileOpMeta("Write", json.RawMessage(writePayload), nil)
 	var m map[string]any
 	if err := json.Unmarshal([]byte(meta), &m); err != nil {
 		t.Fatalf("unmarshal %q: %v", meta, err)

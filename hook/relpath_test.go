@@ -12,6 +12,7 @@ func TestToRelPath(t *testing.T) {
 	t.Setenv("PMAI_HOME", filepath.Join(root, ".pmai"))
 	projectRootCache = ""
 
+	outsideAbs := filepath.Join(t.TempDir(), "other", "project", "x.go")
 	cases := []struct {
 		in   string
 		want string
@@ -19,7 +20,7 @@ func TestToRelPath(t *testing.T) {
 		{filepath.Join(root, "EncryptDrive", "a.go"), "EncryptDrive/a.go"},
 		{filepath.Join(root, "a.go"), "a.go"},
 		{filepath.Join(root, "..", "outside.go"), ""},
-		{"/Users/other/project/x.go", ""},
+		{outsideAbs, ""},
 		{"EncryptDrive/a.go", "EncryptDrive/a.go"},
 		{"./EncryptDrive/a.go", "EncryptDrive/a.go"},
 		{"../outside.go", "outside.go"},

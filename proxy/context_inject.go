@@ -141,6 +141,7 @@ func init() {
 }
 
 var absPathRe = regexp.MustCompile(`(?:^|[\s"'(<,=]|\\[nrt])(/[^\s"'<>()\\]+)`)
+var winPathRe = regexp.MustCompile(`(?:^|[\s"'(<,=])([A-Za-z]:[\\/][^\s"'<>()|?*]+)`)
 
 func currentInjectProject() string {
 	path, err := pmdb.FindPath()
@@ -172,19 +173,43 @@ func projectRootFromBody(body []byte) string {
 // .pmai path. Avoid repeatedly walking shared ancestors in long transcripts.
 func requestProjectRoots(body []byte) (string, bool) {
 	root := ""
+	mixed := false
 	visited := make(map[string]bool)
-	for _, m := range absPathRe.FindAllStringSubmatch(string(body), -1) {
-		path := filepath.Clean(strings.TrimRight(m[1], ","))
-		for dir := path; dir != "/" && dir != "." && !visited[dir]; dir = filepath.Dir(dir) {
+	text := string(body)
+	home, _ := os.UserHomeDir()
+	home = filepath.Clean(home)
+	add := func(raw string) {
+		path := filepath.Clean(strings.TrimRight(raw, ",.;"))
+		for dir := path; dir != "/" && dir != "." && !visited[dir]; {
 			visited[dir] = true
-			if info, err := os.Stat(filepath.Join(dir, ".pmai")); err == nil && info.IsDir() {
-				if root != "" && root != dir {
-					return "", true
+			isHome := home != "" && strings.EqualFold(filepath.Clean(dir), home)
+			if !isHome {
+				if info, err := os.Stat(filepath.Join(dir, ".pmai")); err == nil && info.IsDir() {
+					if root != "" && root != dir {
+						mixed = true
+					} else {
+						root = dir
+					}
+					break
 				}
-				root = dir
+			}
+			parent := filepath.Dir(dir)
+			if parent == dir {
 				break
 			}
+			dir = parent
 		}
+	}
+	for _, m := range absPathRe.FindAllStringSubmatch(text, -1) {
+		add(m[1])
+	}
+	// Windows drive paths (C:\... or C:/...): absPathRe only matches POSIX
+	// paths, so Codex requests on Windows used to fall back to the proxy cwd.
+	for _, m := range winPathRe.FindAllStringSubmatch(text, -1) {
+		add(m[1])
+	}
+	if mixed {
+		return "", true
 	}
 	return root, false
 }

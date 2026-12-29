@@ -108,6 +108,7 @@ trusted_hash = "sha256:abc"
 func TestWriteCodexProxyProfile_EndToEnd(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	t.Setenv("CODEX_HOME", home+"/.codex")
 	codexDir := home + "/.codex"
 	if err := os.MkdirAll(codexDir, 0755); err != nil {

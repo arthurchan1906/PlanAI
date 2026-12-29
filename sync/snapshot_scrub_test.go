@@ -44,9 +44,10 @@ func TestCreateSnapshotStripsNonSharedData(t *testing.T) {
 	// Shared data (must be kept)
 	exec(`INSERT INTO tasks (id, title, status, priority, phase, acceptance_json, related_docs_json, related_decisions_json, last_note, updated_at, plan_id, created_at) VALUES ('task-keep','Keep task','todo','P1','p','[]','[]','[]','','2026-01-01','plan-1','2026-01-01')`)
 	exec(`INSERT INTO discussion_log (id, session_id, role, source, content, created_at) VALUES ('disc-keep','s1','user','claude-code','shared discussion','2026-01-01T00:00:00Z')`)
+	// Shared project memory (kept since R5): decisions and bugs
+	exec(`INSERT INTO bugs (id, title, description, severity, status, created_at, updated_at) VALUES ('bug-local','BUGSHAREDMARKER','d','major','open','2026-01-01','2026-01-01')`)
+	exec(`INSERT INTO decisions (id, title, date, status, background, decision_text, impact_json, alternatives_json, related_tasks_json) VALUES ('dec-local','DECISIONSHAREDMARKER','2026-01-01','accepted','b','d','[]','[]','[]')`)
 	// Device-local / non-synced data (must be stripped) with unique markers
-	exec(`INSERT INTO bugs (id, title, description, severity, status, created_at, updated_at) VALUES ('bug-local','BUGSECRETMARKER','d','major','open','2026-01-01','2026-01-01')`)
-	exec(`INSERT INTO decisions (id, title, date, status, background, decision_text, impact_json, alternatives_json, related_tasks_json) VALUES ('dec-local','DECISIONSECRETMARKER','2026-01-01','accepted','b','d','[]','[]','[]')`)
 	exec(`INSERT INTO session_summaries (session_id, summary, created_at) VALUES ('sess-local','SESSIONSECRETMARKER','2026-01-01')`)
 	exec(`INSERT INTO inject_log (id, agent, session_id, req_id, ts, hash) VALUES ('inj-1','claude','s1','r1','2026-01-01','h')`)
 	exec(`CREATE TABLE user_scratch (k TEXT, v TEXT)`)
@@ -70,7 +71,7 @@ func TestCreateSnapshotStripsNonSharedData(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, marker := range []string{"BUGSECRETMARKER", "DECISIONSECRETMARKER", "SESSIONSECRETMARKER", "USERSECRETMARKER", "FTSECRETMARKER"} {
+	for _, marker := range []string{"SESSIONSECRETMARKER", "USERSECRETMARKER", "FTSECRETMARKER"} {
 		if bytes.Contains(raw, []byte(marker)) {
 			t.Fatalf("snapshot file still contains %q (stripped data leaked)", marker)
 		}
@@ -88,8 +89,14 @@ func TestCreateSnapshotStripsNonSharedData(t *testing.T) {
 		t.Fatalf("shared discussion lost: %d", n)
 	}
 	for _, q := range []string{
-		`SELECT COUNT(*) FROM bugs`,
-		`SELECT COUNT(*) FROM decisions`,
+		`SELECT COUNT(*) FROM bugs WHERE id='bug-local'`,
+		`SELECT COUNT(*) FROM decisions WHERE id='dec-local'`,
+	} {
+		if n := countOn(t, sdb, q); n != 1 {
+			t.Fatalf("shared project memory lost (%s = %d)", q, n)
+		}
+	}
+	for _, q := range []string{
 		`SELECT COUNT(*) FROM session_summaries`,
 		`SELECT COUNT(*) FROM inject_log`,
 		`SELECT COUNT(*) FROM commits`,

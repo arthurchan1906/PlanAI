@@ -42,7 +42,7 @@ func TestEnableAndBindRejectServerSchemaMismatch(t *testing.T) {
 		ServerURL: "http://aipmc.test", Token: "tok",
 		ProjectID: "prj_test", DeviceID: "dev_a", HTTP: hc,
 	})
-	if err == nil || !strings.Contains(err.Error(), "server schema v12") {
+	if err == nil || !strings.Contains(err.Error(), "server schema v13") {
 		t.Fatalf("EnableSync schema mismatch err = %v", err)
 	}
 	if len(f.snapshots) != 0 {

@@ -2,6 +2,7 @@ package db
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -44,15 +45,16 @@ func TestEnsureSchemaRefusesNewerSchema(t *testing.T) {
 	if err := EnsureSchema(d); err != nil {
 		t.Fatal(err)
 	}
-	mustExecT(t, d, `PRAGMA user_version = 14`)
+	newer := SCHEMA_VERSION + 1
+	mustExecT(t, d, fmt.Sprintf(`PRAGMA user_version = %d`, newer))
 	err := EnsureSchema(d)
 	var tooNew *SchemaTooNewError
-	if !errors.As(err, &tooNew) || tooNew.DBVersion != 14 || tooNew.BinaryVersion != SCHEMA_VERSION {
+	if !errors.As(err, &tooNew) || tooNew.DBVersion != newer || tooNew.BinaryVersion != SCHEMA_VERSION {
 		t.Fatalf("EnsureSchema on newer DB err = %v, want SchemaTooNewError", err)
 	}
 	var v int
-	if err := d.QueryRow("PRAGMA user_version").Scan(&v); err != nil || v != 14 {
-		t.Fatalf("user_version after refused EnsureSchema = %d %v, want 14", v, err)
+	if err := d.QueryRow("PRAGMA user_version").Scan(&v); err != nil || v != newer {
+		t.Fatalf("user_version after refused EnsureSchema = %d %v, want %d", v, err, newer)
 	}
 }
 

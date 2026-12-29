@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	pmdb "aipmc/db"
+	"aipmc/sessionmap"
 	"aipmc/store"
 	"aipmc/u"
 )
@@ -76,6 +77,11 @@ func ProcessGeminiHook() {
 		u.LogShared("HOOK", "json_parse_err src=gemini err=%v", err)
 		os.Exit(0)
 	}
+	cwd := raw.CWD
+	if cwd == "" {
+		cwd, _ = os.Getwd()
+	}
+	_ = sessionmap.Record(raw.SessionID, "gemini-cli", "", cwd)
 	logf("event=%s tool=%s session=%s", raw.Event, raw.ToolName, raw.SessionID)
 
 	switch raw.Event {

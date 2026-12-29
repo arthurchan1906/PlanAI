@@ -8,7 +8,9 @@ import (
 )
 
 func TestSensitiveExtraEnvStoredInCredentialStore(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	Lock()
 	t.Cleanup(Lock)
 

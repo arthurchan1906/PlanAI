@@ -1,4 +1,4 @@
-﻿package proxy
+package proxy
 
 import (
 	"encoding/json"
@@ -7,6 +7,8 @@ import (
 	"log"
 	"net/http"
 	"strings"
+
+	"aipmc/sessionmap"
 )
 
 // =============================================================================
@@ -17,6 +19,7 @@ import (
 // Types (ResponsesRequest, ResponsesResponseWrapper, etc.) are defined in responses.go.
 type CodexAdapter struct {
 	SessionID    string
+	ProjectRoot  string
 	namespaceMap map[string]string // short tool name 鈫?namespace (for MCP tools)
 }
 
@@ -35,8 +38,27 @@ func (a *CodexAdapter) ParseRequest(r *http.Request) (*UnifiedReq, error) {
 		log.Printf("[CODEX] ERROR parsing request: %v 鈥?body: %s", err, preview)
 		return nil, err
 	}
+	u := a.toUnified(&req)
+	// Prefer the persistent hook-written session -> project mapping (session ID
+	// is attribution only, never authentication). Fall back to request paths
+	// and finally the proxy process project only when nothing else resolves.
+	if a.SessionID != "" {
+		if e, ok := sessionmap.Lookup(a.SessionID); ok && e.ProjectRoot != "" {
+			a.ProjectRoot = e.ProjectRoot
+			return u, nil
+		}
+	}
+	// If the body mentions multiple projects (ambiguous) leave ProjectRoot
+	// empty so the emitter skips writing instead of guessing.
+	if root, mixed := requestProjectRoots(body); mixed {
+		a.ProjectRoot = ""
+	} else if root != "" {
+		a.ProjectRoot = root
+	} else if a.ProjectRoot == "" {
+		a.ProjectRoot = currentInjectProject()
+	}
 
-	return a.toUnified(&req), nil
+	return u, nil
 }
 
 func (a *CodexAdapter) toUnified(req *ResponsesRequest) *UnifiedReq {
@@ -199,7 +221,7 @@ func (a *CodexAdapter) ConvertResponse(openaiResp *OpenAIResponse, model string)
 }
 
 func (a *CodexAdapter) NewEmitter(w http.ResponseWriter, model string) Emitter {
-	return NewCodexEmitter(w, model, a.SessionID, a.namespaceMap)
+	return NewCodexEmitter(w, model, a.SessionID, a.ProjectRoot, a.namespaceMap)
 }
 
 // =============================================================================
@@ -501,4 +523,3 @@ func collapseUnifiedSystemMessages(msgs []UnifiedMsg) []UnifiedMsg {
 	out = append(out, rest...)
 	return out
 }
-

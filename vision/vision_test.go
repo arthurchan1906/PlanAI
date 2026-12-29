@@ -32,6 +32,7 @@ func setupVisionTest(t *testing.T, configJSON string) {
 	t.Helper()
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	dir := filepath.Join(home, ".aipmc")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)

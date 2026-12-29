@@ -28,6 +28,8 @@ type ModelRoute struct {
 	ModelOpenAI    string `json:"model_openai,omitempty"`
 	ModelAnthropic string `json:"model_anthropic,omitempty"`
 	ModelResponses string `json:"model_responses,omitempty"` // 真实 Responses 模型名
+	Route          string `json:"route,omitempty"`           // local | gateway | direct (informational/explicit route)
+	Auth           string `json:"auth,omitempty"`            // none | device_secret | device_session | (empty legacy)
 }
 
 // VirtualModel maps a user-facing model name to one or more provider routes.

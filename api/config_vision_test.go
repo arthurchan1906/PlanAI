@@ -18,6 +18,7 @@ import (
 func TestVisionModelConfigRoundTrip(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	t.Setenv("PMAI_HOME", filepath.Join(home, "project"))
 	for _, d := range []string{filepath.Join(home, "project"), filepath.Join(home, "cwd")} {
 		if err := os.MkdirAll(d, 0o755); err != nil {

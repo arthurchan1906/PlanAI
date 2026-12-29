@@ -2,8 +2,10 @@ package db
 
 import (
 	"database/sql"
+	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -39,7 +41,7 @@ func TestPreMigrationBackupCreatedAndReused(t *testing.T) {
 	}
 	if fi, err := os.Stat(backups[0]); err != nil {
 		t.Fatal(err)
-	} else if fi.Mode().Perm() != 0o600 {
+	} else if runtime.GOOS != "windows" && fi.Mode().Perm() != 0o600 {
 		t.Errorf("backup mode = %o, want 600", fi.Mode().Perm())
 	}
 
@@ -91,13 +93,13 @@ func TestInvalidPreMigrationBackupIsNotReused(t *testing.T) {
 	if err := os.MkdirAll(backupDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	// 1) 0 字节同名文件；2) 内容合法但版本不符（user_version=13 却命名为 v9-to-v13）。
-	zero := filepath.Join(backupDir, "pmai-pre-migrate-v9-to-v13-20200101-000000.db")
+	// 1) 0 字节同名文件；2) 内容合法但版本不符（当前 schema 却命名为 v9-to-v当前）。
+	curTag := fmt.Sprintf("pmai-pre-migrate-v9-to-v%d", SCHEMA_VERSION)
+	zero := filepath.Join(backupDir, curTag+"-20200101-000000.db")
 	if err := os.WriteFile(zero, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	// 此时 d 仍是 v13；拷出的 wrong 备份 user_version=13，但文件名声称是 v9→v13。
-	wrong := filepath.Join(backupDir, "pmai-pre-migrate-v9-to-v13-20200102-000000.db")
+	wrong := filepath.Join(backupDir, curTag+"-20200102-000000.db")
 	if _, err := d.Exec("VACUUM INTO ?", wrong); err != nil {
 		t.Fatal(err)
 	}
@@ -106,7 +108,7 @@ func TestInvalidPreMigrationBackupIsNotReused(t *testing.T) {
 	if err := EnsureSchemaIfNeeded(d); err != nil {
 		t.Fatalf("upgrade with invalid leftovers: %v", err)
 	}
-	all, _ := filepath.Glob(filepath.Join(backupDir, "pmai-pre-migrate-v9-to-v13-*.db"))
+	all, _ := filepath.Glob(filepath.Join(backupDir, curTag+"-*.db"))
 	valid := 0
 	for _, f := range all {
 		if validPreMigrationBackup(f, 9) {
@@ -198,8 +200,9 @@ func TestMigrationBackupDir(t *testing.T) {
 		{"/tmp/x/pmai.db", "/tmp/x/backups"},
 	}
 	for _, c := range cases {
-		if got := MigrationBackupDir(c.db); got != c.want {
-			t.Errorf("MigrationBackupDir(%q) = %q, want %q", c.db, got, c.want)
+		want := filepath.Clean(filepath.FromSlash(c.want))
+		if got := MigrationBackupDir(c.db); got != want {
+			t.Errorf("MigrationBackupDir(%q) = %q, want %q", c.db, got, want)
 		}
 	}
 }

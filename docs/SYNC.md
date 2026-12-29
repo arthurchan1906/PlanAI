@@ -14,6 +14,14 @@
 | ✅ | `task_notes` | append-only（仅 INSERT，删除不传播） |
 | ✅ | `commits` | 一 commit_hash 一行；canonical id `commit-<sha256(json_array(commit_hash))[:16]>`；field3 + review/test 严格者胜；仅完整 40/64 位 SHA 进入同步 |
 | ✅ | `commit_tasks` | commit↔task 多对多关系（替代 `commits.task_id` 作为权威关系；`commits.task_id` 仅兼容镜像） |
+| ✅ | `decisions` | R5 / schema v14：full capture + field3（`date` 取较早等通用规则），整行含背景/决策/影响/备选/关联任务；支持删除（tombstone） |
+| ✅ | `bugs` | R5 / schema v14：full capture + field3，整行含描述/严重度/状态/根因/修复/标签/关联 commit/task；支持删除（tombstone） |
+| ✅ | `plans` / `roadmap` / `visions` / `principles` | R5 / schema v14：规划与长期记忆表，full capture + field3，整行同步，支持删除 |
+| ✅ | `ideas` / `verification_log` | R5 / schema v14：想法与验证记录，full capture + field3，整行同步，支持删除 |
+| 📜 | `_aipmc_server_history`（服务端） | 每次 accepted 变更按 (table,key,version) 记录独立历史行（op_id/actor/时间/完整 payload），rebaseline 清理 changes 日志时**不会删除**历史 |
+
+> R5 起同步 schema 为 **v14**（新增 decisions/bugs 共享表与触发器）。旧 v13 设备需与
+> 服务端一起升级；已同步库首次打开 v14 会执行迁移前自动备份、补装触发器并回填基线 revisions。
 
 不同步：`_aipmc_*` 系统表、FTS 派生索引、`vectors`、`inject_log`、`agent_status` 等
 设备本地/派生数据。

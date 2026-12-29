@@ -77,6 +77,7 @@ func TestStatusRemoteCheckStates(t *testing.T) {
 	t.Cleanup(pmdb.Lock)
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	t.Setenv("AIPMC_SYNC_TOKEN", "")
 	f := newFreshFakeServer()
 	root, _ := bootstrapMaster(t, f, home, "projCheck")

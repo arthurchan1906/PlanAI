@@ -122,7 +122,8 @@ func TestUpstreamDoctorSkipsNonLoopback(t *testing.T) {
 }
 
 func TestDoctorProjectPath(t *testing.T) {
-	if got := doctorProjectPath("/tmp/proj/.pmai/data/pmai.db", "/tmp/other"); got != "/tmp/proj" {
+	want := filepath.Clean(filepath.FromSlash("/tmp/proj"))
+	if got := doctorProjectPath("/tmp/proj/.pmai/data/pmai.db", "/tmp/other"); got != want {
 		t.Fatalf("db path root = %q", got)
 	}
 	if got := doctorProjectPath("", "/tmp/other"); got != "/tmp/other" {

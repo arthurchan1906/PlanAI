@@ -4,6 +4,7 @@ package sync
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -193,13 +194,42 @@ func (c *Client) Status(ctx context.Context, projectID string) (RemoteStatus, er
 	return st, nil
 }
 
+// gzipRequestThreshold is the push body size above which the client sends
+// Content-Encoding: gzip (text JSON with large discussion metadata usually
+// compresses 5-10x; the server decompresses transparently and enforces its
+// 8 MiB limit on the decompressed body).
+const gzipRequestThreshold = 64 << 10
+
+// postJSON sends a JSON body, gzip-compressing it when it is large.
+func (c *Client) postJSON(ctx context.Context, path string, body []byte) (*http.Response, error) {
+	if len(body) < gzipRequestThreshold {
+		return c.do(ctx, http.MethodPost, path, bytes.NewReader(body))
+	}
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	if _, err := zw.Write(body); err != nil {
+		return nil, err
+	}
+	if err := zw.Close(); err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL+path, &buf)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.bearerToken())
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Content-Encoding", "gzip")
+	return c.httpClient().Do(req)
+}
+
 func (c *Client) Push(ctx context.Context, projectID string, schemaVersion int, epoch int64, ops []Op) (PushResult, error) {
 	var res PushResult
 	body, err := json.Marshal(map[string]any{"schema_version": schemaVersion, "baseline_epoch": epoch, "ops": ops})
 	if err != nil {
 		return res, err
 	}
-	resp, err := c.do(ctx, http.MethodPost, "/api/v1/projects/"+url.PathEscape(projectID)+"/sync/push", bytes.NewReader(body))
+	resp, err := c.postJSON(ctx, "/api/v1/projects/"+url.PathEscape(projectID)+"/sync/push", body)
 	if err != nil {
 		return res, err
 	}

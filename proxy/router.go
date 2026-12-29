@@ -17,6 +17,7 @@ type Route struct {
 	RealModel string // real model name for the target protocol
 	BaseURL   string // provider's base URL for the target protocol
 	APIKey    string // resolved API key
+	Auth      string // explicit auth mode from the model route ("none" strips inbound auth)
 }
 
 // ModelRouter resolves virtual model names to provider destinations.
@@ -156,6 +157,7 @@ func (r *ModelRouter) buildRoute(reg *pmdb.ModelRegistry, rt *pmdb.ModelRoute, p
 		RealModel: realModel,
 		BaseURL:   baseURL,
 		APIKey:    apiKey,
+		Auth:      rt.Auth,
 	}
 }
 
@@ -322,27 +324,27 @@ func (r *ModelRouter) ListCodexModels() []map[string]any {
 		providers := joinedProviders(&vm)
 
 		models = append(models, map[string]any{
-			"slug":                        slug,
-			"display_name":                display,
-			"description":                 fmt.Sprintf("Virtual model via %s", providers),
-			"shell_type":                  shellType,
-			"visibility":                  "list",
-			"supported_in_api":            true,
-			"priority":                    vm.Priority,
-			"base_instructions":           "",
+			"slug":                         slug,
+			"display_name":                 display,
+			"description":                  fmt.Sprintf("Virtual model via %s", providers),
+			"shell_type":                   shellType,
+			"visibility":                   "list",
+			"supported_in_api":             true,
+			"priority":                     vm.Priority,
+			"base_instructions":            "",
 			"supports_reasoning_summaries": len(reasonLevels) > 0,
-			"default_reasoning_summary":   "none",
-			"default_reasoning_level":     defReasonLevel,
-			"supported_reasoning_levels":  reasonLevels,
-			"support_verbosity":           false,
+			"default_reasoning_summary":    "none",
+			"default_reasoning_level":      defReasonLevel,
+			"supported_reasoning_levels":   reasonLevels,
+			"support_verbosity":            false,
 			"truncation_policy": map[string]any{
 				"mode":  "tokens",
 				"limit": maxTokens,
 			},
-			"supports_parallel_tool_calls":  true,
-			"supports_search_tool":          false,
-			"web_search_tool_type":          "text",
-			"experimental_supported_tools":  []string{},
+			"supports_parallel_tool_calls": true,
+			"supports_search_tool":         false,
+			"web_search_tool_type":         "text",
+			"experimental_supported_tools": []string{},
 		})
 	}
 	return models

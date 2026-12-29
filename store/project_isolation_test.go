@@ -14,6 +14,7 @@ import (
 // mutates cwd, so this isolation must come from the explicit projectPath.
 func TestProjectIsolation(t *testing.T) {
 	root := t.TempDir()
+	t.Cleanup(pmdb.ResetSharedForTest)
 	projA := filepath.Join(root, "A")
 	projB := filepath.Join(root, "B")
 	for _, p := range []string{projA, projB} {
@@ -55,6 +56,7 @@ func TestProjectIsolation(t *testing.T) {
 // leaks file_touch/same_session edges into the home project's database.
 func TestProjectIsolationGraphEdges(t *testing.T) {
 	root := t.TempDir()
+	t.Cleanup(pmdb.ResetSharedForTest)
 	projA := filepath.Join(root, "A")
 	projB := filepath.Join(root, "B")
 	for _, p := range []string{projA, projB} {

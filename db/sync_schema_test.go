@@ -125,8 +125,8 @@ func TestUpgradeV9ToV10CreatesSyncSchema(t *testing.T) {
 		}
 	}
 	var n int
-	if err := d.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND name LIKE 'sync_%'").Scan(&n); err != nil || n != 15 {
-		t.Fatalf("sync triggers = %d %v, want 15 (discussion_log 2 + links 3 + tasks 3 + task_notes 1 + commits 3 + commit_tasks 3)", n, err)
+	if err := d.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND name LIKE 'sync_%'").Scan(&n); err != nil || n != 39 {
+		t.Fatalf("sync triggers = %d %v, want 39 (base 15 + decisions/bugs/plans/roadmap/visions/principles/ideas/verification_log 8*3)", n, err)
 	}
 }
 

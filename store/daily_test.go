@@ -12,6 +12,10 @@ import (
 func setupDailyDB(t *testing.T) {
 	t.Helper()
 	home := t.TempDir()
+	t.Cleanup(pmdb.ResetSharedForTest)
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("AIPMC_LOG", "off")
 	if err := os.MkdirAll(filepath.Join(home, "data"), 0755); err != nil {
 		t.Fatal(err)
 	}

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	pmdb "aipmc/db"
+	"aipmc/sessionmap"
 	"aipmc/store"
 	"aipmc/u"
 )
@@ -95,6 +96,11 @@ func ProcessCodexHook() {
 		u.LogShared("HOOK", "json_parse_err src=codex err=%v", err)
 		os.Exit(0)
 	}
+	cwd := raw.CWD
+	if cwd == "" {
+		cwd, _ = os.Getwd()
+	}
+	_ = sessionmap.Record(raw.SessionID, "codex-cli", "", cwd)
 
 	// Resolve user prompt from whichever field has content.
 	userPrompt := u.FirstNonEmpty(raw.Prompt, raw.Message, raw.Content, raw.Query)

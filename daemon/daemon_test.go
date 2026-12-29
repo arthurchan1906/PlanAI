@@ -1,0 +1,242 @@
+package daemon
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	pmdb "aipmc/db"
+	syncpkg "aipmc/sync"
+)
+
+type reportCapture struct {
+	mu      sync.Mutex
+	reports []syncpkg.DeviceReport
+	auth    []string
+}
+
+func (c *reportCapture) add(auth string, rep syncpkg.DeviceReport) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.auth = append(c.auth, auth)
+	c.reports = append(c.reports, rep)
+}
+
+func newDaemonTestServer(t *testing.T, cap *reportCapture) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/device/v1/identity" {
+			json.NewEncoder(w).Encode(map[string]any{
+				"protocol_version": 1, "server_id": "srv_test", "instance_generation": 7,
+			})
+			return
+		}
+		auth := r.Header.Get("Authorization")
+		if auth != "Bearer tok" {
+			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+			return
+		}
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/sync/report"):
+			var rep syncpkg.DeviceReport
+			body, _ := io.ReadAll(r.Body)
+			if err := json.Unmarshal(body, &rep); err != nil {
+				http.Error(w, `{"error":"bad json"}`, http.StatusBadRequest)
+				return
+			}
+			cap.add(auth, rep)
+			json.NewEncoder(w).Encode(map[string]any{"ok": true, "received_at": "2026-12-29T15:00:00Z"})
+		case strings.HasSuffix(r.URL.Path, "/sync/push"):
+			io.Copy(io.Discard, r.Body)
+			json.NewEncoder(w).Encode(map[string]any{
+				"results": []any{}, "head_seq": 1, "baseline_seq": 1, "baseline_epoch": 1,
+			})
+		case strings.HasSuffix(r.URL.Path, "/sync/pull"):
+			json.NewEncoder(w).Encode(map[string]any{
+				"changes": []any{}, "next_seq": 1, "has_more": false,
+				"head_seq": 1, "baseline_seq": 1, "baseline_epoch": 1,
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+}
+
+func setupDaemonProject(t *testing.T, home, serverURL string) string {
+	t.Helper()
+	root := filepath.Join(home, "proj")
+	t.Setenv("PMAI_HOME", filepath.Join(root, ".pmai"))
+	if _, err := pmdb.Bootstrap(); err != nil {
+		t.Fatal(err)
+	}
+	db, err := pmdb.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`UPDATE _aipmc_sync_state SET enabled=1, remote=0, cursor=1, txn_id='' WHERE id=1`); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	db.Close()
+	if err := syncpkg.SaveConfig(root, syncpkg.Config{
+		ServerURL: serverURL, ProjectID: "prj_test", DeviceID: "dev_daemon",
+		BaselineSeq: 1, BaselineEpoch: 1, Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := pmdb.SaveProject(pmdb.ProjectEntry{Path: root, Name: "proj", ProjectID: "prj_test"}); err != nil {
+		t.Fatal(err)
+	}
+	return root
+}
+
+func TestDaemonOnceSyncsAndReports(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("AIPMC_SYNC_TOKEN", "tok")
+	cap := &reportCapture{}
+	srv := newDaemonTestServer(t, cap)
+	defer srv.Close()
+	root := setupDaemonProject(t, home, srv.URL)
+
+	projects := DiscoverProjects()
+	if len(projects) != 1 || projects[0].Root != root || projects[0].ProjectID != "prj_test" {
+		t.Fatalf("DiscoverProjects = %+v", projects)
+	}
+	if err := Run(context.Background(), Options{Once: true, Version: "test-ver", Logf: t.Logf}); err != nil {
+		t.Fatalf("Run once: %v", err)
+	}
+	cap.mu.Lock()
+	defer cap.mu.Unlock()
+	if len(cap.reports) != 1 {
+		t.Fatalf("reports = %d, want 1", len(cap.reports))
+	}
+	rep := cap.reports[0]
+	if cap.auth[0] != "Bearer tok" {
+		t.Fatalf("report auth = %q", cap.auth[0])
+	}
+	if rep.InstanceGeneration != 7 || rep.BaselineEpoch != 1 || rep.Cursor != 1 ||
+		rep.OutboxCount != 0 || rep.ConflictCount != 0 || rep.ErrorClass != "" ||
+		rep.ClientVersion != "test-ver" || rep.LastSuccessAt == "" {
+		t.Fatalf("report payload = %+v", rep)
+	}
+	if _, err := time.Parse(time.RFC3339, rep.LastSuccessAt); err != nil {
+		t.Fatalf("last_success_at not RFC3339: %q", rep.LastSuccessAt)
+	}
+}
+
+func TestDaemonSkipsProjectWhenOwnerLockHeld(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("AIPMC_SYNC_TOKEN", "tok")
+	cap := &reportCapture{}
+	srv := newDaemonTestServer(t, cap)
+	defer srv.Close()
+	root := setupDaemonProject(t, home, srv.URL)
+
+	lock, err := pmdb.AcquireProcessLock(projectLockPath(root))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Release()
+	err = Run(context.Background(), Options{Once: true, Logf: t.Logf})
+	if err == nil || !strings.Contains(err.Error(), "lock") && !strings.Contains(err.Error(), "in use") {
+		t.Fatalf("Run once with held project lock = %v, want lock error", err)
+	}
+	if len(cap.reports) != 0 {
+		t.Fatalf("reports sent despite held lock: %+v", cap.reports)
+	}
+}
+
+func TestDaemonContinuousReportsAndStops(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("AIPMC_SYNC_TOKEN", "tok")
+	cap := &reportCapture{}
+	srv := newDaemonTestServer(t, cap)
+	defer srv.Close()
+	root := setupDaemonProject(t, home, srv.URL)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- Run(ctx, Options{
+			ScanInterval:   20 * time.Millisecond,
+			ReportInterval: 40 * time.Millisecond,
+			ReviewInterval: -1, // disable session pipeline in this test
+			Version:        "cont-ver",
+			Logf:           t.Logf,
+		})
+	}()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		cap.mu.Lock()
+		n := len(cap.reports)
+		cap.mu.Unlock()
+		if n > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			cancel()
+			t.Fatal("no report received in continuous mode")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run continuous returned: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("daemon did not stop after cancel")
+	}
+	// Locks are released on stop so a new owner can take over.
+	plock, err := pmdb.AcquireProcessLock(projectLockPath(root))
+	if err != nil {
+		t.Fatalf("project lock still held after stop: %v", err)
+	}
+	plock.Release()
+	glock, err := pmdb.AcquireProcessLock(filepath.Join(home, ".aipmc", "daemon.lock"))
+	if err != nil {
+		t.Fatalf("global daemon lock still held after stop: %v", err)
+	}
+	glock.Release()
+}
+
+func TestDaemonGlobalSingletonLock(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("AIPMC_SYNC_TOKEN", "tok")
+	cap := &reportCapture{}
+	srv := newDaemonTestServer(t, cap)
+	defer srv.Close()
+	setupDaemonProject(t, home, srv.URL)
+
+	// Hold the global daemon lock directly.
+	lock, err := pmdb.AcquireProcessLock(filepath.Join(home, ".aipmc", "daemon.lock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Release()
+	err = Run(context.Background(), Options{Once: true, Logf: t.Logf})
+	if err == nil || !strings.Contains(err.Error(), "already running") {
+		t.Fatalf("Run with held global lock = %v, want already running", err)
+	}
+}
+
+var _ = sql.ErrNoRows
+var _ = os.ErrNotExist

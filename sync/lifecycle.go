@@ -457,6 +457,30 @@ func Bind(ctx context.Context, opts BindOptions) (BindResult, error) {
 	}
 	res.BaselineSeq = st.BaselineSeq
 	res.BaselineEpoch = st.BaselineEpoch
+	// Replacing an existing database runs under the maintenance protocol:
+	// new-version entrypoints check the marker/lock before opening and back
+	// off while we probe, archive and swap. Acquiring here (before any local
+	// reopen below) keeps the whole replace window covered until config is
+	// saved; the owner is allowed to reopen via pmdb.OpenPath during Bind.
+	if statErr == nil {
+		// Project-level sync ownership: aipmc daemon / serve worker hold
+		// <root>/.pmai/sync/daemon.lock while a sync loop is running. Replacing
+		// the DB while another process writes it is unsafe — require the owner
+		// to stop first (Windows rename also fails with handles open).
+		ownerLock, oerr := pmdb.AcquireProcessLock(filepath.Join(opts.ProjectRoot, ".pmai", "sync", "daemon.lock"))
+		if oerr != nil {
+			if errors.Is(oerr, pmdb.ErrLockHeld) {
+				return res, fmt.Errorf("project sync worker/daemon is running for %s; stop it before bind", opts.ProjectRoot)
+			}
+			return res, fmt.Errorf("acquire project sync lock: %w", oerr)
+		}
+		defer ownerLock.Release()
+		maint, merr := pmdb.BeginMaintenance(opts.DBPath, "sync bind replace")
+		if merr != nil {
+			return res, merr
+		}
+		defer maint.Release()
+	}
 	if rebind && !opts.HardDiscard {
 		// Make sure the old DB is at the current schema before archiving so
 		// the ATTACH-based preservation sees identical tables/columns.

@@ -7,6 +7,7 @@ import (
 
 func TestInjectLogSchemaAndRoundTrip(t *testing.T) {
 	t.Setenv("PMAI_HOME", t.TempDir())
+	t.Cleanup(ResetSharedForTest)
 	if _, err := Bootstrap(); err != nil {
 		t.Fatalf("Bootstrap: %v", err)
 	}

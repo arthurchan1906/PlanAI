@@ -11,6 +11,7 @@ import (
 	"time"
 
 	pmdb "aipmc/db"
+	"aipmc/sessionmap"
 	"aipmc/store"
 	"aipmc/u"
 )
@@ -52,12 +53,15 @@ func ProcessClaudeHook() {
 		// 该键，导致两者皆空，T3b 空 metadata 修复与结构化 desc 实际未生效。
 		// 结构化常用字段改为 parseClaudeToolInput(raw.ToolInputRaw) 解析。
 		ToolInputRaw json.RawMessage `json:"tool_input"`
-		ToolResponse toolResponse `json:"tool_response"`
+		ToolResponse toolResponse    `json:"tool_response"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		fmt.Fprintf(os.Stderr, "[aipm-claude %s] JSON parse FAILED: %v — raw(first 200): %s\n", now, err, u.SafePrefix(string(data), 200))
 		u.LogShared("HOOK", "json_parse_err src=claude err=%v", err)
 		os.Exit(0)
+	}
+	if cwd, err := os.Getwd(); err == nil {
+		_ = sessionmap.Record(raw.SessionID, "claude-code", "", cwd)
 	}
 
 	// Capture assistant text from PostToolUse and Stop events.
@@ -466,8 +470,8 @@ func (t *toolResponse) UnmarshalJSON(b []byte) error {
 // tool_input 保留完整原始 JSON；超过 2KB 时降级为仅 tool_name，保证合法 JSON。
 func postToolMetaJSON(toolName string, toolInput json.RawMessage) string {
 	meta := struct {
-		Type     string          `json:"_type"`
-		ToolName string          `json:"tool_name"`
+		Type      string          `json:"_type"`
+		ToolName  string          `json:"tool_name"`
 		ToolInput json.RawMessage `json:"tool_input,omitempty"`
 	}{Type: "post_tool", ToolName: toolName}
 	if len(toolInput) > 0 && len(toolInput) <= 2048 && json.Valid(toolInput) {

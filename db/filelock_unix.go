@@ -25,6 +25,24 @@ func acquireRegistryLock(path string) (*registryLock, error) {
 	return &registryLock{f: f}, nil
 }
 
+// acquireRegistryLockNonBlocking is the non-blocking variant: it returns
+// ErrLockHeld instead of waiting when another process (or another open file
+// description) holds the lock.
+func acquireRegistryLockNonBlocking(path string) (*registryLock, error) {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0644)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		f.Close()
+		if err == syscall.EWOULDBLOCK || err == syscall.EAGAIN {
+			return nil, ErrLockHeld
+		}
+		return nil, err
+	}
+	return &registryLock{f: f}, nil
+}
+
 func (l *registryLock) release() {
 	if l == nil || l.f == nil {
 		return
