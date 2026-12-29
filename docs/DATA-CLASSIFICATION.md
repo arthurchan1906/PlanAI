@@ -12,7 +12,12 @@
 
 任何表加入共享同步前必须补齐：冲突/删除语义、历史回填归属、重绑保留清单、两端注册表与迁移测试。
 
-## 1. 当前增量同步六表（shared，R0-C 起进入共享基线的唯一数据源）
+> 2026-12-29 R5 更新：schema v14 起共享同步表已从六表扩展到 14 张（新增
+> decisions / bugs / plans / roadmap / visions / principles / ideas / verification_log）；
+> 下文第 1/2 节为 R0-C 时点记录，具体以 `sync/engine.go` syncedTables 与
+> `aipmc-server/syncsvc/registry.go` Registry 为准。
+
+## 1. 当前增量同步六表（shared，R0-C 时点；R5 已扩展至 14 表）
 
 | 表 | 捕获/冲突 | 关键字段与备注 | 统计（真实库） |
 |---|---|---|---|

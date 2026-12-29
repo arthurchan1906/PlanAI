@@ -7,7 +7,7 @@ import (
 )
 
 // sharedSnapshotTables are the only tables whose rows belong in the uploaded
-// shared baseline (the six synced tables).
+// shared baseline (the synced tables in Registry; schema v14 has 14).
 var sharedSnapshotTables = map[string]bool{
 	"discussion_log":   true,
 	"links":            true,

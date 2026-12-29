@@ -11,6 +11,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"aipmc/sessionmap"
 	"aipmc/store"
 
 	"golang.org/x/text/encoding/simplifiedchinese"
@@ -59,6 +60,9 @@ func ProcessHook() {
 
 	raw, data := parseHookData(data)
 	sid := firstNonEmpty(raw.SessionID, raw.ConversationID)
+	if cwd, err := os.Getwd(); err == nil {
+		_ = sessionmap.Record(sid, "cursor", "", cwd)
+	}
 	transcriptPath := extractTranscriptPath(data)
 	logf("event=%s session=%s tool=%s prompt=%dch text=%dch transcript=%s", raw.Event, sid, raw.ToolName, len(raw.Prompt), len(raw.Text), transcriptPath)
 

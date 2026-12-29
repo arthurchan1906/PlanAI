@@ -11,6 +11,7 @@ import (
 	"time"
 
 	pmdb "aipmc/db"
+	"aipmc/sessionmap"
 	"aipmc/store"
 	"aipmc/u"
 )
@@ -121,6 +122,9 @@ func ProcessOpencodeHook() {
 	// Resolve session_id: top-level session_id is set by our plugin bridge,
 	// but may also be found in _raw_input.sessionID (opencode uses camelCase).
 	sid := resolveSessionID(raw.SessionID, raw.RawInput, raw.RawEvent)
+	if cwd, err := os.Getwd(); err == nil {
+		_ = sessionmap.Record(sid, "opencode", "", cwd)
+	}
 
 	// logf("event=%s session=%s", raw.Event, sid)
 

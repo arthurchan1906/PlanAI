@@ -68,13 +68,14 @@ type PushResult struct {
 
 // Change is one entry of the server change log.
 type Change struct {
-	Seq     int64   `json:"seq"`
-	OpID    string  `json:"op_id"`
-	Table   string  `json:"table"`
-	Key     string  `json:"key"`
-	Op      string  `json:"op"`
-	Payload *string `json:"payload"`
-	TxnID   string  `json:"txn_id"`
+	Seq        int64   `json:"seq"`
+	OpID       string  `json:"op_id"`
+	Table      string  `json:"table"`
+	Key        string  `json:"key"`
+	Op         string  `json:"op"`
+	Payload    *string `json:"payload"`
+	TxnID      string  `json:"txn_id"`
+	ChunkTotal int     `json:"chunk_total,omitempty"`
 }
 
 // PullResult is the response of /sync/pull.
