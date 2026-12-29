@@ -157,8 +157,9 @@ func syncCommand(args []string) int {
 		if err := fs.Parse(args[1:]); err != nil {
 			return 1
 		}
-		if strings.TrimSpace(*token) == "" {
-			*token = syncpkg.CredentialToken()
+		if strings.TrimSpace(*serverURL) == "" || strings.TrimSpace(*token) == "" || strings.TrimSpace(*projectID) == "" {
+			cfg, _ := syncpkg.LoadConfig(projectRoot)
+			*serverURL, *token, *projectID = resolveBindFlags(cfg, *serverURL, *token, *projectID)
 		}
 		if *projectID == "" {
 			fmt.Fprintln(os.Stderr, "sync bind: --project-id is required")
@@ -291,6 +292,22 @@ func syncCommand(args []string) int {
 		fmt.Fprintf(os.Stderr, "unknown sync command %q\n", args[0])
 		return 1
 	}
+}
+
+// resolveBindFlags fills empty --server/--token/--project-id values from the
+// local .pmai/sync.json (project_id/server_url and ResolveToken), so a rebind
+// can be done as `aipmc sync bind --yes`. Explicit flags/env still win.
+func resolveBindFlags(cfg syncpkg.Config, serverURL, token, projectID string) (string, string, string) {
+	if strings.TrimSpace(serverURL) == "" {
+		serverURL = cfg.ServerURL
+	}
+	if strings.TrimSpace(projectID) == "" {
+		projectID = cfg.ProjectID
+	}
+	if strings.TrimSpace(token) == "" {
+		token = syncpkg.ResolveToken(cfg)
+	}
+	return serverURL, token, projectID
 }
 
 // resolveSyncDeviceID returns the machine identity from --device-id, env
