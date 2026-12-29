@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -1239,5 +1240,283 @@ func assertCount(t *testing.T, db *sql.DB, query string, want int) {
 	}
 	if got != want {
 		t.Fatalf("%s = %d, want %d", query, got, want)
+	}
+}
+
+func getSyncStatus(t *testing.T, baseURL, token, projectID string) map[string]any {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodGet, baseURL+"/api/v1/projects/"+projectID+"/sync/status", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(resp.Body)
+		t.Fatalf("sync status = %d: %s", resp.StatusCode, b)
+	}
+	var out map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func postRebaseline(t *testing.T, baseURL, token, projectID string) map[string]any {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodPost, baseURL+"/api/v1/projects/"+projectID+"/sync/rebaseline", strings.NewReader(`{"confirm":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(resp.Body)
+		t.Fatalf("rebaseline = %d: %s", resp.StatusCode, b)
+	}
+	var out map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// TestRealServerRebaselineE2E covers the M3 follow-up on the real server:
+// explicit rebaseline (baseline_seq = old head, epoch+1, changes cleared),
+// stale-epoch rejection (409 → ErrRebindRequired → worker stops), status
+// rebind_required, and Bind rebind preserving non-synced tables, local-only
+// rows and replaying the pending outbox, then convergence across devices.
+//
+// Opt-in: AIPMC_REAL_E2E=1 go test -count=1 -v -run TestRealServerRebaselineE2E ./sync
+func TestRealServerRebaselineE2E(t *testing.T) {
+	if os.Getenv("AIPMC_REAL_E2E") != "1" {
+		t.Skip("set AIPMC_REAL_E2E=1 to run the real aipmc-server E2E")
+	}
+	if testing.Short() {
+		t.Skip("real E2E skipped in -short mode")
+	}
+	baseURL, _ := startRealServer(t)
+	const (
+		token     = "e2e-token-20261228"
+		projectID = "prj_rebaseline"
+	)
+	ctx := context.Background()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	client := NewClient(baseURL, token)
+	workerOpts := func(db *sql.DB, epoch int64) WorkerOptions {
+		return WorkerOptions{DB: db, ProjectID: projectID, Client: client, Pause: 2 * time.Millisecond, BaselineEpoch: epoch}
+	}
+	taskInsert := `INSERT INTO tasks (id, title, status, priority, phase, acceptance_json, related_docs_json, related_decisions_json, last_note, updated_at, roadmap_id, plan_id, created_at) VALUES (?, ?, 'in_progress', 'P1', 'p', '[]', '[]', '[]', '', '2026-12-29', NULL, 'plan-1', '2026-12-29')`
+
+	// A (master): 2 tasks + a local-only bug, then enable sync.
+	rootA := filepath.Join(home, "projA")
+	t.Setenv("PMAI_HOME", filepath.Join(rootA, ".pmai"))
+	if _, err := pmdb.Bootstrap(); err != nil {
+		t.Fatal(err)
+	}
+	dbPathA, err := pmdb.FindPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dbA, err := pmdb.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	execT(t, dbA, taskInsert, "task-1", "Task 1")
+	execT(t, dbA, taskInsert, "task-2", "Task 2")
+	execT(t, dbA, `INSERT INTO bugs (id, title, description, severity, status, created_at, updated_at) VALUES ('bug-a','bug A','d','major','open','2026-12-29','2026-12-29')`)
+	if _, err := EnableSync(ctx, EnableOptions{
+		DB: dbA, DBPath: dbPathA, ProjectRoot: rootA,
+		ServerURL: baseURL, Token: token, ProjectID: projectID, DeviceID: "dev_a", ProjectName: "Rebaseline",
+	}); err != nil {
+		t.Fatalf("EnableSync: %v", err)
+	}
+	dbA.Close()
+
+	// B: fresh bind from the baseline.
+	rootB := filepath.Join(home, "projB")
+	t.Setenv("PMAI_HOME", filepath.Join(rootB, ".pmai"))
+	if _, err := Bind(ctx, BindOptions{
+		ProjectRoot: rootB, DBPath: filepath.Join(rootB, ".pmai", "data", "pmai.db"),
+		ServerURL: baseURL, Token: token, ProjectID: projectID, DeviceID: "dev_b",
+	}); err != nil {
+		t.Fatalf("Bind B: %v", err)
+	}
+
+	// A records a full-hash commit + relation; B creates a task; exchange so
+	// head_seq > baseline_seq.
+	hash := strings.Repeat("f", 40)
+	commit, err := store.CreateCommit(rootA, "commit from A", "", "", "", "main", hash, "task-1", "", "committed", "not_run", "pending", []string{"a.go"})
+	if err != nil {
+		t.Fatalf("CreateCommit A: %v", err)
+	}
+	cid := commit["id"].(string)
+	dbA, err = pmdb.OpenProject(rootA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st, err := SyncOnce(ctx, workerOpts(dbA, 1)); err != nil || st.Accepted < 2 {
+		t.Fatalf("A commit push: %+v %v", st, err)
+	}
+	dbA.Close()
+	dbB, err := pmdb.OpenProject(rootB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	execT(t, dbB, taskInsert, "task-b", "Task B")
+	if st, err := SyncOnce(ctx, workerOpts(dbB, 1)); err != nil || st.Accepted < 1 {
+		t.Fatalf("B task push: %+v %v", st, err)
+	}
+	dbB.Close()
+	dbA, err = pmdb.OpenProject(rootA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st, err := SyncOnce(ctx, workerOpts(dbA, 1)); err != nil || st.Applied < 1 {
+		t.Fatalf("A pull task-b: %+v %v", st, err)
+	}
+	assertCount(t, dbA, `SELECT COUNT(*) FROM tasks WHERE id='task-b'`, 1)
+	dbA.Close()
+
+	// Rebaseline on the real server.
+	before := getSyncStatus(t, baseURL, token, projectID)
+	oldHead := int64(before["head_seq"].(float64))
+	if oldHead <= 1 {
+		t.Fatalf("head_seq should exceed baseline_seq before rebaseline: %v", before)
+	}
+	res := postRebaseline(t, baseURL, token, projectID)
+	if res["baseline_epoch"].(float64) != 2 || int64(res["baseline_seq"].(float64)) != oldHead {
+		t.Fatalf("rebaseline response = %v (oldHead=%d)", res, oldHead)
+	}
+	after := getSyncStatus(t, baseURL, token, projectID)
+	if after["baseline_epoch"].(float64) != 2 || int64(after["baseline_seq"].(float64)) != oldHead ||
+		after["changes_count"].(float64) != after["head_seq"].(float64)-after["baseline_seq"].(float64) {
+		t.Fatalf("status after rebaseline = %v", after)
+	}
+
+	// Old-epoch devices: SyncOnce → ErrRebindRequired; status rebind_required.
+	for _, dev := range []struct {
+		root string
+	}{{rootA}, {rootB}} {
+		db, err := pmdb.OpenProject(dev.root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := SyncOnce(ctx, workerOpts(db, 1)); !errors.Is(err, ErrRebindRequired) {
+			db.Close()
+			t.Fatalf("%s SyncOnce with epoch 1 err = %v, want ErrRebindRequired", dev.root, err)
+		}
+		st, err := Status(ctx, db, dev.root)
+		if err != nil || !st.RebindRequired || !strings.Contains(st.RebindHint, "aipmc sync bind --project-id "+projectID+" --yes") {
+			db.Close()
+			t.Fatalf("%s status = %+v err=%v", dev.root, st, err)
+		}
+		db.Close()
+	}
+
+	// B: pre-rebind local data (pending outbox task + local-only short commit + bug), then rebind.
+	dbB, err = pmdb.OpenProject(rootB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	execT(t, dbB, taskInsert, "task-b-local", "B local task")
+	execT(t, dbB, `INSERT INTO commits (id, title, branch, commit_hash, status, test_status, review_status, files_json, created_at, updated_at) VALUES ('local-short','short','main','deadbeef','committed','auto','auto','[]','2026-12-29','2026-12-29')`)
+	execT(t, dbB, `INSERT INTO bugs (id, title, description, severity, status, created_at, updated_at) VALUES ('bug-b','B bug','d','major','open','2026-12-29','2026-12-29')`)
+	dbB.Close()
+	resB, err := Bind(ctx, BindOptions{
+		ProjectRoot: rootB, DBPath: filepath.Join(rootB, ".pmai", "data", "pmai.db"),
+		ServerURL: baseURL, Token: token, ProjectID: projectID, DeviceID: "dev_b",
+		AllowDiscard: true,
+	})
+	if err != nil {
+		t.Fatalf("rebind B: %v", err)
+	}
+	if resB.Rebind == nil || resB.Rebind.LocalOnlyRows < 1 || resB.Rebind.ReplayedOps < 1 {
+		t.Fatalf("B rebind summary = %+v", resB.Rebind)
+	}
+	hasBugs := false
+	for _, tbl := range resB.Rebind.NonSyncedTables {
+		if tbl == "bugs" {
+			hasBugs = true
+		}
+	}
+	if !hasBugs {
+		t.Fatalf("B NonSyncedTables = %v", resB.Rebind.NonSyncedTables)
+	}
+	if cfg, _ := LoadConfig(rootB); cfg.BaselineEpoch != 2 || cfg.BaselineSeq != oldHead {
+		t.Fatalf("B config after rebind: %+v", cfg)
+	}
+	dbB, err = pmdb.OpenProject(rootB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertCount(t, dbB, `SELECT COUNT(*) FROM bugs WHERE id='bug-b'`, 1)
+	assertCount(t, dbB, `SELECT COUNT(*) FROM commits WHERE id='local-short'`, 1)
+	assertCount(t, dbB, `SELECT COUNT(*) FROM tasks WHERE id='task-b-local'`, 1)
+	if st, err := SyncOnce(ctx, workerOpts(dbB, 2)); err != nil || st.Accepted < 1 {
+		t.Fatalf("B post-rebind push: %+v %v", st, err)
+	}
+	dbB.Close()
+
+	// A: rebind (bug-a preserved) then pull B's replayed task.
+	resA, err := Bind(ctx, BindOptions{
+		ProjectRoot: rootA, DBPath: filepath.Join(rootA, ".pmai", "data", "pmai.db"),
+		ServerURL: baseURL, Token: token, ProjectID: projectID, DeviceID: "dev_a",
+		AllowDiscard: true,
+	})
+	if err != nil {
+		t.Fatalf("rebind A: %v", err)
+	}
+	if resA.Rebind == nil {
+		t.Fatalf("A rebind summary missing")
+	}
+	dbA, err = pmdb.OpenProject(rootA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertCount(t, dbA, `SELECT COUNT(*) FROM bugs WHERE id='bug-a'`, 1)
+	if st, err := SyncOnce(ctx, workerOpts(dbA, 2)); err != nil || st.Applied < 1 {
+		t.Fatalf("A post-rebind pull: %+v %v", st, err)
+	}
+	assertCount(t, dbA, `SELECT COUNT(*) FROM tasks WHERE id='task-b-local'`, 1)
+	dbA.Close()
+
+	// C: brand-new device binds the new baseline generation.
+	rootC := filepath.Join(home, "projC")
+	t.Setenv("PMAI_HOME", filepath.Join(rootC, ".pmai"))
+	if _, err := Bind(ctx, BindOptions{
+		ProjectRoot: rootC, DBPath: filepath.Join(rootC, ".pmai", "data", "pmai.db"),
+		ServerURL: baseURL, Token: token, ProjectID: projectID, DeviceID: "dev_c",
+	}); err != nil {
+		t.Fatalf("Bind C: %v", err)
+	}
+	if cfg, _ := LoadConfig(rootC); cfg.BaselineEpoch != 2 || cfg.BaselineSeq != oldHead {
+		t.Fatalf("C config: %+v", cfg)
+	}
+	dbC, err := pmdb.OpenProject(rootC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st, err := SyncOnce(ctx, workerOpts(dbC, 2)); err != nil || st.Applied < 1 {
+		t.Fatalf("C sync: %+v %v", st, err)
+	}
+	assertCount(t, dbC, `SELECT COUNT(*) FROM tasks WHERE id='task-b-local'`, 1)
+	assertCount(t, dbC, `SELECT COUNT(*) FROM commits WHERE id='`+cid+`'`, 1)
+	dbC.Close()
+
+	// changes_count invariant after all traffic.
+	final := getSyncStatus(t, baseURL, token, projectID)
+	if final["changes_count"].(float64) != final["head_seq"].(float64)-final["baseline_seq"].(float64) {
+		t.Fatalf("final status invariant broken: %v", final)
 	}
 }
