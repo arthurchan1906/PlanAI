@@ -18,6 +18,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	stdsync "sync"
 	"syscall"
 	"time"
 
@@ -1004,22 +1005,20 @@ func serveCommand() int {
 		AnthropicURL: gcfg.AnthropicURL,
 	})
 	gwManager := gateway.NewManager(gateway.ManagerConfig{SelfPath: projectPath})
-	apiHandler := gateway.NewHandler(projectPath, newAPIHandler(projectPath), gwManager)
+	syncCtl := &syncWorkerController{}
+	apiHandler := gateway.NewHandler(projectPath, newAPIHandler(projectPath, syncCtl), gwManager)
 	srv := web.NewServer(staticFS, apiHandler, "127.0.0.1", webPort, proxyHandler, projectName, projectPath)
 	defer gwManager.Close()
 
-	// Stop auto-spawned project workers when this serve exits.
-	stopSync := startSyncWorker()
-	if stopSync != nil {
-		defer stopSync()
-	}
+	// Start the background sync worker; stop it when this serve exits (and
+	// around sync bind/rebind so the DB file can be replaced safely).
+	syncCtl.start()
+	defer syncCtl.stop()
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 	go func() {
 		<-sigCh
-		if stopSync != nil {
-			stopSync()
-		}
+		syncCtl.stop()
 		gwManager.Close()
 		os.Exit(0)
 	}()
@@ -1053,33 +1052,47 @@ func serveCommand() int {
 	return 0
 }
 
-// startSyncWorker launches the M2a background push/pull loop for the current
-// project when `.pmai/sync.json` has sync enabled and a token is available
-// (AIPMC_SYNC_TOKEN or the interim config field). It returns a cancel func,
-// or nil when sync is not configured.
-func startSyncWorker() context.CancelFunc {
+// syncWorkerController owns the background Remote Sync push/pull worker for
+// this serve process. start() is idempotent; stop() cancels and waits until
+// the worker has closed its DB handle — required before `sync bind` replaces
+// pmai.db in place.
+type syncWorkerController struct {
+	mu     stdsync.Mutex
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
+func (c *syncWorkerController) start() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.cancel != nil {
+		return
+	}
 	dbPath, err := pmdb.FindPath()
 	if err != nil {
-		return nil
+		return
 	}
 	root := pmdb.ProjectRoot(dbPath)
 	cfg, err := syncpkg.LoadConfig(root)
 	if err != nil || !cfg.Enabled || cfg.ServerURL == "" || cfg.ProjectID == "" {
-		return nil
+		return
 	}
 	token := syncpkg.ResolveToken(cfg)
 	if token == "" {
 		u.LogShared("SYNC", "worker skipped: no token (set AIPMC_SYNC_TOKEN or `aipmc key set aipmc-sync <token>`)")
-		return nil
+		return
 	}
 	db, err := pmdb.Open()
 	if err != nil {
 		u.LogShared("SYNC", "worker skipped: open db err=%v", err)
-		return nil
+		return
 	}
 	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	c.cancel, c.done = cancel, done
 	client := syncpkg.NewClient(cfg.ServerURL, token)
 	go func() {
+		defer close(done)
 		defer db.Close()
 		u.LogShared("SYNC", "worker started project=%s server=%s", cfg.ProjectID, cfg.ServerURL)
 		err := syncpkg.RunWorker(ctx, syncpkg.WorkerOptions{
@@ -1090,7 +1103,17 @@ func startSyncWorker() context.CancelFunc {
 			u.LogShared("SYNC", "worker exited: %v", err)
 		}
 	}()
-	return cancel
+}
+
+func (c *syncWorkerController) stop() {
+	c.mu.Lock()
+	cancel, done := c.cancel, c.done
+	c.cancel, c.done = nil, nil
+	c.mu.Unlock()
+	if cancel != nil {
+		cancel()
+		<-done
+	}
 }
 
 func resolveProjectPath(projectFlag, cwd string) string {
@@ -1254,8 +1277,13 @@ func formatTimeAgo(iso string) string {
 	}
 }
 
-func newAPIHandler(projectPath string) http.Handler {
-	return apipkg.New(apipkg.Deps{App: application, ProjectPath: projectPath}).Handler()
+func newAPIHandler(projectPath string, syncCtl *syncWorkerController) http.Handler {
+	deps := apipkg.Deps{App: application, ProjectPath: projectPath}
+	if syncCtl != nil {
+		deps.SyncStop = syncCtl.stop
+		deps.SyncStart = syncCtl.start
+	}
+	return apipkg.New(deps).Handler()
 }
 
 func runDoctor(dbPath string) map[string]any {

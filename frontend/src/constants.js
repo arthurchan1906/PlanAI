@@ -50,6 +50,7 @@ export const NAV_GROUPS = [
     key: "config",
     label: "Config",
     children: [
+      { key: "sync", label: "Remote Sync" },
       { key: "proxy", label: "Proxy" },
       { key: "settings", label: "Settings" },
     ],

@@ -31,6 +31,7 @@ import {
   MessageOutlined,
   RobotOutlined,
   ApiOutlined,
+  CloudServerOutlined,
 } from "@ant-design/icons";
 
 // 导入工具和常量
@@ -56,6 +57,7 @@ import ActivityView from "./views/ActivityView";
 import MetricsView from "./views/MetricsView";
 import SettingsView from "./views/SettingsView";
 import ChatView from "./views/ChatView";
+import SyncView from "./views/SyncView";
 
 const { Header, Sider, Content } = Layout;
 const { Title, Text } = Typography;
@@ -381,7 +383,7 @@ function ConsoleApp() {
             children: group.children.map(item => ({
               key: item.key,
               label: item.label,
-              icon: ({ chat: <MessageOutlined />, dashboard: <DashboardOutlined />, planning: <AppstoreOutlined />, commits: <BranchesOutlined />, bugs: <BugOutlined />, threads: <NodeIndexOutlined />, decisions: <FundProjectionScreenOutlined />, visions: <CompassOutlined />, discussions: <TeamOutlined />, ideas: <BulbOutlined />, docs: <FileTextOutlined />, daily: <ProjectOutlined />, code: <CodeOutlined />, agents: <RobotOutlined />, audit: <SafetyCertificateOutlined />, settings: <SettingOutlined />, proxy: <ApiOutlined /> })[item.key] || null,
+              icon: ({ chat: <MessageOutlined />, dashboard: <DashboardOutlined />, planning: <AppstoreOutlined />, commits: <BranchesOutlined />, bugs: <BugOutlined />, threads: <NodeIndexOutlined />, decisions: <FundProjectionScreenOutlined />, visions: <CompassOutlined />, discussions: <TeamOutlined />, ideas: <BulbOutlined />, docs: <FileTextOutlined />, daily: <ProjectOutlined />, code: <CodeOutlined />, agents: <RobotOutlined />, audit: <SafetyCertificateOutlined />, settings: <SettingOutlined />, proxy: <ApiOutlined />, sync: <CloudServerOutlined /> })[item.key] || null,
             }))
           }))}
           onClick={({ key }) => { if (key === "proxy") { window.open("http://localhost:19530/__proxy/inspect", "_blank"); } else { setView(key); } }}
@@ -489,6 +491,7 @@ function ConsoleApp() {
         {view === "discussions" && <DiscussionsView />}
           {view === "chat" && <ChatView />}
           {view === "settings" && <SettingsView />}
+          {view === "sync" && <SyncView />}
           {view === "daily" && <DailyViewHuman daily={daily} dailyForm={dailyForm} setDailyForm={setDailyForm} busy={busy} onAppendDaily={() => runDailyAction("POST", "Daily note updated")} onReplaceDaily={() => runDailyAction("PUT", "Daily note replaced")} tasks={tasks} commits={commits} onCreateTaskFromDaily={handleCreateTaskFromDaily} />}
         </Content>
       </Layout>

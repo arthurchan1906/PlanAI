@@ -317,30 +317,5 @@ func resolveBindFlags(cfg syncpkg.Config, serverURL, token, projectID string) (s
 // resolveSyncDeviceID returns the machine identity from --device-id, env
 // AIPMC_DEVICE_ID, or ~/.aipmc/device_id (generated on first use).
 func resolveSyncDeviceID(flagVal string) (string, error) {
-	if v := strings.TrimSpace(flagVal); v != "" {
-		return v, nil
-	}
-	if v := strings.TrimSpace(os.Getenv("AIPMC_DEVICE_ID")); v != "" {
-		return v, nil
-	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", err
-	}
-	path := filepath.Join(home, ".aipmc", "device_id")
-	if b, err := os.ReadFile(path); err == nil {
-		if id := strings.TrimSpace(string(b)); id != "" {
-			return id, nil
-		}
-	} else if !os.IsNotExist(err) {
-		return "", err
-	}
-	id := syncpkg.NewID("dev")
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return "", err
-	}
-	if err := os.WriteFile(path, []byte(id+"\n"), 0o600); err != nil {
-		return "", err
-	}
-	return id, nil
+	return syncpkg.ResolveDeviceID(flagVal)
 }

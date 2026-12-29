@@ -47,6 +47,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if s.handleChatRoutes(w, r, method, path, q, body) {
 		return
 	}
+	if s.handleSyncRoutes(w, r, method, path, body) {
+		return
+	}
 	if s.handleWebRoutes(w, method, path, rawBody) {
 		return
 	}
