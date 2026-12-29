@@ -110,6 +110,60 @@ func TestBindRebindPreservesNonSyncedAndLocalOnly(t *testing.T) {
 	}
 }
 
+// --discard-local（HardDiscard）显式硬删：必须跳过保留/重放（rebind summary 为空），
+// 本地非同步表与 local-only 行不再出现在新库。
+func TestBindRebindHardDiscardSkipsPreservation(t *testing.T) {
+	ctx := context.Background()
+	f := newFreshFakeServer()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	root, hc := bootstrapMaster(t, f, home, "projHard")
+
+	db, err := pmdb.OpenProject(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	execT(t, db, `INSERT INTO bugs (id, title, description, severity, status, created_at, updated_at) VALUES ('b1','local bug','desc','major','open','2026-12-29','2026-12-29')`)
+	execT(t, db, `INSERT INTO commits (id, title, branch, commit_hash, status, test_status, review_status, files_json, created_at, updated_at) VALUES ('local-c','short hash','main','abc123','committed','auto','auto','[]','2026-12-29','2026-12-29')`)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 模拟服务端 rebaseline：epoch 1 → 2。
+	f.mu.Lock()
+	f.epoch = 2
+	f.baseline = f.head
+	f.mu.Unlock()
+
+	res, err := Bind(ctx, BindOptions{
+		ProjectRoot: root, DBPath: filepath.Join(root, ".pmai", "data", "pmai.db"),
+		ServerURL: "http://aipmc.test", Token: "tok", ProjectID: "prj_test", DeviceID: "dev_master",
+		AllowDiscard: true, HardDiscard: true, HTTP: hc,
+	})
+	if err != nil {
+		t.Fatalf("Bind --discard-local rebind: %v", err)
+	}
+	if res.Rebind != nil {
+		t.Fatalf("--discard-local must skip preservation, got %+v", res.Rebind)
+	}
+	if res.ArchivedTo != "" {
+		t.Fatalf("--discard-local must not archive, got %q", res.ArchivedTo)
+	}
+
+	ndb, err := pmdb.OpenProject(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ndb.Close()
+	var n int
+	if err := ndb.QueryRow(`SELECT COUNT(*) FROM bugs WHERE id='b1'`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("bugs after hard discard = %d %v, want 0", n, err)
+	}
+	if err := ndb.QueryRow(`SELECT COUNT(*) FROM commits WHERE id='local-c'`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("local-only commits after hard discard = %d %v, want 0", n, err)
+	}
+}
+
 func TestBindRejectsBaselineEpochMismatch(t *testing.T) {
 	ctx := context.Background()
 	f := newFreshFakeServer()

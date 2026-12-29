@@ -54,8 +54,9 @@ func isRebindScenario(cfg Config, st RemoteStatus, projectID, serverURL string, 
 }
 
 // applyRebindPreservation carries local-only data from the archived old DB
-// into the freshly installed baseline DB. Task 13 adds the outbox replay.
-func applyRebindPreservation(db *sql.DB, oldDBPath string, projectRoot string, baselineSeq int64) (sum RebindSummary, err error) {
+// into the freshly installed baseline DB (non-synced tables, local-only rows,
+// pending outbox replay).
+func applyRebindPreservation(db *sql.DB, oldDBPath string, baselineSeq int64) (sum RebindSummary, err error) {
 	ctx := context.Background()
 	conn, err := db.Conn(ctx)
 	if err != nil {
@@ -302,9 +303,9 @@ func replayRebindOutbox(tx *sql.Tx, baselineSeq int64, sum *RebindSummary) error
 			order = append(order, k)
 		}
 		latest[k] = r
-		if r.txnID != "" {
-			txnByKey[k] = r.txnID
-		}
+		// The coalesced (latest) outbox row is the one replayed, so its txn_id
+		// is authoritative — an older row's txn must not leak onto it.
+		txnByKey[k] = r.txnID
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()

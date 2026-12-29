@@ -602,6 +602,20 @@ func (e *Engine) tryField3Merge(tx *sql.Tx, spec tableSpec, op Op, r OpResult, o
 		// violation becomes a field conflict for explicit resolution.
 		if mergedMap, perr := parseJSONObject(merged); perr == nil {
 			conflicts = validateMergedRow(spec.name, mergedMap)
+			// Cross-device done-gate recheck (task-111925): a merge that turns
+			// a non-done local task into done must be backed by a verified
+			// syncable commit in the local DB; otherwise fall back to a manual
+			// status conflict instead of silently accepting done.
+			if len(conflicts) == 0 && spec.name == "tasks" &&
+				asString(mergedMap["status"]) == "done" && asString(localMap["status"]) != "done" {
+				ok, gerr := taskHasVerifiedCommitTx(tx, asString(mergedMap["id"]))
+				if gerr != nil {
+					return false, nil, gerr
+				}
+				if !ok {
+					conflicts = []string{"status"}
+				}
+			}
 		}
 	}
 	if len(conflicts) > 0 {
@@ -636,11 +650,12 @@ func (e *Engine) tryField3Merge(tx *sql.Tx, spec tableSpec, op Op, r OpResult, o
 }
 
 type pullSummary struct {
-	Fetched int
-	Applied int
-	Shadow  int
-	NextSeq int64
-	HasMore bool
+	Fetched      int
+	Applied      int
+	Shadow       int
+	NextSeq      int64
+	HasMore      bool
+	TouchedTasks []string // task IDs affected by applied remote changes
 }
 
 // PullOnce fetches changes since the local cursor and applies them in one
@@ -704,6 +719,15 @@ func (e *Engine) PullOnce(ctx context.Context, limit int) (pullSummary, error) {
 			}
 			sum.Shadow++
 		} else {
+			// Collect task IDs affected by this remote change for the
+			// post-catch-up done-gate recheck. For commits, resolve the
+			// linked tasks *before* applying (a future cascade delete would
+			// remove the relations first).
+			tids, terr := touchedTaskIDs(tx, ch.Table, ch.Key)
+			if terr != nil {
+				return sum, terr
+			}
+			sum.TouchedTasks = append(sum.TouchedTasks, tids...)
 			if err := applyChange(tx, spec, ch); err != nil {
 				return sum, fmt.Errorf("pull apply %s %s: %w", ch.Table, ch.Key, err)
 			}
@@ -743,59 +767,93 @@ func keyIsDirty(tx *sql.Tx, table, key string) (bool, error) {
 }
 
 func applyChange(tx *sql.Tx, spec tableSpec, ch Change) error {
+	var err error
 	if ch.Op == "delete" {
 		if !spec.allowDelete {
 			return fmt.Errorf("delete not supported for %s", spec.name)
 		}
-		_, err := tx.Exec("DELETE FROM "+quoteIdent(spec.name)+" WHERE "+keySQL(spec)+" = ?", ch.Key)
-		return err
+		_, err = tx.Exec("DELETE FROM "+quoteIdent(spec.name)+" WHERE "+keySQL(spec)+" = ?", ch.Key)
+	} else {
+		if ch.Payload == nil {
+			return errors.New("missing payload")
+		}
+		cols, cerr := tableColumns(tx, spec.name)
+		if cerr != nil {
+			return cerr
+		}
+		// UPDATE first, INSERT only if absent: SQLite's INSERT ... ON CONFLICT DO
+		// UPDATE combined with a trigger that runs INSERT OR IGNORE (the task
+		// search queue) raises a spurious UNIQUE constraint error on the ignored
+		// trigger row. A plain UPDATE avoids that quirk entirely.
+		var setParts, whereParts []string
+		var setArgs, whereArgs []any
+		for _, c := range cols {
+			if isPK(spec, c) {
+				whereParts = append(whereParts, quoteIdent(c)+"=json_extract(?, '$."+c+"')")
+				whereArgs = append(whereArgs, *ch.Payload)
+				continue
+			}
+			setParts = append(setParts, quoteIdent(c)+"=json_extract(?, '$."+c+"')")
+			setArgs = append(setArgs, *ch.Payload)
+		}
+		applied := false
+		if len(setParts) > 0 && len(whereParts) > 0 {
+			q := "UPDATE " + quoteIdent(spec.name) + " SET " + strings.Join(setParts, ", ") +
+				" WHERE " + strings.Join(whereParts, " AND ")
+			res, xerr := tx.Exec(q, append(setArgs, whereArgs...)...)
+			if xerr != nil {
+				return xerr
+			}
+			n, rerr := res.RowsAffected()
+			if rerr != nil {
+				return rerr
+			}
+			applied = n > 0
+		}
+		if !applied {
+			vals := make([]string, len(cols))
+			args := make([]any, 0, len(cols))
+			for i, c := range cols {
+				vals[i] = "json_extract(?, '$." + c + "')"
+				args = append(args, *ch.Payload)
+			}
+			q := "INSERT INTO " + quoteIdent(spec.name) + " (" + joinIdents(cols) + ") VALUES (" + strings.Join(vals, ", ") +
+				") ON CONFLICT(" + joinIdents(spec.pk) + ") DO NOTHING"
+			_, err = tx.Exec(q, args...)
+		}
 	}
-	if ch.Payload == nil {
-		return errors.New("missing payload")
-	}
-	cols, err := tableColumns(tx, spec.name)
 	if err != nil {
 		return err
 	}
-	// UPDATE first, INSERT only if absent: SQLite's INSERT ... ON CONFLICT DO
-	// UPDATE combined with a trigger that runs INSERT OR IGNORE (the task
-	// search queue) raises a spurious UNIQUE constraint error on the ignored
-	// trigger row. A plain UPDATE avoids that quirk entirely.
-	var setParts, whereParts []string
-	var setArgs, whereArgs []any
-	for _, c := range cols {
-		if isPK(spec, c) {
-			whereParts = append(whereParts, quoteIdent(c)+"=json_extract(?, '$."+c+"')")
-			whereArgs = append(whereArgs, *ch.Payload)
-			continue
-		}
-		setParts = append(setParts, quoteIdent(c)+"=json_extract(?, '$."+c+"')")
-		setArgs = append(setArgs, *ch.Payload)
-	}
-	if len(setParts) > 0 && len(whereParts) > 0 {
-		q := "UPDATE " + quoteIdent(spec.name) + " SET " + strings.Join(setParts, ", ") +
-			" WHERE " + strings.Join(whereParts, " AND ")
-		res, err := tx.Exec(q, append(setArgs, whereArgs...)...)
-		if err != nil {
-			return err
-		}
-		n, err := res.RowsAffected()
-		if err != nil {
-			return err
-		}
-		if n > 0 {
-			return nil
+	if spec.name == "commit_tasks" {
+		// commit_tasks is authoritative; keep the legacy commits.task_id mirror
+		// in sync after relation changes so commitTaskIDs' fallback can never
+		// resurrect a deleted relation (task-111925).
+		if cid := keyComponent(ch.Key, 0); cid != "" {
+			if rerr := recomputeCommitTaskMirror(tx, cid); rerr != nil {
+				return rerr
+			}
 		}
 	}
-	vals := make([]string, len(cols))
-	args := make([]any, 0, len(cols))
-	for i, c := range cols {
-		vals[i] = "json_extract(?, '$." + c + "')"
-		args = append(args, *ch.Payload)
+	return nil
+}
+
+// recomputeCommitTaskMirror rewrites commits.task_id from the authoritative
+// commit_tasks rows (oldest relation first; NULL when none remain). The legacy
+// mirror is only a display/fallback column, but commitTaskIDs and
+// ListCommitsByTask fall back to it when a commit has no relations — a stale
+// mirror would otherwise resurrect deleted links.
+func recomputeCommitTaskMirror(tx *sql.Tx, commitID string) error {
+	var first sql.NullString
+	err := tx.QueryRow(`SELECT task_id FROM commit_tasks WHERE commit_id=? ORDER BY created_at, task_id LIMIT 1`, commitID).Scan(&first)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
 	}
-	q := "INSERT INTO " + quoteIdent(spec.name) + " (" + joinIdents(cols) + ") VALUES (" + strings.Join(vals, ", ") +
-		") ON CONFLICT(" + joinIdents(spec.pk) + ") DO NOTHING"
-	_, err = tx.Exec(q, args...)
+	var v any
+	if first.Valid && first.String != "" {
+		v = first.String
+	}
+	_, err = tx.Exec(`UPDATE commits SET task_id=? WHERE id=?`, v, commitID)
 	return err
 }
 

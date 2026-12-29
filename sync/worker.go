@@ -6,6 +6,8 @@ import (
 	"errors"
 	"math/rand"
 	"time"
+
+	"aipmc/u"
 )
 
 // WorkerOptions configures the background push/pull loop that runs with
@@ -36,6 +38,9 @@ type WorkerStats struct {
 	Applied    int  `json:"applied"`
 	Shadowed   int  `json:"shadowed"`
 	HasMore    bool `json:"has_more,omitempty"`
+	// DoneGateViolations counts tasks touched by this pull cycle that ended up
+	// status=done without a verified syncable commit (cross-device recheck).
+	DoneGateViolations int `json:"done_gate_violations,omitempty"`
 }
 
 const (
@@ -100,6 +105,8 @@ func SyncOnce(ctx context.Context, opts WorkerOptions) (WorkerStats, error) {
 		}
 	}
 	// Pull until caught up.
+	var touchedTasks []string
+	touchedSeen := map[string]bool{}
 	for {
 		pl, err := eng.PullOnce(ctx, pullLimit)
 		if err != nil {
@@ -109,11 +116,31 @@ func SyncOnce(ctx context.Context, opts WorkerOptions) (WorkerStats, error) {
 		st.Applied += pl.Applied
 		st.Shadowed += pl.Shadow
 		st.HasMore = pl.HasMore
+		for _, id := range pl.TouchedTasks {
+			if id != "" && !touchedSeen[id] {
+				touchedSeen[id] = true
+				touchedTasks = append(touchedTasks, id)
+			}
+		}
 		if !pl.HasMore || pl.Fetched == 0 {
 			break
 		}
 		if err := sleepCtx(ctx, pause); err != nil {
 			return st, err
+		}
+	}
+	// Cross-device done-gate recheck (task-111925): now that we are caught up,
+	// any task touched by this pull cycle that is done without a verified
+	// syncable commit is surfaced (never blocks the sync itself).
+	if len(touchedTasks) > 0 {
+		violations, verr := recheckDoneGate(eng.DB, touchedTasks)
+		if verr != nil {
+			u.LogShared("DONE-GATE", "cross-device recheck failed: %v", verr)
+		} else if len(violations) > 0 {
+			st.DoneGateViolations = len(violations)
+			for _, id := range violations {
+				u.LogShared("DONE-GATE", "cross-device violation: task %s is done without a verified syncable commit", id)
+			}
 		}
 	}
 	return st, nil

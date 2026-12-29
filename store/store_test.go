@@ -197,15 +197,18 @@ func TestResolveTaskLookupID(t *testing.T) {
 	}
 }
 
-// Regression: done-gate must reject commits with empty/NULL commit_hash —
-// they can't be traced to a real git object (StoreGitCommit bug aftermath:
-// MCP-recorded commits without hash previously passed the gate).
+// Regression: done-gate must reject commits with empty/NULL commit_hash and
+// short/non-hex hashes — they can't be traced to a real git object, and
+// short hashes never sync (M3 filter), so accepting them would propagate
+// status=done to peers without commit evidence.
 func TestCountVerifiedCommitsRejectsEmptyHash(t *testing.T) {
 	d := openTestDB(t)
 	seed := "INSERT INTO commits (id, task_id, status, review_status, test_status, commit_hash) VALUES (?, ?, 'committed', 'approved', 'passed', ?)"
 	for _, row := range [][3]string{
 		{"commit-empty", "task-x", ""},
 		{"commit-null", "task-x", ""},
+		{"commit-short", "task-x", "deadbeef1234"},
+		{"commit-upper", "task-x", "9C533E20A5259860069385B066B9A1C24566AF12"},
 		{"commit-good", "task-x", "9c533e20a5259860069385b066b9a1c24566af12"},
 	} {
 		if _, err := d.Exec(seed, row[0], row[1], row[2]); err != nil {
@@ -217,7 +220,7 @@ func TestCountVerifiedCommitsRejectsEmptyHash(t *testing.T) {
 	}
 
 	if got := countVerifiedCommits(d, "task-x"); got != 1 {
-		t.Fatalf("empty-hash commits must not count, got %d want 1", got)
+		t.Fatalf("empty/short/non-syncable-hash commits must not count, got %d want 1", got)
 	}
 	if got := countVerifiedCommits(d, "task-none"); got != 0 {
 		t.Fatalf("unknown task must have 0 verified commits, got %d", got)

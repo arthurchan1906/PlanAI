@@ -1209,17 +1209,15 @@ func findExistingCommitByHash(db *sql.DB, commitHash string) string {
 }
 
 // countVerifiedCommits counts commits satisfying the done-gate: linked to the
-// task, committed/merged, approved, tested, AND carrying a real git hash.
-// Empty-hash commits (e.g. MCP-recorded without commit_hash) must NOT count —
-// they cannot be traced to an actual git object, so letting them pass the gate
-// would mark tasks done on untraceable records (data-integrity hole).
+// task, committed/merged, approved, tested, AND carrying a real *syncable*
+// full git hash (40/64 lowercase hex, same predicate as the sync filter —
+// see db.VerifiedCommitWhere). Empty hashes cannot be traced to a git object;
+// short/non-hex hashes never sync, so accepting them would mark a task done
+// locally and propagate status=done to peers with no evidence there.
 const verifiedCountSQL = `SELECT COUNT(DISTINCT c.id) FROM commits c
  JOIN commit_tasks ct ON ct.commit_id = c.id
  WHERE ct.task_id = ?
-   AND c.status IN ('committed','merged')
-   AND c.review_status IN ('approved','auto')
-   AND c.test_status IN ('passed','auto')
-   AND c.commit_hash IS NOT NULL AND c.commit_hash != ''`
+   AND ` + pmdb.VerifiedCommitWhere
 
 func countVerifiedCommits(db *sql.DB, taskID string) int {
 	var count int

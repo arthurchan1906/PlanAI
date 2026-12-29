@@ -266,6 +266,11 @@ rebaseline 崩溃恢复：staging + `rebaseline.pending.json` 标记 + `Store.Op
     拆平 `txn_id=''`。
   - 结束后重建 FTS 索引；`aipmc sync bind` 输出的 `rebind` 块给出
     `non_synced_tables/local_only_rows/replayed_ops/inserted/updated/deleted/merged/local_wins/conflicts/dropped`。
+- **rebind 保留/重放失败时的恢复**：`applyRebindPreservation` 失败会让 Bind 报错退出（旧库已
+  归档为 `pmai.db.discarded-<ts>`，错误信息含路径；新基线已装入但 `sync.json` 尚未写新
+  epoch）。此时不要直接重复 `sync bind`（会以新库为 old 再归档一次，不能自动找回首次归档里
+  的本地数据）：先停进程，从 `.discarded-<ts>` 取回本地数据，或把它放回
+  `.pmai/data/pmai.db`（连同旧的 `sync.json`）后再重试。
 - 服务端 changes 保留期：**不自动删除**；`aipmc-server serve --changes-warn-rows N`（默认
   50000，0 关）超阈值记日志（限频）并在 status 报 `changes_warn=true`；
   `changes_count = head_seq - baseline_seq`；`changes_bytes` 仅 status 现算。
@@ -285,3 +290,33 @@ rebaseline 崩溃恢复：staging + `rebaseline.pending.json` 标记 + `Store.Op
   `TestRebindReplayAppendOnly` / `TestRebindReplayField3` / `TestRebindReplayLinksLWW` /
   `TestRebindReplayTxnID` / `TestRealServerRebaselineE2E`（`AIPMC_REAL_E2E=1`）。
 - `db`：`TestMigrateSyncSeedsFromSyncJSONBaseline`。
+
+## 12. 跨端业务约束：done-gate 重跑与 commit 关联镜像
+
+### 12.1 done-gate 跨端语义（2026-12-29 补强，task-20261229-111925-aca634）
+
+- **本地写入口径收紧**：`store.verifiedCountSQL` 与同步过滤器同源（`db.VerifiedCommitWhere`）：
+  只有 `committed/merged` + `approved/auto` + `passed/auto` 且 `commit_hash` 为**完整 40/64
+  位小写 hex** 的 commit 才算 verified。空 hash 无法溯源；短/非 hex hash 永不同步——它们
+  以前能让本地任务变 done 并把 `status=done` 同步到对端（对端没有任何 commit 证据）。
+- **拉取追平后重跑**：`SyncOnce` 在 pull loop 结束后，对本轮被远端改动触及的任务（`tasks`
+  行、`commit_tasks` 行、`commits` 行关联的 task_id）重跑 done-gate；仍是 `status=done`
+  但无 verified 同步 commit 的任务计入 `WorkerStats.DoneGateViolations` 并写
+  `[DONE-GATE] cross-device violation` 日志（只标记，不阻断同步、不改写任务行）。
+- **字段合并回落冲突**：push 自动三方合并时，若合并结果把非 done 的本地任务变成 `done`
+  且本地没有 verified 同步 commit，则把 `status` 当作字段冲突交人工 `sync resolve` 处理，
+  不再静默接受。
+- 说明：合法的多设备流程下（A 用 full-hash commit 过 gate → 推 commit/commit_tasks →
+  标 done），对端追平后一定满足 gate；重跑捕获的是遗留/异常数据（历史 done 无证据、旧版
+  短 hash 产生的 done、异常客户端）。
+
+### 12.2 commit_tasks 变更后重算 commits.task_id 镜像
+
+- `commit_tasks` 是权威关系；`commits.task_id` 是兼容镜像/展示列。同步应用任何
+  `commit_tasks` 变更（insert/update/delete）后，接收端按 `ORDER BY created_at, task_id`
+  重算该 commit 的 `task_id`（无关系时为 NULL）。否则 `commitTaskIDs` / `ListCommitsByTask`
+  在关系行全删后会回退到旧镜像，把已删关系“复活”。
+- **commit 删除级联（写入口硬前置）**：当前没有对外 commit 删除入口；将来任何新增的删除
+  入口必须在同一事务里先删 `commit_tasks` 再删 `commits`（静态不变量
+  `store.TestWriteInvariants` 已锁：含 `DELETE FROM commits` 的非测试文件必须同时含
+  `DELETE FROM commit_tasks`），并重新计算引用。

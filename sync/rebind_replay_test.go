@@ -73,7 +73,7 @@ func TestRebindReplayAppendOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	old.Close()
-	sum, err := applyRebindPreservation(main, oldPath, t.TempDir(), 5)
+	sum, err := applyRebindPreservation(main, oldPath, 5)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -131,7 +131,7 @@ func TestRebindReplayField3(t *testing.T) {
 		t.Fatal(err)
 	}
 	old.Close()
-	sum, err := applyRebindPreservation(main, oldPath, t.TempDir(), 5)
+	sum, err := applyRebindPreservation(main, oldPath, 5)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -216,7 +216,7 @@ func TestRebindReplayLinksLWW(t *testing.T) {
 		t.Fatal(err)
 	}
 	old.Close()
-	sum, err := applyRebindPreservation(main, oldPath, t.TempDir(), 5)
+	sum, err := applyRebindPreservation(main, oldPath, 5)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -252,7 +252,7 @@ func TestRebindReplayTxnID(t *testing.T) {
 			t.Fatal(err)
 		}
 		old.Close()
-		if _, err := applyRebindPreservation(main, oldPath, t.TempDir(), 5); err != nil {
+		if _, err := applyRebindPreservation(main, oldPath, 5); err != nil {
 			t.Fatal(err)
 		}
 		rows, err := main.Query(`SELECT table_name, txn_id FROM _aipmc_sync_outbox ORDER BY rowid`)
@@ -287,7 +287,7 @@ func TestRebindReplayTxnID(t *testing.T) {
 			t.Fatal(err)
 		}
 		old.Close()
-		if _, err := applyRebindPreservation(main, oldPath, t.TempDir(), 5); err != nil {
+		if _, err := applyRebindPreservation(main, oldPath, 5); err != nil {
 			t.Fatal(err)
 		}
 		rows, err := main.Query(`SELECT table_name, txn_id, op, base_version FROM _aipmc_sync_outbox ORDER BY rowid`)

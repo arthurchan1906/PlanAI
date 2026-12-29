@@ -546,7 +546,7 @@ func Bind(ctx context.Context, opts BindOptions) (BindResult, error) {
 		return res, fmt.Errorf("bind init local revisions: %w", err)
 	}
 	if rebind && !opts.HardDiscard {
-		sum, perr := applyRebindPreservation(updb, res.ArchivedTo, opts.ProjectRoot, st.BaselineSeq)
+		sum, perr := applyRebindPreservation(updb, res.ArchivedTo, st.BaselineSeq)
 		if perr != nil {
 			updb.Close()
 			return res, fmt.Errorf("rebind preserve local data (old db archived at %s): %w", res.ArchivedTo, perr)

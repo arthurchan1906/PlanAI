@@ -6,6 +6,7 @@ import (
 	"go/parser"
 	"go/token"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -20,6 +21,9 @@ import (
 //  2. 业务表不得使用 INSERT OR REPLACE：REPLACE 的“先删后插”语义会破坏
 //     同步捕获（recursive_triggers=0 时只触发 INSERT）。派生索引 fts5_index
 //     是唯一白名单。
+//  3. 删除 commits 必须同文件级联删除 commit_tasks（写入口硬前置，task-111925）：
+//     当前无对外 commit delete 入口，将来新增时必须同时清关系，否则会留下
+//     孤儿关系 / 复活旧镜像。
 //
 // 如果将来有确属故意的豁免，请在此处显式登记理由，而不是放宽规则。
 //
@@ -61,6 +65,12 @@ func TestWriteInvariants(t *testing.T) {
 		rel, rerr := filepath.Rel(repoRoot, path)
 		if rerr != nil {
 			rel = path
+		}
+		if src, rerr := os.ReadFile(path); rerr == nil {
+			upper := strings.ToUpper(string(src))
+			if strings.Contains(upper, "DELETE FROM COMMITS") && !strings.Contains(upper, "DELETE FROM COMMIT_TASKS") {
+				violations = append(violations, fmt.Sprintf("%s: 删除 commits 必须同文件级联删除 commit_tasks", rel))
+			}
 		}
 		ast.Inspect(f, func(n ast.Node) bool {
 			switch x := n.(type) {
