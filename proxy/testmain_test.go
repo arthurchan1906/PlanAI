@@ -17,10 +17,17 @@ import (
 // 这里统一重定向：AIPMC_LOG=off（u/log.go 支持）+ PMAI_HOME=临时目录。
 // 单测自身的 t.Setenv("PMAI_HOME", ...) 会临时覆盖，不受影响。
 func TestMain(m *testing.M) {
+	home, err := os.MkdirTemp("", "aipmc-proxy-home-")
+	if err != nil {
+		panic(err)
+	}
+	usageHome = func() (string, error) { return home, nil }
 	os.Setenv("AIPMC_LOG", "off")
 	os.Setenv("PMAI_HOME", filepath.Join(os.TempDir(), "aipmc-proxy-test"))
 	if _, err := pmdb.Bootstrap(); err != nil {
 		// 尽力建临时库，让 handler 测试的注入写临时库而非生产库；失败可忽略
 	}
-	os.Exit(m.Run())
+	code := m.Run()
+	os.RemoveAll(home)
+	os.Exit(code)
 }

@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Token 用量 · AIPMC Proxy</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f4f6f9;color:#192538;font:14px/1.55 system-ui,"Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+:root{--muted:#647184;--line:#e2e7ee;--in:#167c73;--out:#8073ce}
+header{background:#162739;color:#fff}header>div,main{max-width:1220px;margin:auto;padding:0 30px}
+header>div,.row,.actions,.tag,.legend,.tabs{display:flex;align-items:center;gap:12px}.row,header>div{justify-content:space-between;flex-wrap:wrap}
+header>div{height:62px}header b{letter-spacing:1px;font-size:16px}header span{color:#b7c8d7}
+.logo{display:flex;align-items:end;gap:3px}.logo i{width:5px;height:13px;background:#6bd9c5;border-radius:2px}.logo i:nth-child(2){height:23px}.logo i:last-child{height:17px}
+main{padding-top:32px;padding-bottom:42px}h1,h2,p{margin:0}h1{font-size:28px;letter-spacing:-.6px}h2{font-size:17px;font-weight:650}p,small,.muted{color:var(--muted)}small{font-size:12px}
+button,input,select{font:inherit;color:inherit;border:1px solid #d7dfe8;border-radius:8px;background:white;padding:8px 12px;cursor:pointer}
+button:hover,select:hover{border-color:var(--in)}button:focus-visible,select:focus-visible,input:focus-visible{outline:3px solid #71c6bb}
+input{cursor:text;min-width:0;flex:1}select{width:165px;text-overflow:ellipsis}
+.actions,.legend{flex-wrap:wrap}.tabs{padding:3px;gap:2px;background:#e7ebf1;border-radius:10px}.tabs button{background:transparent;border:0;color:#536177;padding:6px 13px}
+.tabs [aria-pressed=true]{color:#125f59;background:white;box-shadow:0 1px 4px #10284018;font-weight:600}
+.primary{background:#116e64;color:white;border-color:#116e64}header button{background:transparent;color:#dce6f0;border-color:#4b5f71;padding:5px 12px}
+article,.card{background:white;border:1px solid var(--line);border-radius:15px;padding:22px;min-width:0;box-shadow:0 2px 4px #0f283403}
+#login{max-width:510px;margin:9vh auto;padding:32px}#login p{margin:10px 0 18px}#login form{display:flex;gap:9px;margin-bottom:14px}
+#msg{color:#a53c2a;margin-top:14px}#msg:empty{display:none}
+.kpis,.grid{display:grid;gap:16px;margin:20px 0}.kpis{grid-template-columns:repeat(4,1fr)}.grid{grid-template-columns:2fr 1fr}
+.card strong{display:block;font-size:clamp(22px,2.4vw,32px);letter-spacing:-1px;line-height:1.3;margin:9px 0;overflow-wrap:anywhere}
+.card:first-child{background:#115e59;color:white;border-color:#115e59}.card:first-child p,.card:first-child small{color:#c5ebe3}
+.dot{width:10px;height:10px;border-radius:3px;display:inline-block;margin-right:6px;background:var(--in)}.out{background:var(--out)}
+#chart{height:225px;display:flex;margin:26px 0 28px;gap:10px}.axis,.plot{position:relative}.axis{width:43px;text-align:right}
+.axis span{position:absolute;right:0;transform:translateY(50%);font-size:11px;color:#748094}
+.plot{flex:1;display:flex;min-width:0;background:repeating-linear-gradient(to top,#e7ecf2 0 1px,transparent 1px 25%)}
+.col{flex:1;min-width:0;display:flex;flex-direction:column-reverse;align-items:center;position:relative;border-radius:4px}
+.col:hover,.col:focus{background:#e6eeef;outline:none}.col i{width:64%;max-width:44px;background:var(--in)}.col i:nth-child(2){background:var(--out);border-radius:4px 4px 0 0}
+.col small{position:absolute;top:calc(100% + 7px);white-space:nowrap;font-size:11px}
+#tip{position:fixed;pointer-events:none;z-index:2;background:#152538;color:white;border-radius:8px;padding:10px 14px;white-space:pre;box-shadow:0 6px 20px #183b4826}
+#agents{max-height:260px;overflow:auto}.rank{margin:20px 0 0}.rank b{overflow-wrap:anywhere}.track{height:7px;border-radius:5px;background:#edf1f6;overflow:hidden;margin-top:7px}.track div{height:100%;background:var(--in)}
+.table{overflow:auto;margin-top:16px}table{border-collapse:collapse;width:100%;white-space:nowrap}th,td{text-align:right;padding:12px 14px;border-bottom:1px solid var(--line)}
+th{background:#f6f8fa;font-size:12px;color:#607083;font-weight:500}th:first-child,td:first-child{text-align:left}td:first-child{font-weight:600}
+.empty{text-align:center;color:#657489;padding:52px 10px}footer{margin-top:18px;color:#657489;font-size:12px}code{overflow-wrap:anywhere}
+@media(max-width:880px){.grid{grid-template-columns:1fr}.kpis{grid-template-columns:1fr 1fr}.actions{margin-top:8px}main,header>div{padding-left:16px;padding-right:16px}}
+@media(max-width:540px){.card,article,#login{padding:15px}.kpis,.grid{gap:9px}.card strong{font-size:20px}.card small{font-size:11px}.actions{gap:7px}select{width:145px}.tag span{font-size:12px}h1{font-size:24px}.tabs button{padding:6px 10px}.axis{width:34px}header>div{gap:4px}}
+[hidden]{display:none!important}
+</style></head>
+<body><header><div><div class="tag"><div class="logo"><i></i><i></i><i></i></div><b>AIPMC</b><span> / &nbsp; 本机代理</span></div><button id="lock" hidden>锁定看板</button></div></header>
+<main>
+<article id="login"><h1>代理 Token 用量</h1><p>输入本机代理管理令牌，查看此设备上的模型用量。</p>
+<form><input type="password" id="key" required autocomplete="off" aria-label="代理管理令牌" placeholder="Proxy Token"><button class="primary">查看用量</button></form>
+<small>默认令牌文件为 <code>~/.aipmc/proxy.token</code>。若设置了 <code>AIPMC_PROXY_TOKEN</code>，请使用该值。令牌仅用于当前页面，不会保存到浏览器存储。</small></article>
+<p id="msg" role="alert"></p>
+<section id="dashboard" hidden>
+<div class="row"><div><h1>Token 用量</h1><p id="asof"></p></div>
+<div class="actions"><div class="tabs"><button data-days="1">今天</button><button data-days="7" aria-pressed="true">近 7 天</button><button data-days="30">近 30 天</button></div>
+<select id="agent" aria-label="筛选 Agent"></select><select id="model" aria-label="筛选模型"></select><button id="refresh">刷新</button></div></div>
+<div class="kpis">
+<div class="card"><p>总 Token</p><strong id="total"></strong><small id="avg"></small></div>
+<div class="card"><p><i class="dot"></i>输入 Token</p><strong id="input"></strong><small id="cache"></small></div>
+<div class="card"><p><i class="dot out"></i>输出 Token</p><strong id="output"></strong><small id="share"></small></div>
+<div class="card"><p>缓存命中率</p><strong id="rate"></strong><small id="coverage"></small></div>
+</div>
+<div class="grid"><article><div class="row"><h2>用量趋势</h2><div class="legend"><span><i class="dot"></i>输入</span><span><i class="dot out"></i>输出</span></div></div><div id="chart"></div></article>
+<article><div class="row"><h2>Agent 用量</h2><small>Token 占比</small></div><div id="agents"></div></article></div>
+<article><div class="row"><h2>模型明细</h2><span class="muted" id="calls"></span></div>
+<div class="table"><table><thead><tr><th>模型</th><th>调用</th><th>已计量</th><th>输入</th><th>输出</th><th>缓存读取</th><th>缓存写入</th><th>命中率</th><th>总 Token</th></tr></thead><tbody></tbody></table></div></article>
+<footer>按本机自然日统计，每 30 秒刷新。总量为输入与输出之和，缓存读取和写入已计入输入。命中率只使用明确报告缓存的请求。未返回有效用量的响应仅计调用次数，连接失败等未进入统计环节的请求不计入。</footer>
+</section></main><div id="tip" hidden></div>
+<script>
+'use strict';
+const $=id=>document.getElementById(id), fmt=n=>n.toLocaleString('zh-CN'), pct=(v,n)=>n?(v*100/n).toFixed(1)+'%':'—';
+const make=(tag,cls='',txt='')=>{const e=document.createElement(tag);e.className=cls;e.textContent=txt;return e};
+const fields=['calls','measured','input','output','hit','created','reported_input','reported_calls'];
+function sum(rows){
+ const s=Object.fromEntries(fields.map(k=>[k,0]));
+ for(const r of rows)for(const k of fields)s[k]+=r[k];
+ s.total=s.input+s.output;return s;
+}
+function group(rows,key){
+ const m=new Map();
+ for(const r of rows){const k=key(r);if(!m.has(k))m.set(k,[]);m.get(k).push(r)}
+ return [...m].map(([k,v])=>[k,sum(v)]).sort((a,b)=>b[1].total-a[1].total)
+}
+let token='', days=7, data, current;
+function choices(key,label){
+ const el=$(key), prev=el.value;
+ el.replaceChildren(new Option(label,''));
+ for(const name of [...new Set(data.rows.map(r=>r[key]))].sort())el.add(new Option(name,name));
+ if([...el.options].some(o=>o.value===prev))el.value=prev;
+}
+function chart(rows){
+ const el=$('chart'),tip=$('tip');tip.hidden=true;
+ const axis=make('div','axis'),plot=make('div','plot');
+ el.replaceChildren(axis,plot);
+ if(!rows.length){el.replaceChildren(make('div','empty','此时段没有代理调用'));return}
+ if(!sum(rows).measured){el.replaceChildren(make('div','empty','上游没有返回 Token 用量'));return}
+ const hourly=days===1, n=hourly?24:days, today=data.as_of.slice(0,10);
+ const buckets=new Map(group(rows,r=>hourly?r.bucket:r.bucket.slice(0,10)));
+ const max=Math.max(...[...buckets.values()].map(s=>s.total),4), step=10**Math.floor(Math.log10(max/4)), top=Math.ceil(max/4/step)*step*4;
+ for(let i=0;i<=4;i++){const v=i*top/4;const t=make('span','',v>=1e6?v/1e6+'M':v>=1000?v/1000+'k':v);t.style.bottom=i*25+'%';axis.append(t)}
+ for(let i=0;i<n;i++){
+  const date=new Date(today+'T00:00:00Z');date.setUTCDate(date.getUTCDate()-n+1+i);
+  const h=String(i).padStart(2,'0'),k=hourly?today+'T'+h:date.toISOString().slice(0,10);
+  const s=buckets.get(k)||sum([]),col=make('div','col');
+  const text=(hourly?h+':00':k)+'  ·  '+fmt(s.calls)+' 次调用\n输入  '+fmt(s.input)+'\n输出  '+fmt(s.output)+'\n合计  '+fmt(s.total);
+  col.tabIndex=0;col.setAttribute('aria-label',text);
+  for(const val of [s.input,s.output]){const bar=make('i');bar.style.height=val/top*100+'%';col.append(bar)}
+  if(i%(hourly?4:days===30?5:1)===0)col.append(make('small','',hourly?h+':00':k.slice(5).replace('-','/')));
+  col.onmouseenter=col.onfocus=col.onclick=()=>{
+   const r=col.getBoundingClientRect();tip.textContent=text;tip.hidden=false;
+   tip.style.left=Math.max(4,Math.min(innerWidth-tip.offsetWidth-6,r.left+10))+'px';
+   tip.style.top=Math.max(5,Math.min(innerHeight-tip.offsetHeight-5,r.top+6))+'px';
+  };
+  col.onmouseleave=col.onblur=()=>tip.hidden=true;
+  plot.append(col);
+ }
+}
+function render(){
+ const rows=data.rows.filter(r=>['agent','model'].every(k=>!$(k).value||r[k]===$(k).value)),s=sum(rows);
+ $('asof').textContent='本机全部项目 · 更新于 '+data.as_of.slice(0,19).replace('T',' ');
+ for(const k of ['input','output','total'])$(k).textContent=s.measured?fmt(s[k]):'—';
+ $('avg').textContent=s.measured?'平均每次 '+fmt(Math.round(s.total/s.measured))+' Token':'暂无可计量响应';
+ $('cache').textContent=s.reported_calls?'缓存读取 '+fmt(s.hit):'未报告缓存读取';
+ $('share').textContent='占总量 '+pct(s.output,s.total);
+ $('rate').textContent=pct(s.hit,s.reported_input);
+ $('coverage').textContent=fmt(s.reported_calls)+' / '+fmt(s.calls)+' 次报告缓存';
+ $('calls').textContent=fmt(s.calls)+' 次调用 · '+fmt(s.calls-s.measured)+' 次未计量';
+ chart(rows);
+ const agents=$('agents');agents.replaceChildren();
+ if(!rows.length)agents.append(make('div','empty','暂无用量数据'));
+ for(const [name,v] of group(rows,r=>r.agent)){
+  const row=make('div','rank'),label=make('div','row'),bar=make('div','track'),fill=make('div');
+  label.append(make('b','',name),make('span','muted',(v.measured?fmt(v.total):'—')+' · '+pct(v.total,s.total)));
+  fill.style.width=(s.total?v.total/s.total*100:0)+'%';bar.append(fill);row.append(label,bar);agents.append(row);
+ }
+ const body=document.querySelector('tbody');body.replaceChildren();
+ for(const [name,v] of group(rows,r=>r.model)){
+  const tr=make('tr');
+  const val=x=>v.measured?fmt(x):'—';
+  for(const x of [name,fmt(v.calls),fmt(v.measured),val(v.input),val(v.output),v.reported_calls?fmt(v.hit):'—',v.created?fmt(v.created):'—',pct(v.hit,v.reported_input),val(v.total)])tr.append(make('td','',x));
+  body.append(tr)
+ }
+ if(!rows.length){const tr=make('tr'),td=make('td','empty','有新请求经过代理后，统计将自动显示在这里。');td.colSpan=9;tr.append(td);body.append(tr)}
+}
+function lock(){
+ current?.abort();token='';data=null;$('key').value='';$('dashboard').hidden=$('lock').hidden=$('tip').hidden=true;$('login').hidden=false;$('msg').textContent='';$('key').focus();
+}
+async function load(){
+ if(!token)return;
+ current?.abort();const req=current=new AbortController();
+ $('refresh').disabled=true;
+ try{
+ const resp=await fetch('/__proxy/usage?days='+days,{headers:{Authorization:'Bearer '+token},cache:'no-store',signal:req.signal});
+ if(resp.status===401){lock();$('msg').textContent='代理管理令牌无效，请重新输入。';return}
+ if(!resp.ok)throw Error();
+ const next=await resp.json();if(req!==current||req.signal.aborted)return;
+ data=next;
+ for(const r of data.rows){r.model||='未知模型';r.agent||='未知 Agent'}
+ $('key').value='';$('login').hidden=true;$('dashboard').hidden=$('lock').hidden=false;$('msg').textContent='';
+ choices('agent','全部 Agent');choices('model','全部模型');render();
+ }catch(e){if(!req.signal.aborted)$('msg').textContent='无法读取最新统计，请检查本机代理和数据库后重试。'}
+ finally{if(current===req)$('refresh').disabled=false}
+}
+document.querySelector('form').onsubmit=e=>{e.preventDefault();token=$('key').value.trim();load()};
+$('agent').onchange=$('model').onchange=render;$('refresh').onclick=load;$('lock').onclick=()=>{lock();location.reload()};
+document.querySelectorAll('[data-days]').forEach(b=>b.onclick=()=>{days=+b.dataset.days;document.querySelectorAll('[data-days]').forEach(el=>el.setAttribute('aria-pressed',String(el===b)));load()});
+window.addEventListener('scroll',()=>$('tip').hidden=true);
+setInterval(()=>{if(!document.hidden&&token)load()},30000)
+</script></body></html>

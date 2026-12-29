@@ -191,6 +191,7 @@ func recordUsage(r *http.Request, capID, agent, sessionID, model string, start t
 		extra = fmt.Sprintf(" cache_hit=%d cache_create=%d", v.CacheHitTokens, v.CacheCreationTokens)
 	}
 	RecordTokenUsage(rec)
+	recordHourly(rec)
 	setCaptureUsage(capID, rec)
 	u.LogShared("LLM", "agent=%s session=%s model=%s in_tok=%d out_tok=%d%s injected=%s lat=%.1fs", agent, sessionID, model, v.PromptTokens, v.CompletionTokens, extra, injectedFlag(r), time.Since(start).Seconds())
 }

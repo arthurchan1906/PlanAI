@@ -403,6 +403,7 @@ pre{background:#0d1117;border:1px solid #30363d;border-radius:4px;padding:12px;f
 <h1>Proxy Inspector</h1>
 <div class="controls">
   <button class="btn" onclick="loadList()">Refresh</button>
+  <a class="btn" href="/proxy-usage" rel="noreferrer" target="_blank">Token Usage</a>
   <button class="btn btn-danger" onclick="clearAll()">Clear All</button>
 </div>
 <p style="font-size:12px;color:#a4b1bf;margin-bottom:8px">最近 200 条请求 · 仅按上报缓存数据的输入 Token 加权</p>

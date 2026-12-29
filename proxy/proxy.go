@@ -177,6 +177,8 @@ func NewHandler(opts Options) http.Handler {
 	mux.HandleFunc("/__proxy/reload", requireProxyToken(handleProxyReload))
 	mux.HandleFunc("/__proxy/models/reload", requireProxyToken(handleModelsReload))
 	mux.HandleFunc("/__proxy/tokens", requireProxyToken(handleTokenUsage))
+	mux.HandleFunc("GET /__proxy/usage", requireProxyToken(handleUsageHistory))
+	mux.HandleFunc("GET /proxy-usage", usagePage)
 	mux.HandleFunc("/", handler)
 	return mux
 }

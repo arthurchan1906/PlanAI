@@ -194,18 +194,57 @@ func forwardToUpstream(endpoint string, body any, apiKey string, virtualModel, a
 func forwardToUpstreamStream(endpoint string, body any, apiKey string, virtualModel, agent string, origReq *http.Request) (io.ReadCloser, error) {
 	url, bodyJSON, auth := prepareChatUpstream(virtualModel, endpoint, agent, body, &apiKey)
 
-	req, _ := http.NewRequest("POST", url, strings.NewReader(string(bodyJSON)))
-	copyUpstreamHeadersWithAuth(req.Header, origReq.Header, apiKey, auth == "none")
-	resp, err := upstreamHTTPClient.Do(req)
-	if err != nil {
-		return nil, err
+	original := bodyJSON
+	// Chat Completions only sends final usage when requested. Preserve
+	// explicit opt-outs and any provider-specific stream options.
+	if endpoint == "chat/completions" {
+		bodyJSON = withStreamUsage(bodyJSON)
 	}
-
-	if resp.StatusCode >= 400 {
-		body, _ := io.ReadAll(resp.Body)
+	for {
+		req, err := http.NewRequestWithContext(origReq.Context(), "POST", url, bytes.NewReader(bodyJSON))
+		if err != nil {
+			return nil, err
+		}
+		copyUpstreamHeadersWithAuth(req.Header, origReq.Header, apiKey, auth == "none")
+		resp, err := upstreamHTTPClient.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		if resp.StatusCode < 400 {
+			return resp.Body, nil
+		}
+		msg, _ := io.ReadAll(resp.Body)
 		resp.Body.Close()
-		return nil, fmt.Errorf("upstream returned %d: %s", resp.StatusCode, string(body))
+		// Some compatible servers explicitly reject this optional parameter.
+		// Only retry a rejected validation request that we changed.
+		if (resp.StatusCode == 400 || resp.StatusCode == 422) && !bytes.Equal(original, bodyJSON) &&
+			(bytes.Contains(msg, []byte("stream_options")) || bytes.Contains(msg, []byte("include_usage"))) {
+			bodyJSON = original
+			continue
+		}
+		return nil, fmt.Errorf("upstream returned %d: %s", resp.StatusCode, string(msg))
 	}
+}
 
-	return resp.Body, nil
+func withStreamUsage(body []byte) []byte {
+	var request map[string]json.RawMessage
+	if json.Unmarshal(body, &request) != nil || string(request["stream"]) != "true" {
+		return body
+	}
+	options := map[string]json.RawMessage{}
+	if raw, exists := request["stream_options"]; exists {
+		if json.Unmarshal(raw, &options) != nil || options == nil {
+			return body
+		}
+		if _, set := options["include_usage"]; set {
+			return body
+		}
+	}
+	options["include_usage"] = json.RawMessage("true")
+	request["stream_options"], _ = json.Marshal(options)
+	b, err := json.Marshal(request)
+	if err != nil {
+		return body
+	}
+	return b
 }
