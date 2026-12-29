@@ -3,9 +3,13 @@ package sync
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"strings"
 
 	pmdb "aipmc/db"
+	"aipmc/u"
 )
 
 // RebindSummary reports what Bind preserved from the old local database when
@@ -68,6 +72,10 @@ func applyRebindPreservation(db *sql.DB, oldDBPath string, projectRoot string, b
 		return sum, err
 	}
 	defer tx.Rollback()
+	// Suppress trigger capture while we replay rows/outbox by hand.
+	if _, err := tx.Exec("UPDATE _aipmc_sync_state SET remote=1 WHERE id=1"); err != nil {
+		return sum, err
+	}
 
 	for _, t := range rebindNonSyncedTables {
 		okMain, err := sqliteTableExistsTx(tx, "main", t)
@@ -127,6 +135,12 @@ func applyRebindPreservation(db *sql.DB, oldDBPath string, projectRoot string, b
 		}
 	}
 
+	if err := replayRebindOutbox(tx, baselineSeq, &sum); err != nil {
+		return sum, fmt.Errorf("replay pending outbox: %w", err)
+	}
+	if _, err := tx.Exec("UPDATE _aipmc_sync_state SET remote=0 WHERE id=1"); err != nil {
+		return sum, err
+	}
 	if err := tx.Commit(); err != nil {
 		return sum, err
 	}
@@ -174,4 +188,334 @@ func equalStringSlices(a, b []string) bool {
 		}
 	}
 	return true
+}
+
+// ── outbox replay (design §5.3) ─────────────────────────────────────
+
+type rebindOutboxRow struct {
+	opID        string
+	table       string
+	key         string
+	op          string
+	baseVersion int64
+	payload     sql.NullString
+	txnID       string
+}
+
+type rebindAction struct {
+	opID        string
+	table       string
+	key         string
+	op          string
+	baseVersion int64
+	payload     *string
+	origTxn     string
+	isConflict  bool
+}
+
+func rebindJSONObjectExpr(cols []string) string {
+	pairs := make([]string, len(cols))
+	for i, c := range cols {
+		pairs[i] = quoteLit(c) + ", " + quoteIdent(c)
+	}
+	return "json_object(" + strings.Join(pairs, ", ") + ")"
+}
+
+// rebindRowJSONTx returns json_object(row) for the row whose record_key is
+// key in schema.table, or nil when absent. schema is "main" or "old".
+func rebindRowJSONTx(tx *sql.Tx, schema string, spec tableSpec, key string) (*string, error) {
+	cols, err := sqliteTableColsTx(tx, schema, spec.name)
+	if err != nil {
+		return nil, err
+	}
+	if len(cols) == 0 {
+		return nil, nil
+	}
+	q := "SELECT " + rebindJSONObjectExpr(cols) + " FROM " + schema + "." + quoteIdent(spec.name) + " WHERE " + keySQL(spec) + " = ?"
+	var ns sql.NullString
+	err = tx.QueryRow(q, key).Scan(&ns)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !ns.Valid {
+		return nil, nil
+	}
+	v := ns.String
+	return &v, nil
+}
+
+func setRebindRevisionDeleted(tx *sql.Tx, table, key string, baselineSeq int64) error {
+	_, err := tx.Exec(`INSERT INTO _aipmc_sync_revisions (table_name, record_key, version, deleted, base_json) VALUES (?,?,?,1,NULL)
+ ON CONFLICT(table_name, record_key) DO UPDATE SET version=excluded.version, deleted=1, base_json=NULL`, table, key, baselineSeq)
+	return err
+}
+
+func upsertRebindRevision(tx *sql.Tx, table, key string, baselineSeq int64, base *string) error {
+	_, err := tx.Exec(`INSERT INTO _aipmc_sync_revisions (table_name, record_key, version, deleted, base_json) VALUES (?,?,?,0,?)
+ ON CONFLICT(table_name, record_key) DO UPDATE SET version=excluded.version, deleted=0, base_json=excluded.base_json`, table, key, baselineSeq, base)
+	return err
+}
+
+func insertRebindConflict(tx *sql.Tx, table, key, opID string, baselineSeq int64, local, remote, fields *string) error {
+	var fv any
+	if fields != nil {
+		fv = *fields
+	}
+	_, err := tx.Exec(`INSERT INTO _aipmc_sync_conflicts (id, table_name, record_key, op_id, base_version, local_json, remote_json, remote_version, fields_json, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)`,
+		"conf-"+opID, table, key, opID, baselineSeq, local, remote, baselineSeq, fv, u.NowISO())
+	return err
+}
+
+// replayRebindOutbox re-applies the old device's pending outbox against the
+// new baseline (design §5.3): append-only by remote presence, field3 via
+// three-way merge, lww via manual conflict, all with txn_id grouping rules.
+func replayRebindOutbox(tx *sql.Tx, baselineSeq int64, sum *RebindSummary) error {
+	rows, err := tx.Query(`SELECT op_id, table_name, record_key, op, base_version, payload_json, txn_id FROM old._aipmc_sync_outbox ORDER BY rowid`)
+	if err != nil {
+		return err
+	}
+	var order []string
+	latest := map[string]rebindOutboxRow{}
+	txnByKey := map[string]string{}
+	for rows.Next() {
+		var r rebindOutboxRow
+		if err := rows.Scan(&r.opID, &r.table, &r.key, &r.op, &r.baseVersion, &r.payload, &r.txnID); err != nil {
+			rows.Close()
+			return err
+		}
+		k := r.table + "\x00" + r.key
+		if _, seen := latest[k]; !seen {
+			order = append(order, k)
+		}
+		latest[k] = r
+		if r.txnID != "" {
+			txnByKey[k] = r.txnID
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+
+	ancestor := map[string]*string{}
+	arows, err := tx.Query(`SELECT table_name, record_key, base_json FROM old._aipmc_sync_revisions`)
+	if err != nil {
+		return err
+	}
+	for arows.Next() {
+		var table, key string
+		var base sql.NullString
+		if err := arows.Scan(&table, &key, &base); err != nil {
+			arows.Close()
+			return err
+		}
+		var bp *string
+		if base.Valid {
+			v := base.String
+			bp = &v
+		}
+		ancestor[table+"\x00"+key] = bp
+	}
+	if err := arows.Err(); err != nil {
+		arows.Close()
+		return err
+	}
+	arows.Close()
+
+	var actions []rebindAction
+	for _, k := range order {
+		r := latest[k]
+		spec, ok := specFor(r.table)
+		if !ok {
+			sum.Dropped++
+			continue
+		}
+		anc := ancestor[k]
+		origTxn := txnByKey[k]
+		remote, err := rebindRowJSONTx(tx, "main", spec, r.key)
+		if err != nil {
+			return err
+		}
+
+		if spec.capture == "key" {
+			local, err := rebindRowJSONTx(tx, "old", spec, r.key)
+			if err != nil {
+				return err
+			}
+			if local == nil {
+				sum.Dropped++
+				continue
+			}
+			if remote == nil {
+				if err := applyChange(tx, spec, Change{Table: spec.name, Key: r.key, Op: "update", Payload: local}); err != nil {
+					return err
+				}
+				actions = append(actions, rebindAction{opID: NewID("op"), table: spec.name, key: r.key, op: "insert", baseVersion: 0, origTxn: origTxn})
+				sum.Inserted++
+				continue
+			}
+			if spec.name == "task_notes" {
+				sum.Dropped++
+				continue
+			}
+			if jsonPayloadsEqual(*local, *remote) {
+				sum.Dropped++
+				continue
+			}
+			if err := applyChange(tx, spec, Change{Table: spec.name, Key: r.key, Op: "update", Payload: local}); err != nil {
+				return err
+			}
+			actions = append(actions, rebindAction{opID: NewID("op"), table: spec.name, key: r.key, op: "update", baseVersion: baselineSeq, origTxn: origTxn})
+			sum.Updated++
+			continue
+		}
+
+		var localStr *string
+		if r.payload.Valid && r.op != "delete" {
+			p := r.payload.String
+			localStr = &p
+		}
+		isDelete := r.op == "delete" || localStr == nil
+		if remote == nil {
+			if isDelete {
+				sum.Dropped++
+				continue
+			}
+			if err := applyChange(tx, spec, Change{Table: spec.name, Key: r.key, Op: "update", Payload: localStr}); err != nil {
+				return err
+			}
+			actions = append(actions, rebindAction{opID: NewID("op"), table: spec.name, key: r.key, op: "insert", baseVersion: 0, payload: localStr, origTxn: origTxn})
+			sum.Inserted++
+			continue
+		}
+		if isDelete {
+			if anc != nil && jsonPayloadsEqual(*remote, *anc) {
+				if err := applyChange(tx, spec, Change{Table: spec.name, Key: r.key, Op: "delete"}); err != nil {
+					return err
+				}
+				if err := setRebindRevisionDeleted(tx, spec.name, r.key, baselineSeq); err != nil {
+					return err
+				}
+				actions = append(actions, rebindAction{opID: NewID("op"), table: spec.name, key: r.key, op: "delete", baseVersion: baselineSeq, origTxn: origTxn})
+				sum.Deleted++
+				continue
+			}
+			opID := NewID("op")
+			if err := insertRebindConflict(tx, spec.name, r.key, opID, baselineSeq, nil, remote, nil); err != nil {
+				return err
+			}
+			if err := upsertRebindRevision(tx, spec.name, r.key, baselineSeq, anc); err != nil {
+				return err
+			}
+			actions = append(actions, rebindAction{opID: opID, table: spec.name, key: r.key, op: "delete", baseVersion: baselineSeq, origTxn: origTxn, isConflict: true})
+			sum.Conflicts++
+			continue
+		}
+		if jsonPayloadsEqual(*localStr, *remote) {
+			sum.Dropped++
+			continue
+		}
+		if anc != nil && jsonPayloadsEqual(*remote, *anc) {
+			if err := applyChange(tx, spec, Change{Table: spec.name, Key: r.key, Op: "update", Payload: localStr}); err != nil {
+				return err
+			}
+			actions = append(actions, rebindAction{opID: NewID("op"), table: spec.name, key: r.key, op: "update", baseVersion: baselineSeq, payload: localStr, origTxn: origTxn})
+			sum.LocalWins++
+			continue
+		}
+		if spec.conflict == "field3" {
+			baseMap := map[string]any{}
+			if anc != nil && strings.TrimSpace(*anc) != "" {
+				baseMap, err = parseJSONObject(*anc)
+				if err != nil {
+					return err
+				}
+			}
+			localMap, err := parseJSONObject(*localStr)
+			if err != nil {
+				return err
+			}
+			remoteMap, err := parseJSONObject(*remote)
+			if err != nil {
+				return err
+			}
+			cols, err := tableColumns(tx, spec.name)
+			if err != nil {
+				return err
+			}
+			merged, fields, err := field3MergeTable(spec.name, baseMap, localMap, remoteMap, cols)
+			if err != nil {
+				return err
+			}
+			if len(fields) == 0 {
+				if mm, perr := parseJSONObject(merged); perr == nil {
+					fields = validateMergedRow(spec.name, mm)
+				}
+			}
+			if len(fields) == 0 {
+				m := merged
+				if err := applyChange(tx, spec, Change{Table: spec.name, Key: r.key, Op: "update", Payload: &m}); err != nil {
+					return err
+				}
+				actions = append(actions, rebindAction{opID: NewID("op"), table: spec.name, key: r.key, op: "update", baseVersion: baselineSeq, payload: &m, origTxn: origTxn})
+				sum.Merged++
+				continue
+			}
+			opID := NewID("op")
+			fb, _ := json.Marshal(fields)
+			fs := string(fb)
+			if err := insertRebindConflict(tx, spec.name, r.key, opID, baselineSeq, localStr, remote, &fs); err != nil {
+				return err
+			}
+			if err := applyChange(tx, spec, Change{Table: spec.name, Key: r.key, Op: "update", Payload: localStr}); err != nil {
+				return err
+			}
+			if err := upsertRebindRevision(tx, spec.name, r.key, baselineSeq, anc); err != nil {
+				return err
+			}
+			actions = append(actions, rebindAction{opID: opID, table: spec.name, key: r.key, op: "update", baseVersion: baselineSeq, payload: localStr, origTxn: origTxn, isConflict: true})
+			sum.Conflicts++
+			continue
+		}
+		// lww (links): both sides changed differently → manual conflict.
+		opID := NewID("op")
+		if err := insertRebindConflict(tx, spec.name, r.key, opID, baselineSeq, localStr, remote, nil); err != nil {
+			return err
+		}
+		if err := applyChange(tx, spec, Change{Table: spec.name, Key: r.key, Op: "update", Payload: localStr}); err != nil {
+			return err
+		}
+		if err := upsertRebindRevision(tx, spec.name, r.key, baselineSeq, anc); err != nil {
+			return err
+		}
+		actions = append(actions, rebindAction{opID: opID, table: spec.name, key: r.key, op: "update", baseVersion: baselineSeq, payload: localStr, origTxn: origTxn, isConflict: true})
+		sum.Conflicts++
+	}
+
+	conflictedTxn := map[string]bool{}
+	for _, a := range actions {
+		if a.origTxn != "" && a.isConflict {
+			conflictedTxn[a.origTxn] = true
+		}
+	}
+	for _, a := range actions {
+		txn := a.origTxn
+		if txn != "" && conflictedTxn[txn] {
+			txn = ""
+		}
+		var pl *string
+		if a.payload != nil {
+			pl = a.payload
+		}
+		if _, err := tx.Exec(`INSERT INTO _aipmc_sync_outbox (op_id, table_name, record_key, op, base_version, payload_json, txn_id, created_at) VALUES (?,?,?,?,?,?,?,?)`,
+			a.opID, a.table, a.key, a.op, a.baseVersion, pl, txn, u.NowISO()); err != nil {
+			return err
+		}
+	}
+	sum.ReplayedOps = len(actions)
+	return nil
 }
