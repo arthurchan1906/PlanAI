@@ -48,6 +48,10 @@ func schemaVersion(d *sql.DB) (int, error) {
 	return v, nil
 }
 
+// SchemaVersionOf returns the DB's persistent schema marker (PRAGMA
+// user_version). Exported for diagnostics such as `aipmc doctor`.
+func SchemaVersionOf(d *sql.DB) (int, error) { return schemaVersion(d) }
+
 // FindPath locates the main database file.
 func FindPath() (string, error) {
 	if dir := os.Getenv("PMAI_HOME"); dir != "" {
@@ -440,6 +444,13 @@ func EnsureSchema(d *sql.DB) error {
 }
 
 func ensureSchema(d *sql.DB, repoRoot string) error {
+	// 2026-12-29 事故回顾：替换 dist/aipmc 后，一个仍在运行的 hook 用新二进制
+	// 打开旧库，触发了 v9→v13 一次性迁移。当时靠人工提前备份才安全；现在把
+	// 「迁移前自动 VACUUM INTO 备份」做进打开路径，任何一次 schema 变更前都先
+	// 留一份可回滚快照（备份失败则中止迁移，fail-closed）。
+	if err := backupBeforeSchemaChange(d); err != nil {
+		return fmt.Errorf("schema pre-migration backup: %w", err)
+	}
 	for _, stmt := range schemaStatements {
 		if _, err := d.Exec(stmt); err != nil {
 			return fmt.Errorf("schema: %w\nSQL: %s", err, stmt)
@@ -470,6 +481,106 @@ func ensureSchema(d *sql.DB, repoRoot string) error {
 	if _, err := d.Exec(fmt.Sprintf("PRAGMA user_version = %d", SCHEMA_VERSION)); err != nil {
 		return fmt.Errorf("set schema version: %w", err)
 	}
+	return nil
+}
+
+// ── 迁移前自动备份（2026-12-29）──────────────────────────────────────
+
+// preMigrationBackupPrefix prefixes automatic pre-schema-change snapshots.
+const preMigrationBackupPrefix = "pmai-pre-migrate-"
+
+// MigrationBackupDir returns the directory used for automatic pre-migration
+// backups of the database at dbPath:
+//
+//	<proj>/.pmai/data/pmai.db → <proj>/.pmai/backups
+//	<PMAI_HOME>/data/pmai.db   → <PMAI_HOME>/backups
+//	<dir>/pmai.db              → <dir>/backups  (tests / ad-hoc paths)
+func MigrationBackupDir(dbPath string) string {
+	dir := filepath.Dir(dbPath)
+	if filepath.Base(dir) == "data" {
+		return filepath.Join(filepath.Dir(dir), "backups")
+	}
+	return filepath.Join(dir, "backups")
+}
+
+// mainDBFilePath resolves the main database file via PRAGMA database_list.
+// Returns "" for in-memory / temporary databases (no file to back up).
+func mainDBFilePath(d *sql.DB) string {
+	rows, err := d.Query("PRAGMA database_list")
+	if err != nil {
+		return ""
+	}
+	defer rows.Close()
+	var mainPath string
+	for rows.Next() {
+		var seq int
+		var name, file string
+		if err := rows.Scan(&seq, &name, &file); err != nil {
+			return ""
+		}
+		if name == "main" {
+			mainPath = file
+			break
+		}
+	}
+	if mainPath == "" || mainPath == ":memory:" || strings.HasPrefix(mainPath, "file:") {
+		return ""
+	}
+	return mainPath
+}
+
+// backupBeforeSchemaChange writes a consistent VACUUM INTO snapshot of the
+// main database before EnsureSchema mutates it. No-op for fresh (no user
+// tables) and in-memory databases. Reuses an existing backup for the same
+// from→to version pair so a retried migration never overwrites the original
+// pre-migration snapshot with a half-migrated state.
+func backupBeforeSchemaChange(d *sql.DB) error {
+	from, err := schemaVersion(d)
+	if err != nil {
+		return fmt.Errorf("read schema version before backup: %w", err)
+	}
+	if from >= SCHEMA_VERSION {
+		// Not a version upgrade: only snapshot when the idempotent sync-table
+		// repair path is actually about to run (missing tables), not on every
+		// EnsureSchema call against an already-current DB.
+		repair, rerr := syncSchemaNeedsRepair(d)
+		if rerr != nil || !repair {
+			return nil
+		}
+	}
+	dbPath := mainDBFilePath(d)
+	if dbPath == "" {
+		return nil // in-memory / temp DB
+	}
+	var tables int
+	if err := d.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'`).Scan(&tables); err != nil {
+		return fmt.Errorf("count user tables before backup: %w", err)
+	}
+	if tables == 0 {
+		return nil // brand-new DB: nothing to lose
+	}
+	dir := MigrationBackupDir(dbPath)
+	pattern := filepath.Join(dir, fmt.Sprintf("%sv%d-to-v%d-*.db", preMigrationBackupPrefix, from, SCHEMA_VERSION))
+	if matches, _ := filepath.Glob(pattern); len(matches) > 0 {
+		u.LogShared("SCHEMA", "reuse pre-migration backup %s (v%d→v%d)", matches[0], from, SCHEMA_VERSION)
+		return nil
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("create backup dir %s: %w", dir, err)
+	}
+	out := filepath.Join(dir, fmt.Sprintf("%sv%d-to-v%d-%s.db",
+		preMigrationBackupPrefix, from, SCHEMA_VERSION, time.Now().Format("20060102-150405")))
+	if _, err := d.Exec("VACUUM INTO ?", out); err != nil {
+		// 并发进程（如 serve + hook 同时首次打开旧库）可能已创建同版本备份；
+		// 若此时已存在备份则复用之，否则 fail-closed 中止迁移。
+		if matches, _ := filepath.Glob(pattern); len(matches) > 0 {
+			u.LogShared("SCHEMA", "reuse concurrent pre-migration backup %s (v%d→v%d)", matches[0], from, SCHEMA_VERSION)
+			return nil
+		}
+		return fmt.Errorf("backup failed (%s): %w — aborting schema migration to protect data", out, err)
+	}
+	u.LogShared("SCHEMA", "pre-migration backup written %s (schema v%d→v%d)", out, from, SCHEMA_VERSION)
+	fmt.Fprintf(os.Stderr, "⚠️  schema v%d→v%d 迁移前已自动备份数据库到 %s\n", from, SCHEMA_VERSION, out)
 	return nil
 }
 

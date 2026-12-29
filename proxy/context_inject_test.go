@@ -632,7 +632,10 @@ func TestInjectProjectForRequestFromBodyPaths(t *testing.T) {
 // C0（8/27）：方法 1 必须过 Stat 验证——请求文本提及不存在的 /.pmai/ 路径时
 // 不得误判为项目根（响应 Claude 审核问题 3）。
 func TestProjectRootFromBodyRejectsNonexistent(t *testing.T) {
-	body := []byte(`{"messages":[{"content":"参考 /Users/dazsec/projects/NotExist/.pmai/guidelines.md 的做法"}]}`)
+	// 用 TempDir 下的不存在路径，避免宿主 HOME 恰好有 ~/.pmai 时向上回溯命中
+	// （2026-12-29：/Users/dazsec/.pmai/cache 出现后该测试误报）。
+	missing := filepath.Join(t.TempDir(), "NotExist", ".pmai", "guidelines.md")
+	body := []byte(fmt.Sprintf(`{"messages":[{"content":"参考 %s 的做法"}]}`, missing))
 	if got := projectRootFromBody(body); got != "" {
 		t.Errorf("projectRootFromBody = %q, want \"\" (不存在的 /.pmai/ 路径不命中)", got)
 	}

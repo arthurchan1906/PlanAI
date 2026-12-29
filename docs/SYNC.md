@@ -109,6 +109,8 @@ aipmc sync resolve <id> --discard-local   # 仅 err-* 毒丸
 - schema 版本两端必须一致（当前 **v13**）；不一致时 push 返回 `schema_mismatch`。
   升级 M3 时必须 **server + 所有设备一起升级到 v13**；v12 客户端会被服务端拒绝，
   旧设备完成升级后首次 `sync enable/status` 会触发本地迁移与服务端 registry/基线迁移。
+- 本机 `aipmc` 二进制升级（重建 `dist/aipmc` + 重启 serve/MCP + 首次 schema 迁移 +
+  回滚）的固定步骤见 **§10**；迁移前会自动备份旧库。
 - 升级自旧 baseline（M2a/M2b 的 v10–v12）：服务端 `EnsureRegistryTables` 自动从
   `baseline.db` 回填新表 revisions/current；M3 还会原地迁移旧 baseline 的 commits
   canonical id / `commit_tasks` / 引用与 link id，并重写服务端 links 状态键、刷新
@@ -145,3 +147,39 @@ aipmc sync resolve <id> --discard-local   # 仅 err-* 毒丸
 - commits E2E（`TestRealServerCommitsSyncE2E`）：A 创建 commit + `commit_tasks` →
   B bind/pull → 双端分别改 review/test（approved/passed vs rejected/failed）→
   严格者胜自动合并并收敛；不覆盖真实 git 短 hash（服务端无仓库，短/空 hash 不同步）。
+
+## 10. 本机 aipmc 二进制升级（含 schema 迁移）
+
+2026-12-29 实测事故：替换 `dist/aipmc` 后，仍在运行的旧 `aipmc serve` / MCP / hook
+会在下一次调用时立刻用新二进制打开 `.pmai/data/pmai.db`，触发一次性 schema 迁移
+（v9→v13）；旧进程继续运行会报 `数据库 schema 为 vN，当前 aipmc 二进制只支持到 vM`。
+（hook/MCP 配置里写的是可移植名 `aipmc`——`paths.ConfigCommand` 在 PATH 命中同一文件
+时即存 `aipmc`——因此任何新起的 hook 调用都会直接用 PATH 上的新二进制。）
+
+升级顺序固定为 **先停进程 → 再换二进制 → 最后启动并核验**：
+
+1. 记录现状：`aipmc doctor`（看 `schema_version` / `binary_schema_version` /
+   `binary_mtime` / `backup_dir`）。
+2. 停掉全部 aipmc 进程：主终端的 `aipmc serve`（其 proxy 子进程随之退出）、各终端的
+   `aipmc agent claude` / `aipmc agent codex`（退出会话时 MCP server 也会退出）。
+   `aipmc doctor` 会在「当前运行的二进制早于 `dist/aipmc`」时给出 warning。
+3. 构建：`./build.sh -f`（或 `go build -o dist/aipmc .`；Windows 为 `dist/aipmc.exe`）。
+   替换前若仍想手动留一份：
+   `sqlite3 .pmai/data/pmai.db "VACUUM INTO '.pmai/backups/pmai-manual-$(date +%Y%m%d-%H%M%S).db'"`。
+4. 启动新二进制：`aipmc serve` → 各终端 `aipmc agent claude` / `aipmc agent codex`。
+5. 核验：`aipmc doctor`（`schema_version == binary_schema_version`）、`aipmc sync status`；
+   首次迁移后应能看到 `.pmai/backups/pmai-pre-migrate-v<旧>-to-v<新>-<ts>.db`。
+
+**迁移前自动备份（2026-12-29 起）**：`db.EnsureSchema` 在库非空且
+`user_version < SCHEMA_VERSION`（或触发同步表修复）时，先用 `VACUUM INTO` 备份到
+`<项目>/.pmai/backups/pmai-pre-migrate-v<旧>-to-v<新>-<YYYYMMDD-HHMMSS>.db`
+（`PMAI_HOME` 模式为 `<PMAI_HOME>/backups/`）。同一 from→to 版本只保留第一份，
+迁移重试不会覆盖原始快照；**备份失败会中止迁移**（fail-closed），不会在无备份时动库。
+
+**回滚**：
+
+1. 停掉全部 aipmc 进程（同步骤 2）；
+2. 用迁移前备份覆盖 `.pmai/data/pmai.db`，并删除同目录的 `pmai.db-wal` / `pmai.db-shm`；
+3. 把旧二进制放回 `dist/aipmc`，再按步骤 4 启动。
+
+注意：回滚会丢掉备份时间点之后的写入；旧二进制无法打开已被迁移过的新库。

@@ -1262,6 +1262,7 @@ func runDoctor(dbPath string) map[string]any {
 	problems := []string{}
 	warnings := []string{}
 	hints := []string{}
+	schemaVersion := 0
 
 	if dbPath == "" {
 		problems = append(problems, "No .pmai directory found. Run aipmc init first.")
@@ -1270,6 +1271,9 @@ func runDoctor(dbPath string) map[string]any {
 		if err != nil {
 			problems = append(problems, fmt.Sprintf("Cannot open database: %v", err))
 		} else {
+			if v, verr := pmdb.SchemaVersionOf(db); verr == nil {
+				schemaVersion = v
+			}
 			if indexErr := pmdb.CheckSearchIndex(db); indexErr != nil {
 				warnings = append(warnings, fmt.Sprintf("FTS5 搜索索引异常或提交覆盖不完整（%v）。请在实体搜索后重新检查。", indexErr))
 			}
@@ -1288,19 +1292,33 @@ func runDoctor(dbPath string) map[string]any {
 				warnings = append(warnings, w)
 			}
 		}
+		if w := distBinaryWarning(projectPath, exe); w != "" {
+			warnings = append(warnings, w)
+		}
 	}
 
 	checks, upstreamHints := upstreamDoctorChecks()
 	hints = append(hints, upstreamHints...)
 
 	report := map[string]any{
-		"ok":           len(problems) == 0,
-		"problems":     problems,
-		"db_path":      dbPath,
-		"binary":       os.Args[0],
-		"project_path": projectPath,
-		"proxy":        proxyDoctorStatus(),
-		"upstreams":    checks,
+		"ok":                    len(problems) == 0,
+		"problems":              problems,
+		"db_path":               dbPath,
+		"binary":                os.Args[0],
+		"project_path":          projectPath,
+		"proxy":                 proxyDoctorStatus(),
+		"upstreams":             checks,
+		"schema_version":        schemaVersion,
+		"binary_schema_version": pmdb.SCHEMA_VERSION,
+	}
+	if dbPath != "" {
+		report["backup_dir"] = pmdb.MigrationBackupDir(dbPath)
+	}
+	if exe, err := os.Executable(); err == nil {
+		report["binary_path"] = exe
+		if fi, err := os.Stat(exe); err == nil {
+			report["binary_mtime"] = fi.ModTime().Format(time.RFC3339)
+		}
 	}
 	if w := wslDoctorInfo(); w != nil {
 		report["wsl"] = w
@@ -1312,6 +1330,46 @@ func runDoctor(dbPath string) map[string]any {
 		report["hints"] = hints
 	}
 	return report
+}
+
+// distBinaryWarning warns when the project's dist/aipmc was rebuilt more
+// recently than the running aipmc binary. That is the exact 2026-12-29
+// incident shape: dist/aipmc was replaced while old serve/MCP processes (and
+// hooks configured with the portable name "aipmc") kept running. Any schema
+// migration is irreversible for older binaries, so surface it loudly.
+func distBinaryWarning(projectPath, executable string) string {
+	if projectPath == "" || executable == "" {
+		return ""
+	}
+	efi, err := os.Stat(executable)
+	if err != nil {
+		return ""
+	}
+	exeReal, err := filepath.EvalSymlinks(executable)
+	if err != nil {
+		exeReal = executable
+	}
+	candidates := []string{
+		filepath.Join(projectPath, "dist", "aipmc"),
+		filepath.Join(projectPath, "dist", "aipmc.exe"),
+	}
+	for _, cand := range candidates {
+		cfi, err := os.Stat(cand)
+		if err != nil {
+			continue
+		}
+		candReal, err := filepath.EvalSymlinks(cand)
+		if err == nil && filepath.Clean(candReal) == filepath.Clean(exeReal) {
+			return "" // running the newly built dist binary itself
+		}
+		if cfi.ModTime().After(efi.ModTime()) {
+			return fmt.Sprintf(
+				"当前运行的二进制 (%s, 构建于 %s) 早于项目内 dist/aipmc (%s, 构建于 %s)；如有 serve/proxy/MCP 进程或 hook 仍在使用旧二进制，请全部重启（schema 变更会触发数据库迁移，旧二进制无法再打开新库）",
+				executable, efi.ModTime().Format("2006-01-02 15:04"),
+				cand, cfi.ModTime().Format("2006-01-02 15:04"))
+		}
+	}
+	return ""
 }
 
 func runAgent(name string) {
