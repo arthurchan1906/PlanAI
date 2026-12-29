@@ -277,8 +277,8 @@ func TestEnableSyncDoesNotPersistEnvToken(t *testing.T) {
 }
 
 // TestResolveTokenCredentialStore verifies the token precedence
-// (AIPMC_SYNC_TOKEN env → Config.Token → credential store "aipmc-sync") and
-// that a credential-store token is never persisted to sync.json.
+// (AIPMC_SYNC_TOKEN env → credential store "aipmc-sync") and that a legacy
+// plaintext token in Config is ignored (never used / never persisted).
 func TestResolveTokenCredentialStore(t *testing.T) {
 	t.Setenv("AIPMC_SYNC_TOKEN", "")
 	pmdb.SetCredentialStore(&pmdb.CredentialStore{Keys: map[string]string{"aipmc-sync": "cred-tok"}})
@@ -287,17 +287,12 @@ func TestResolveTokenCredentialStore(t *testing.T) {
 	if got := ResolveToken(Config{}); got != "cred-tok" {
 		t.Fatalf("ResolveToken(empty) = %q, want cred-tok", got)
 	}
-	if got := ResolveToken(Config{Token: "cfg-tok"}); got != "cfg-tok" {
-		t.Fatalf("ResolveToken(cfg) = %q, want cfg-tok", got)
+	// Legacy plaintext token in Config is ignored: credential store wins.
+	if got := ResolveToken(Config{Token: "cfg-tok"}); got != "cred-tok" {
+		t.Fatalf("ResolveToken(legacy cfg token) = %q, want cred-tok (plaintext ignored)", got)
 	}
 	t.Setenv("AIPMC_SYNC_TOKEN", "env-tok")
 	if got := ResolveToken(Config{Token: "cfg-tok"}); got != "env-tok" {
 		t.Fatalf("ResolveToken(env) = %q, want env-tok", got)
-	}
-	if got := tokenForConfig("cred-tok"); got != "" {
-		t.Fatalf("credential token would be persisted: %q", got)
-	}
-	if got := tokenForConfig("explicit-tok"); got != "explicit-tok" {
-		t.Fatalf("explicit token = %q, want persisted", got)
 	}
 }

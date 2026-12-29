@@ -31,6 +31,9 @@ func syncCommand(args []string) int {
 		return 1
 	}
 	projectRoot := pmdb.ProjectRoot(dbPath) // single source of truth (handles PMAI_HOME too)
+	if syncpkg.AdoptLegacyPlaintextToken(projectRoot) {
+		fmt.Fprintln(os.Stderr, "提示: 已将 .pmai/sync.json 中的明文 token 迁移到加密凭据库并清除明文")
+	}
 
 	switch args[0] {
 	case "token":
@@ -58,7 +61,11 @@ func syncCommand(args []string) int {
 				"token_set":      syncpkg.ResolveToken(st.Config) != "",
 			},
 			"local":           st.State,
+			"remote_check":    st.RemoteCheck,
 			"rebind_required": st.RebindRequired,
+		}
+		if st.RemoteCheckReason != "" {
+			out["remote_check_reason"] = st.RemoteCheckReason
 		}
 		if st.RebindRequired {
 			out["rebind_reason"] = st.RebindReason
@@ -135,6 +142,7 @@ func syncCommand(args []string) int {
 			fmt.Fprintf(os.Stderr, "sync enable: %v\n", err)
 			return 1
 		}
+		reportTokenPersistence(*token)
 		b, _ := json.MarshalIndent(res, "", "  ")
 		fmt.Println(string(b))
 		return 0
@@ -167,6 +175,10 @@ func syncCommand(args []string) int {
 		if strings.TrimSpace(*serverURL) == "" || strings.TrimSpace(*token) == "" || strings.TrimSpace(*projectID) == "" {
 			cfg, _ := syncpkg.LoadConfig(projectRoot)
 			*serverURL, *token, *projectID = resolveBindFlags(cfg, *serverURL, *token, *projectID)
+			if strings.TrimSpace(*token) == "" {
+				fmt.Fprintf(os.Stderr, "sync bind: %s\n", bindTokenMissingMessage(cfg))
+				return 1
+			}
 		}
 		if *projectID == "" {
 			fmt.Fprintln(os.Stderr, "sync bind: --project-id is required")
@@ -201,6 +213,7 @@ func syncCommand(args []string) int {
 			fmt.Fprintf(os.Stderr, "sync bind: %v\n", err)
 			return 1
 		}
+		reportTokenPersistence(*token)
 		b, _ := json.MarshalIndent(res, "", "  ")
 		fmt.Println(string(b))
 		return 0
@@ -319,6 +332,37 @@ func resolveBindFlags(cfg syncpkg.Config, serverURL, token, projectID string) (s
 		token = syncpkg.ResolveToken(cfg)
 	}
 	return serverURL, token, projectID
+}
+
+// bindTokenMissingMessage explains why `sync bind` has no usable token.
+// Legacy plaintext tokens in sync.json are never used for auth, so point the
+// user at the encrypted credential store instead.
+func bindTokenMissingMessage(cfg syncpkg.Config) string {
+	if strings.TrimSpace(cfg.Token) != "" {
+		return "检测到 .pmai/sync.json 里旧的明文 token，已被忽略（不再用于认证）；请运行 `aipmc sync token set` 加密保存（或设置 AIPMC_SYNC_TOKEN / 解锁凭据库）后重试"
+	}
+	return "--token is required (or set AIPMC_SYNC_TOKEN / run `aipmc sync token set`)"
+}
+
+// reportTokenPersistence stores the token into the already-unlocked
+// credential store (encrypted) and warns when it cannot be stored — plaintext
+// tokens are never written to .pmai/sync.json.
+func reportTokenPersistence(token string) {
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return
+	}
+	if cs := pmdb.GetCredentialStore(); cs != nil && len(cs.SessionPassword()) > 0 {
+		cs.Set(syncpkg.SyncTokenKey, token)
+		if err := cs.SaveToFile(); err == nil {
+			fmt.Fprintln(os.Stderr, "✓ sync token 已加密保存到凭据库（aipmc-sync）")
+			return
+		}
+	}
+	if strings.TrimSpace(os.Getenv("AIPMC_SYNC_TOKEN")) != "" {
+		return // env token is used by the worker; nothing needs to be stored
+	}
+	fmt.Fprintln(os.Stderr, "⚠️ 同步 token 未落盘（禁止明文写入 sync.json）；请运行 `aipmc sync token set <token>` 加密保存，否则后台 worker 需要 AIPMC_SYNC_TOKEN。")
 }
 
 // resolveSyncDeviceID returns the machine identity from --device-id, env

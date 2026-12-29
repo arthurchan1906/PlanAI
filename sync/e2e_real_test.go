@@ -49,6 +49,7 @@ func TestRealServerThreeDeviceE2E(t *testing.T) {
 	ctx := context.Background()
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("AIPMC_SYNC_TOKEN", token)
 	client := NewClient(baseURL, token)
 	workerOpts := func(db *sql.DB) WorkerOptions {
 		return WorkerOptions{DB: db, ProjectID: projectID, Client: client, Pause: 5 * time.Millisecond}
@@ -1312,6 +1313,7 @@ func TestRealServerRebaselineE2E(t *testing.T) {
 	ctx := context.Background()
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("AIPMC_SYNC_TOKEN", token)
 	client := NewClient(baseURL, token)
 	workerOpts := func(db *sql.DB, epoch int64) WorkerOptions {
 		return WorkerOptions{DB: db, ProjectID: projectID, Client: client, Pause: 2 * time.Millisecond, BaselineEpoch: epoch}

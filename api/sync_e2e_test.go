@@ -160,6 +160,7 @@ func newSyncProjectEnv(t *testing.T) (home, dbPath string) {
 // 成功路径 E2E：status → enable(预览→确认) → now → token → rebaseline → disable
 // → 第二设备 bind（无本地数据直接绑定 / 有本地数据需确认）。
 func TestSyncPanelSuccessPaths(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	fake := &fakeSyncServer{tmpDir: t.TempDir()}
 	srv := httptest.NewServer(fake)
 	defer srv.Close()
@@ -183,7 +184,7 @@ func TestSyncPanelSuccessPaths(t *testing.T) {
 		t.Fatalf("enable preview body = %v", pb)
 	}
 	rec = syncAPICall(t, s, "POST", "/pmai/sync/enable",
-		fmt.Sprintf(`{"server_url":%q,"token":"tok-e2e","name":"p1","yes":true}`, srv.URL))
+		fmt.Sprintf(`{"server_url":%q,"token":"tok-e2e","name":"p1","yes":true,"master_password":"master-pw"}`, srv.URL))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("enable = %d: %s", rec.Code, rec.Body.String())
 	}
@@ -221,16 +222,20 @@ func TestSyncPanelSuccessPaths(t *testing.T) {
 		t.Fatal("now did not hit /sync/pull")
 	}
 
-	// 4. token 更新（凭据库未解锁 → 写入 sync.json）
-	rec = syncAPICall(t, s, "POST", "/pmai/sync/token", `{"token":"tok-rotated"}`)
+	// 4. token 更新：不允许明文落盘 → 必须加密存入凭据库（这里带 master_password）
+	rec = syncAPICall(t, s, "POST", "/pmai/sync/token", `{"token":"tok-rotated","master_password":"master-pw"}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("token = %d: %s", rec.Code, rec.Body.String())
 	}
-	if tb := decodeSyncBody(t, rec); tb["ok"] != true || tb["storage"] != "config" {
+	if tb := decodeSyncBody(t, rec); tb["ok"] != true || tb["storage"] != "credential" {
 		t.Fatalf("token body = %v", tb)
 	}
-	if cfg, _ := syncpkg.LoadConfig(filepath.Dir(filepath.Dir(dbPath))); cfg.Token != "tok-rotated" {
-		t.Fatalf("rotated token not saved: %+v", cfg)
+	cfgAfter := filepath.Dir(filepath.Dir(dbPath))
+	if cfg, _ := syncpkg.LoadConfig(cfgAfter); cfg.Token != "" {
+		t.Fatalf("plaintext token leaked to sync.json: %q", cfg.Token)
+	}
+	if cfg, _ := syncpkg.LoadConfig(cfgAfter); syncpkg.ResolveToken(cfg) != "tok-rotated" {
+		t.Fatalf("rotated token not resolvable from credential store: %+v", cfg)
 	}
 
 	// 5. rebaseline（服务端 rebaseline 端点被调用，epoch+1）
@@ -303,6 +308,13 @@ func TestSyncPanelSuccessPaths(t *testing.T) {
 	}
 	if bb := decodeSyncBody(t, rec); bb["ok"] != true || bb["requires_confirm"] == true {
 		t.Fatalf("bind(yes) body = %v", bb)
+	}
+
+	// 末尾：锁定凭据库后，无主密码的 token 更新必须被拒绝（不允许明文保存）。
+	pmdb.Lock()
+	rec = syncAPICall(t, s3, "POST", "/pmai/sync/token", `{"token":"tok-rotated-2"}`)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "明文") {
+		t.Fatalf("token without master password = %d: %s", rec.Code, rec.Body.String())
 	}
 }
 

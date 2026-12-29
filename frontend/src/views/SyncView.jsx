@@ -88,6 +88,7 @@ export default function SyncView() {
   const [selectModal, setSelectModal] = useState(null);     // {conflict, fields, choices}
   const [rebaselineResult, setRebaselineResult] = useState(null);
   const [newToken, setNewToken] = useState("");
+  const [newTokenPass, setNewTokenPass] = useState("");
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -275,14 +276,15 @@ export default function SyncView() {
     try {
       const d = await api("/pmai/sync/token", {
         method: "POST",
-        body: JSON.stringify({ token: t }),
+        body: JSON.stringify({ token: t, master_password: newTokenPass }),
       });
       message.success(
         d.storage === "credential"
           ? "Token 已加密保存到凭据库（aipmc-sync）"
-          : "Token 已保存到 .pmai/sync.json（0600）"
+          : "服务端使用 AIPMC_SYNC_TOKEN 环境变量（未落盘；如需改 token 请更新环境变量或填写主密码加密保存）"
       );
       setNewToken("");
+      setNewTokenPass("");
       await load();
     } catch (e) {
       message.error(errMsg(e));
@@ -425,6 +427,21 @@ export default function SyncView() {
           description="检查服务端地址 / token / 网络，以及服务端是否已启动。"
         />
       )}
+      {enabled && status?.remote_check === "not_checked" && (
+        <Alert
+          type="info"
+          showIcon
+          style={{ marginBottom: 12 }}
+          message="远端状态未查询（不能据此判断是否已追平）"
+          description={
+            status.remote_check_reason === "credential_locked"
+              ? "凭据库已锁定：请在 Settings 解锁凭据库，或设置 AIPMC_SYNC_TOKEN 后刷新。"
+              : status.remote_check_reason === "legacy_plaintext_ignored"
+                ? "检测到 .pmai/sync.json 中的旧明文 token（已忽略，不再用于认证）：请运行 aipmc sync token set 加密保存后刷新。"
+                : "尚未配置同步 token：请运行 aipmc sync token set（或设置 AIPMC_SYNC_TOKEN）后刷新。"
+          }
+        />
+      )}
 
       {/* ── 状态总览 ─────────────────────────────────────────── */}
       <Card size="small" title="当前状态" style={{ marginBottom: 16 }}>
@@ -488,7 +505,10 @@ export default function SyncView() {
                 <Input placeholder="https://sync.example.com 或 http://127.0.0.1:8787" />
               </Form.Item>
               <Form.Item name="token" label="同步 Token">
-                <Input.Password placeholder="与服务端 --token 一致（会保存在本机 .pmai/sync.json 0600）" />
+                <Input.Password placeholder="与服务端 --token 一致（不会明文落盘）" />
+              </Form.Item>
+              <Form.Item name="master_password" label="凭据库主密码（用于加密保存 token）">
+                <Input.Password placeholder="凭据库已解锁可留空；否则必填（首次会自动创建 profile）" />
               </Form.Item>
               <Form.Item name="name" label="项目名称（可选）">
                 <Input placeholder="默认当前目录名" />
@@ -521,7 +541,10 @@ export default function SyncView() {
                 <Input placeholder="prj_xxx" />
               </Form.Item>
               <Form.Item name="token" label="同步 Token">
-                <Input.Password placeholder="与服务端 --token 一致" />
+                <Input.Password placeholder="与服务端 --token 一致（不会明文落盘）" />
+              </Form.Item>
+              <Form.Item name="master_password" label="凭据库主密码（用于加密保存 token）">
+                <Input.Password placeholder="凭据库已解锁可留空；否则必填（首次会自动创建 profile）" />
               </Form.Item>
               <Form.Item name="device_id" label="设备 ID（可选）">
                 <Input placeholder="默认 ~/.aipmc/device_id" />
@@ -562,13 +585,19 @@ export default function SyncView() {
               onChange={(e) => setNewToken(e.target.value)}
               style={{ width: 360 }}
             />
+            <Input.Password
+              placeholder="凭据库主密码（已解锁可留空）"
+              value={newTokenPass}
+              onChange={(e) => setNewTokenPass(e.target.value)}
+              style={{ width: 220 }}
+            />
             <Button type="primary" onClick={handleUpdateToken} loading={busy === "token"}>
               保存新 Token
             </Button>
           </Space>
           <div style={{ color: "#888", fontSize: 12, marginTop: 8 }}>
             轮换顺序：先在服务端加入新 token（多个 --token / --tokens-file 热更新，旧 token 仍可用）→ 在所有设备更新为新 token → 再从服务端移除旧 token。
-            本机凭据库已解锁时新 token 加密保存（aipmc-sync），否则写入 .pmai/sync.json（0600）；保存后后台 worker 立即切换，无需重启。
+            Token 只允许加密保存到凭据库（aipmc-sync），不会写入 sync.json 明文：凭据库已解锁时直接保存，否则需填写主密码；保存后后台 worker 立即切换，无需重启。
             也可以用命令行加密保存：<Text code>aipmc sync token set</Text>。
           </div>
         </Card>

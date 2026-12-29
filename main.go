@@ -890,7 +890,7 @@ func serveCommand() int {
 	// terminal prompt and rely on the env var instead.
 	if !opts.worker {
 		if cfg, cerr := syncpkg.LoadConfig(projectPath); cerr == nil && cfg.Enabled && cfg.ServerURL != "" && cfg.ProjectID != "" {
-			if strings.TrimSpace(os.Getenv("AIPMC_SYNC_TOKEN")) == "" && strings.TrimSpace(cfg.Token) == "" {
+			if strings.TrimSpace(os.Getenv("AIPMC_SYNC_TOKEN")) == "" && !pmdb.IsUnlocked() {
 				profile := os.Getenv("AIPMC_CREDENTIALS_PROFILE")
 				if profile == "" {
 					profile = "default"
@@ -898,6 +898,9 @@ func serveCommand() int {
 				if pmdb.CredentialsExistForProfile(profile) && !pmdb.IsUnlocked() {
 					loadCredentialsOnStartup(profile)
 				}
+			}
+			if syncpkg.AdoptLegacyPlaintextToken(projectPath) {
+				u.LogShared("SYNC", "migrated legacy plaintext token from sync.json into encrypted credential store")
 			}
 		}
 	}
@@ -1095,6 +1098,12 @@ func (c *syncWorkerController) start() {
 	cfg, err := syncpkg.LoadConfig(root)
 	if err != nil || !cfg.Enabled || cfg.ServerURL == "" || cfg.ProjectID == "" {
 		return
+	}
+	legacyPlaintext := strings.TrimSpace(cfg.Token) != ""
+	if syncpkg.AdoptLegacyPlaintextToken(root) {
+		u.LogShared("SYNC", "migrated legacy plaintext token from sync.json into encrypted credential store")
+	} else if legacyPlaintext {
+		u.LogShared("SYNC", "ignoring legacy plaintext token in sync.json; run `aipmc sync token set` to store it encrypted")
 	}
 	token := syncpkg.ResolveToken(cfg)
 	if token == "" && !pmdb.CredentialsExist() {

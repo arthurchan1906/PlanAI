@@ -160,7 +160,6 @@ func EnableSync(ctx context.Context, opts EnableOptions) (EnableResult, error) {
 		cfg.PendingEnable = true
 		cfg.PendingSnapshotID = meta.SnapshotID
 		cfg.Enabled = false
-		cfg.Token = tokenForConfig(opts.Token)
 		if err := SaveConfig(opts.ProjectRoot, cfg); err != nil {
 			return res, err
 		}
@@ -185,7 +184,6 @@ func EnableSync(ctx context.Context, opts EnableOptions) (EnableResult, error) {
 	cfg.Enabled = true
 	cfg.PendingEnable = false
 	cfg.PendingSnapshotID = ""
-	cfg.Token = tokenForConfig(opts.Token)
 	if err := SaveConfig(opts.ProjectRoot, cfg); err != nil {
 		return res, err
 	}
@@ -205,15 +203,28 @@ func DisableSync(db *sql.DB, projectRoot string) error {
 	return SaveConfig(projectRoot, cfg)
 }
 
+// Remote check states reported by Status.RemoteCheck. They distinguish "the
+// server was not queried" from "the server confirmed no rebind is needed";
+// callers must not read rebind_required=false as caught up unless RemoteCheck
+// is ok.
+const (
+	RemoteCheckNotChecked     = "not_checked"
+	RemoteCheckError          = "error"
+	RemoteCheckRebindRequired = "rebind_required"
+	RemoteCheckOK             = "ok"
+)
+
 // LocalStatus is the combined local + remote status for `aipmc sync status`.
 type LocalStatus struct {
-	Config         Config
-	State          LocalState
-	Remote         *RemoteStatus
-	Err            string
-	RebindRequired bool   `json:"rebind_required,omitempty"`
-	RebindReason   string `json:"rebind_reason,omitempty"`
-	RebindHint     string `json:"rebind_hint,omitempty"`
+	Config            Config
+	State             LocalState
+	Remote            *RemoteStatus
+	Err               string
+	RemoteCheck       string `json:"remote_check,omitempty"`
+	RemoteCheckReason string `json:"remote_check_reason,omitempty"`
+	RebindRequired    bool   `json:"rebind_required,omitempty"`
+	RebindReason      string `json:"rebind_reason,omitempty"`
+	RebindHint        string `json:"rebind_hint,omitempty"`
 }
 
 // Status reads the local sync state and (best effort) the remote status.
@@ -227,17 +238,41 @@ func Status(ctx context.Context, db *sql.DB, projectRoot string) (LocalStatus, e
 		return LocalStatus{}, err
 	}
 	out := LocalStatus{Config: cfg, State: st}
-	token := ResolveToken(cfg)
-	if cfg.ServerURL != "" && cfg.ProjectID != "" && token != "" {
-		rs, rerr := NewClient(cfg.ServerURL, token).Status(ctx, cfg.ProjectID)
-		if rerr != nil {
-			out.Err = rerr.Error()
-		} else {
-			out.Remote = &rs
-		}
-	}
+	out.checkRemote(ctx)
 	out.computeRebind()
 	return out, nil
+}
+
+// checkRemote performs the best-effort remote status query and classifies the
+// outcome: not_checked (no server/project config, no token, credential store
+// locked, or legacy plaintext token ignored), error, or ok.
+func (ls *LocalStatus) checkRemote(ctx context.Context) {
+	if strings.TrimSpace(ls.Config.ServerURL) == "" || strings.TrimSpace(ls.Config.ProjectID) == "" {
+		ls.RemoteCheck = RemoteCheckNotChecked
+		ls.RemoteCheckReason = "not_configured"
+		return
+	}
+	token := ResolveToken(ls.Config)
+	if token == "" {
+		ls.RemoteCheck = RemoteCheckNotChecked
+		switch {
+		case strings.TrimSpace(ls.Config.Token) != "":
+			ls.RemoteCheckReason = "legacy_plaintext_ignored"
+		case pmdb.CredentialsExist():
+			ls.RemoteCheckReason = "credential_locked"
+		default:
+			ls.RemoteCheckReason = "token_missing"
+		}
+		return
+	}
+	rs, rerr := NewClient(ls.Config.ServerURL, token).Status(ctx, ls.Config.ProjectID)
+	if rerr != nil {
+		ls.Err = rerr.Error()
+		ls.RemoteCheck = RemoteCheckError
+		return
+	}
+	ls.Remote = &rs
+	ls.RemoteCheck = RemoteCheckOK
 }
 
 // computeRebind sets RebindRequired when this device's baseline generation is
@@ -257,6 +292,7 @@ func (ls *LocalStatus) computeRebind() {
 		ls.RebindReason = fmt.Sprintf("local cursor %d behind server baseline_seq %d", ls.State.Cursor, ls.Remote.BaselineSeq)
 	}
 	if ls.RebindRequired {
+		ls.RemoteCheck = RemoteCheckRebindRequired
 		ls.RebindHint = fmt.Sprintf("stop AIPMC and run: aipmc sync bind --project-id %s --yes", ls.Config.ProjectID)
 	}
 }
@@ -568,7 +604,6 @@ func Bind(ctx context.Context, opts BindOptions) (BindResult, error) {
 	cfg.Enabled = true
 	cfg.PendingEnable = false
 	cfg.PendingSnapshotID = ""
-	cfg.Token = tokenForConfig(opts.Token)
 	if err := SaveConfig(opts.ProjectRoot, cfg); err != nil {
 		return res, err
 	}
@@ -645,29 +680,14 @@ func CredentialToken() string {
 }
 
 // ResolveToken returns the effective sync token: AIPMC_SYNC_TOKEN env →
-// Config.Token (interim) → aipmc credential store ("aipmc-sync").
+// aipmc credential store ("aipmc-sync"). Plaintext tokens in sync.json are
+// ignored (and stripped on save) — `aipmc sync token set` migrates them into
+// the encrypted credential store.
 func ResolveToken(cfg Config) string {
 	if v := strings.TrimSpace(os.Getenv("AIPMC_SYNC_TOKEN")); v != "" {
 		return v
 	}
-	if v := strings.TrimSpace(cfg.Token); v != "" {
-		return v
-	}
 	return CredentialToken()
-}
-
-// tokenForConfig returns the token to persist in .pmai/sync.json. Tokens
-// supplied via AIPMC_SYNC_TOKEN or the credential store are never written to
-// disk (M2-DESIGN §10.2: credentials belong in the credential store;
-// Config.Token is interim for an explicit --token flag).
-func tokenForConfig(token string) string {
-	if env := os.Getenv("AIPMC_SYNC_TOKEN"); env != "" && token == env {
-		return ""
-	}
-	if cred := CredentialToken(); cred != "" && token == cred {
-		return ""
-	}
-	return token
 }
 
 func sameServerURL(a, b string) bool {

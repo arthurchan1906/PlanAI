@@ -35,8 +35,10 @@ CGO_ENABLED=0 go build -o aipmc-server .
 
 ## 3. Token
 
-**客户端解析顺序**：`AIPMC_SYNC_TOKEN` 环境变量 → `.pmai/sync.json` 的 `token` →
-aipmc 凭据库 `aipmc-sync`（AES-256-GCM 加密，主密码保护）。
+**客户端解析顺序**：`AIPMC_SYNC_TOKEN` 环境变量 → aipmc 凭据库 `aipmc-sync`
+（AES-256-GCM 加密，主密码保护）。**`.pmai/sync.json` 永远不保存明文 token**
+（`SaveConfig` 强制清空 token 字段；旧版本留下的明文 token 会被忽略，可在解锁凭据库后
+自动迁移并清除，或运行 `aipmc sync token set` 手动迁移）。
 
 ### 3.1 推荐：加密保存（不用每次设环境变量）
 
@@ -48,18 +50,23 @@ aipmc sync token clear          # 清除凭据库 + sync.json 里的 token
 ```
 
 - `set` 会把 token 写入凭据库 `aipmc-sync`（主密码 → PBKDF2 → AES-256-GCM），并清除
-  `.pmai/sync.json` 中的明文 `token`。
-- `aipmc serve` 启动时，如果同步已启用且没有 env / sync.json token、但凭据库 profile 存在，
+  `.pmai/sync.json` 中的旧明文 `token`。
+- `aipmc serve` 启动时，如果同步已启用且没有环境变量 token、但凭据库 profile 存在，
   会**提示输入一次主密码**来解锁（脚本/systemd 可用 `AIPMC_MASTER_PASSWORD` 环境变量）；
   Web UI 的 Settings 解锁凭据库同样生效（worker 每轮请求动态取 token）。
-- 也可以继续用 Web UI 的启用/绑定表单（token 会写进 `.pmai/sync.json`，0600 明文）；
-  或在 Settings 解锁凭据库后，用 Remote Sync 页面「更新同步 Token」加密保存。
+- Web UI 的启用/绑定表单与「更新同步 Token」**不会**把 token 写入 sync.json：凭据库已解锁时
+  直接加密保存，否则表单里的「凭据库主密码」必填（首次会自动创建 profile）。未提供主密码且
+  凭据库未解锁时，后端会拒绝（或仅在设置了 `AIPMC_SYNC_TOKEN` 环境变量时放行，不落盘）。
+- CLI `aipmc sync enable/bind --token ...` 也不会落盘明文：凭据库已解锁（如带
+  `AIPMC_MASTER_PASSWORD`）时自动加密保存，否则提示运行 `aipmc sync token set`。
 
 ### 3.2 Token 轮换（服务端 + 客户端）
 
 服务端零停机轮换（推荐用 `--tokens-file`）：
 
-1. 在 `tokens.txt` 里**追加**新 token（旧 token 保留）——服务端每请求重读，立即生效；
+1. 在 `tokens.txt` 里**追加**新 token（旧 token 保留）——服务端每请求重读，立即生效。
+   `tokens.txt` 支持明文 token，也支持 `sha256:<hex>` 哈希条目（推荐，
+   `aipmc-server hash-token <token>` 生成），这样服务端磁盘上无需保存明文；
 2. 每台设备轮换本机 token：
    ```sh
    aipmc sync token set <新 token>     # 或 Web UI → Remote Sync → 更新同步 Token
@@ -302,9 +309,14 @@ rebaseline 崩溃恢复：staging + `rebaseline.pending.json` 标记 + `Store.Op
 - worker 收到 epoch 失配 → 返回 `ErrRebindRequired`（文案含
   `stop AIPMC and run: aipmc sync bind --project-id <pid> --yes`），**停止重试**（阻塞至
   进程退出）；本地捕获不关，编辑继续进 outbox。
-- `aipmc sync status` 增顶层字段：`rebind_required`；为 true 时附 `rebind_reason`
-  （`server baseline_epoch X != local Y` 或 `local cursor N behind server baseline_seq M`）
+- `aipmc sync status` 增顶层字段：`remote_check`（四态：`not_checked` / `error` /
+  `rebind_required` / `ok`；`not_checked` 时附 `remote_check_reason`：`token_missing` /
+  `credential_locked` / `legacy_plaintext_ignored` / `not_configured`）与 `rebind_required`；
+  **`rebind_required=false` 只有在 `remote_check=ok` 时才表示已确认不需重绑**；为 true 时附
+  `rebind_reason`（`server baseline_epoch X != local Y` 或 `local cursor N behind server baseline_seq M`）
   与 `rebind_hint`；`remote` 块含 `changes_count/changes_bytes/changes_warn/changes_warn_rows`。
+- `.pmai/sync.json` 中的旧明文 token 不再用于认证：`sync bind` 在仅剩 legacy 明文 token 时会
+  直接报错并提示 `aipmc sync token set` / `AIPMC_SYNC_TOKEN`，不会静默以空 token 继续。
 - `aipmc sync enable` 的 ownBaseline/AlreadyReady 判定也要求 epoch 一致（失配报错指向 bind）。
 - **rebind 本地数据保留**（仅 `cfg` 匹配同 server/project、`BaselineEpoch>0` 且 epoch
   失配时启用；首次 bind 仍按 §5 确认丢弃；`--discard-local` 显式硬删、不保留）：

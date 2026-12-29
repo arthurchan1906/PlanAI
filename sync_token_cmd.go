@@ -37,24 +37,27 @@ func syncTokenCommand(args []string) int {
 	switch args[0] {
 	case "status":
 		unlockCredentialsFromEnv(profile)
+		if syncpkg.AdoptLegacyPlaintextToken(root) {
+			fmt.Fprintln(os.Stderr, "提示: 已将 .pmai/sync.json 中的明文 token 迁移到加密凭据库并清除明文")
+		}
 		cfg, _ := syncpkg.LoadConfig(root)
 		ts := syncpkg.InspectTokenSource(cfg)
 		profileExists := pmdb.CredentialsExistForProfile(profile)
 		out := map[string]any{
-			"env":               ts.Env,
-			"config_token":      ts.Config,
-			"credential_token":  ts.Credential,
-			"effective_source":  ts.Effective,
-			"profile":           profile,
-			"profile_exists":    profileExists,
-			"credential_locked": profileExists && !ts.Credential,
+			"env":                    ts.Env,
+			"credential_token":       ts.Credential,
+			"legacy_plaintext_token": ts.LegacyPlaintext,
+			"effective_source":       ts.Effective,
+			"profile":                profile,
+			"profile_exists":         profileExists,
+			"credential_locked":      profileExists && !ts.Credential,
 		}
 		b, _ := json.MarshalIndent(out, "", "  ")
 		fmt.Println(string(b))
-		if ts.Effective == "config" {
-			fmt.Fprintln(os.Stderr, "提示: 当前 token 以明文存于 .pmai/sync.json（0600）；可用 `aipmc sync token set` 改为凭据库加密保存。")
+		if ts.LegacyPlaintext {
+			fmt.Fprintln(os.Stderr, "⚠️ 检测到 .pmai/sync.json 中的明文 token（已忽略，不会用于认证）；请运行 `aipmc sync token set` 迁移到加密凭据库并清除明文。")
 		}
-		if profileExists && !ts.Credential && !ts.Env && !ts.Config {
+		if profileExists && !ts.Credential && !ts.Env {
 			fmt.Fprintln(os.Stderr, "提示: 凭据库 profile 存在但当前进程未解锁（token 可能已加密保存）；`aipmc serve` 启动时会提示主密码，或设置 AIPMC_MASTER_PASSWORD 后重跑。")
 		}
 		return 0

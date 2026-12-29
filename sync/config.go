@@ -16,7 +16,10 @@ type Config struct {
 	BaselineSeq   int64  `json:"baseline_seq"`
 	BaselineEpoch int64  `json:"baseline_epoch"`
 	Enabled       bool   `json:"enabled"`
-	Token         string `json:"token,omitempty"` // interim: prefer AIPMC_SYNC_TOKEN env
+	// Token is deprecated / read-only for legacy detection: plaintext tokens
+	// are never written to sync.json anymore (SaveConfig strips it). Use the
+	// encrypted credential store (`aipmc sync token set`) or AIPMC_SYNC_TOKEN.
+	Token string `json:"token,omitempty"`
 	// PendingEnable/PendingSnapshotID mark an in-flight `sync enable` so a
 	// crash after bootstrap (before InitLocal) can resume on the same device
 	// without another device silently adopting someone else's baseline.
@@ -47,6 +50,10 @@ func LoadConfig(projectRoot string) (Config, error) {
 
 // SaveConfig writes .pmai/sync.json (0600, atomic).
 func SaveConfig(projectRoot string, c Config) error {
+	// Never persist a bearer token in plaintext: the sync token belongs in the
+	// encrypted credential store (`aipmc sync token set`) or AIPMC_SYNC_TOKEN.
+	// Strip any caller-provided value so it can never leak to disk.
+	c.Token = ""
 	path := ConfigPath(projectRoot)
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err

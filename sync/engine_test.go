@@ -727,6 +727,9 @@ func TestEnableSyncIdempotent(t *testing.T) {
 // project root.
 func bootstrapMaster(t *testing.T, f *fakeServer, home, name string) (string, *http.Client) {
 	t.Helper()
+	// Tokens are never persisted to sync.json anymore: tests that later call
+	// Status() need the token via env (same as production without credentials).
+	t.Setenv("AIPMC_SYNC_TOKEN", "tok")
 	root := filepath.Join(home, name)
 	t.Setenv("PMAI_HOME", filepath.Join(root, ".pmai"))
 	if _, err := pmdb.Bootstrap(); err != nil {
@@ -849,7 +852,7 @@ func TestBindRequiresConfirmThenInstallsBaseline(t *testing.T) {
 	if err != nil || st.Cursor != 1 || !st.Enabled {
 		t.Fatalf("state after bind: %+v %v", st, err)
 	}
-	if cfg, err := LoadConfig(rootB); err != nil || !cfg.Enabled || cfg.ProjectID != "prj_test" || cfg.BaselineSeq != 1 || cfg.Token != "tok" {
+	if cfg, err := LoadConfig(rootB); err != nil || !cfg.Enabled || cfg.ProjectID != "prj_test" || cfg.BaselineSeq != 1 || cfg.Token != "" {
 		t.Fatalf("config after bind: %+v %v", cfg, err)
 	}
 	if got := pmdb.LoadProjects()[rootB].ProjectID; got != "prj_test" {

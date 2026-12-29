@@ -15,10 +15,13 @@ const SyncTokenKey = syncCredentialKey
 
 // TokenSource classifies where the effective sync token comes from.
 type TokenSource struct {
-	Env        bool   `json:"env"`
-	Config     bool   `json:"config_token"`
-	Credential bool   `json:"credential_token"`
-	Effective  string `json:"effective_source"` // env | config | credential | none
+	Env        bool `json:"env"`
+	Credential bool `json:"credential_token"`
+	// LegacyPlaintext reports a deprecated plaintext token still present in
+	// .pmai/sync.json. It is ignored for authentication; run `aipmc sync token
+	// set` (or let serve adopt it into the unlocked credential store).
+	LegacyPlaintext bool   `json:"legacy_plaintext_token"`
+	Effective       string `json:"effective_source"` // env | credential | none
 }
 
 // InspectTokenSource reports which token sources are populated (never reveals
@@ -29,23 +32,46 @@ func InspectTokenSource(cfg Config) TokenSource {
 	if strings.TrimSpace(os.Getenv("AIPMC_SYNC_TOKEN")) != "" {
 		ts.Env = true
 	}
-	if strings.TrimSpace(cfg.Token) != "" {
-		ts.Config = true
-	}
 	if strings.TrimSpace(CredentialToken()) != "" {
 		ts.Credential = true
 	}
+	ts.LegacyPlaintext = strings.TrimSpace(cfg.Token) != ""
 	switch {
 	case ts.Env:
 		ts.Effective = "env"
-	case ts.Config:
-		ts.Effective = "config"
 	case ts.Credential:
 		ts.Effective = "credential"
 	default:
 		ts.Effective = "none"
 	}
 	return ts
+}
+
+// AdoptLegacyPlaintextToken migrates a deprecated plaintext token found in
+// .pmai/sync.json into the (already unlocked) credential store and clears the
+// plaintext copy. Returns true when a migration happened. If the credential
+// store is locked this is a no-op (callers should warn the user to run
+// `aipmc sync token set`).
+func AdoptLegacyPlaintextToken(projectRoot string) bool {
+	cfg, err := LoadConfig(projectRoot)
+	if err != nil {
+		return false
+	}
+	token := strings.TrimSpace(cfg.Token)
+	if token == "" {
+		return false
+	}
+	cs := pmdb.GetCredentialStore()
+	if cs == nil || len(cs.SessionPassword()) == 0 {
+		return false
+	}
+	cs.Set(SyncTokenKey, token)
+	if err := cs.SaveToFile(); err != nil {
+		return false
+	}
+	cfg.Token = ""
+	_ = SaveConfig(projectRoot, cfg)
+	return true
 }
 
 // SetCredentialToken stores token into the encrypted credential store

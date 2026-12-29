@@ -78,6 +78,38 @@ func resolveSyncTokenForAPI(bodyToken string, cfg syncpkg.Config) string {
 	return strings.TrimSpace(syncpkg.ResolveToken(cfg))
 }
 
+// ensureEncryptedToken makes the sync token available to the background
+// worker WITHOUT ever writing it to .pmai/sync.json in plaintext:
+//   - already-unlocked credential store → save there (encrypted);
+//   - master_password supplied → create/load profile, save encrypted;
+//   - AIPMC_SYNC_TOKEN env already provides the token → nothing to store.
+//
+// Returns (stored, ready, err). ready=false means plaintext storage would be
+// required, so the caller must reject the request with guidance.
+func (s *Server) ensureEncryptedToken(root, token, masterPassword string) (stored, ready bool, err error) {
+	if cs := pmdb.GetCredentialStore(); cs != nil && len(cs.SessionPassword()) > 0 {
+		cs.Set(syncpkg.SyncTokenKey, token)
+		if err := cs.SaveToFile(); err != nil {
+			return false, false, err
+		}
+		return true, true, nil
+	}
+	if strings.TrimSpace(masterPassword) != "" {
+		profile := strings.TrimSpace(os.Getenv("AIPMC_CREDENTIALS_PROFILE"))
+		if profile == "" {
+			profile = "default"
+		}
+		if err := syncpkg.SetCredentialToken(root, profile, masterPassword, token); err != nil {
+			return false, false, err
+		}
+		return true, true, nil
+	}
+	if strings.TrimSpace(os.Getenv("AIPMC_SYNC_TOKEN")) != "" {
+		return false, true, nil
+	}
+	return false, false, nil
+}
+
 func bodyBool(body map[string]any, key string) bool {
 	if v, ok := body[key]; ok {
 		if b, ok := v.(bool); ok {
@@ -118,10 +150,14 @@ func (s *Server) syncAPIStatus(w http.ResponseWriter, r *http.Request) {
 			"token_set":      syncpkg.ResolveToken(st.Config) != "",
 		},
 		"local":           st.State,
+		"remote_check":    st.RemoteCheck,
 		"rebind_required": st.RebindRequired,
 	}
 	ts := syncpkg.InspectTokenSource(st.Config)
 	out["token_source"] = ts
+	if st.RemoteCheckReason != "" {
+		out["remote_check_reason"] = st.RemoteCheckReason
+	}
 	if st.RebindRequired {
 		out["rebind_reason"] = st.RebindReason
 		out["rebind_hint"] = st.RebindHint
@@ -220,6 +256,17 @@ func (s *Server) syncAPIEnable(w http.ResponseWriter, r *http.Request, body map[
 		web.SendError(w, 500, err.Error())
 		return
 	}
+	// Plaintext tokens are never persisted: require encrypted storage (or an
+	// env-provided token) before enabling so the background worker can auth.
+	storedToken, ready, terr := s.ensureEncryptedToken(root, token, pstr(body, "master_password", ""))
+	if terr != nil {
+		web.SendError(w, 400, "保存加密 token 失败: "+terr.Error())
+		return
+	}
+	if !ready {
+		web.SendError(w, 400, "token 不允许明文保存：请在表单填写主密码（master_password）以加密存入凭据库，或先解锁凭据库（Settings）/ 设置 AIPMC_SYNC_TOKEN")
+		return
+	}
 	name := pstr(body, "name", filepath.Base(root))
 	res, err := syncpkg.EnableSync(r.Context(), syncpkg.EnableOptions{
 		DB: db, DBPath: dbPath, ProjectRoot: root,
@@ -233,7 +280,8 @@ func (s *Server) syncAPIEnable(w http.ResponseWriter, r *http.Request, body map[
 	if s.deps.SyncStart != nil {
 		s.deps.SyncStart()
 	}
-	web.SendJSON(w, map[string]any{"ok": true, "project_id": projectID, "result": res})
+	out := map[string]any{"ok": true, "project_id": projectID, "result": res, "token_stored": storedToken}
+	web.SendJSON(w, out)
 }
 
 func (s *Server) syncAPIBind(w http.ResponseWriter, r *http.Request, body map[string]any) {
@@ -261,6 +309,17 @@ func (s *Server) syncAPIBind(w http.ResponseWriter, r *http.Request, body map[st
 	}
 	yes := bodyBool(body, "yes")
 	discardLocal := bodyBool(body, "discard_local")
+
+	// Plaintext tokens are never persisted (same rule as enable).
+	storedToken, ready, terr := s.ensureEncryptedToken(root, token, pstr(body, "master_password", ""))
+	if terr != nil {
+		web.SendError(w, 400, "保存加密 token 失败: "+terr.Error())
+		return
+	}
+	if !ready {
+		web.SendError(w, 400, "token 不允许明文保存：请提供主密码（master_password）以加密存入凭据库，或先解锁凭据库（Settings）/ 设置 AIPMC_SYNC_TOKEN")
+		return
+	}
 
 	// bind replaces pmai.db on disk: stop the background worker and drop
 	// cached/shared DB handles first — for every bind call, including the
@@ -308,7 +367,7 @@ func (s *Server) syncAPIBind(w http.ResponseWriter, r *http.Request, body map[st
 	if s.deps.SyncStart != nil {
 		s.deps.SyncStart()
 	}
-	web.SendJSON(w, map[string]any{"ok": true, "result": res})
+	web.SendJSON(w, map[string]any{"ok": true, "result": res, "token_stored": storedToken})
 }
 
 func (s *Server) syncAPIDisable(w http.ResponseWriter) {
@@ -454,28 +513,18 @@ func (s *Server) syncAPIToken(w http.ResponseWriter, body map[string]any) {
 		web.SendError(w, 400, "token is required")
 		return
 	}
-	cfg, err := syncpkg.LoadConfig(root)
-	if err != nil {
-		web.SendError(w, 500, err.Error())
+	stored, ready, terr := s.ensureEncryptedToken(root, token, pstr(body, "master_password", ""))
+	if terr != nil {
+		web.SendError(w, 400, "保存加密 token 失败: "+terr.Error())
 		return
 	}
-	storage := "config"
-	if cs := pmdb.GetCredentialStore(); cs != nil && len(cs.SessionPassword()) > 0 {
-		cs.Set(syncpkg.SyncTokenKey, token)
-		if err := cs.SaveToFile(); err != nil {
-			web.SendError(w, 500, "save credential token: "+err.Error())
-			return
-		}
-		if cfg.Token != "" {
-			cfg.Token = ""
-			if err := syncpkg.SaveConfig(root, cfg); err != nil {
-				web.SendError(w, 500, err.Error())
-				return
-			}
-		}
-		storage = "credential"
-	} else {
-		cfg.Token = token
+	if !ready {
+		web.SendError(w, 400, "token 不允许明文保存：请提供主密码（master_password）以加密存入凭据库，或先解锁凭据库（Settings）/ 设置 AIPMC_SYNC_TOKEN")
+		return
+	}
+	// Clear any legacy plaintext token left in sync.json from older versions.
+	if cfg, cerr := syncpkg.LoadConfig(root); cerr == nil && cfg.Token != "" {
+		cfg.Token = ""
 		if err := syncpkg.SaveConfig(root, cfg); err != nil {
 			web.SendError(w, 500, err.Error())
 			return
@@ -488,6 +537,10 @@ func (s *Server) syncAPIToken(w http.ResponseWriter, body map[string]any) {
 	}
 	if s.deps.SyncStart != nil {
 		s.deps.SyncStart()
+	}
+	storage := "credential"
+	if !stored {
+		storage = "env" // AIPMC_SYNC_TOKEN covers the worker; nothing stored
 	}
 	web.SendJSON(w, map[string]any{"ok": true, "storage": storage})
 }
