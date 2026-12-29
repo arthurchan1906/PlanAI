@@ -798,10 +798,11 @@ func main() {
 }
 
 type serveOptions struct {
-	projectFlag string
-	webPort     int
-	worker      bool
-	profile     string
+	projectFlag  string
+	webPort      int
+	worker       bool
+	profile      string
+	diagnosticWS bool
 }
 
 func parseServeOptions(args []string) (serveOptions, error) {
@@ -830,6 +831,8 @@ func parseServeOptions(args []string) (serveOptions, error) {
 			i++
 		case "--worker":
 			o.worker = true
+		case "--diagnostic-web":
+			o.diagnosticWS = true
 		}
 	}
 	return o, nil
@@ -1042,6 +1045,9 @@ func serveCommand() int {
 	syncCtl := &syncWorkerController{}
 	apiHandler := gateway.NewHandler(projectPath, newAPIHandler(projectPath, syncCtl), gwManager)
 	srv := web.NewServer(staticFS, apiHandler, "127.0.0.1", webPort, proxyHandler, projectName, projectPath)
+	if opts.diagnosticWS || os.Getenv("AIPMC_RETIRE_LOCAL_WEB") == "1" {
+		srv.SetDiagnosticOnly(true)
+	}
 	defer gwManager.Close()
 
 	// Start the background sync worker; stop it when this serve exits (and

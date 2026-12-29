@@ -21,7 +21,13 @@ type Server struct {
 	proxyHandler http.Handler // proxy handler for /__proxy/* requests; nil = skip forwarding
 	projectName  string       // used by /health endpoint
 	projectPath  string       // full filesystem path of the managed project
+	diagnostic   bool         // true = local full Web retired; serve diagnostic page only
 }
+
+// SetDiagnosticOnly retires the legacy full local Web UI (R6): "/" serves a
+// minimal diagnostic page while /health, /pmai/* APIs and /__proxy/* debug
+// endpoints stay available. Managed deployments use aipmc-server /admin/.
+func (s *Server) SetDiagnosticOnly(v bool) { s.diagnostic = v }
 
 // NewServer creates a Server. staticFS provides the React frontend files.
 // apiHandler handles /pmai/ API requests. proxyHandler is the proxy's http.Handler
@@ -90,6 +96,12 @@ func (s *Server) Listen() error {
 		path := strings.TrimPrefix(r.URL.Path, "/")
 		if path == "" {
 			path = "index.html"
+		}
+
+		if s.diagnostic && (path == "index.html" || !strings.Contains(path, ".")) {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			fmt.Fprintf(w, `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>AIPMC 诊断页</title></head><body style="font-family:sans-serif;padding:2rem"><h1>AIPMC 本机诊断页</h1><p>本地完整 Web 已退役；项目管理请使用 aipmc-server 管理端 <code>/admin/</code>。</p><ul><li>项目: %s</li><li>路径: %s</li><li><a href="/health">/health</a></li><li><a href="/__proxy/inspect">/__proxy/inspect</a>（需 proxy token）</li></ul></body></html>`, s.projectName, s.projectPath)
+			return
 		}
 
 		if path == "index.html" {
