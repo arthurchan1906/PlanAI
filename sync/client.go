@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -293,23 +294,29 @@ func (c *Client) Bootstrap(ctx context.Context, projectID, snapshotID string) (B
 
 // DownloadBaseline streams the clean baseline snapshot to destPath and
 // verifies it against X-Snapshot-SHA256.
-func (c *Client) DownloadBaseline(ctx context.Context, projectID, destPath string) (string, error) {
+func (c *Client) DownloadBaseline(ctx context.Context, projectID, destPath string) (string, int64, error) {
 	resp, err := c.do(ctx, http.MethodGet,
 		"/api/v1/projects/"+url.PathEscape(projectID)+"/sync/baseline", nil)
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	if resp.StatusCode != http.StatusOK {
-		return "", apiError(resp)
+		return "", 0, apiError(resp)
 	}
 	defer resp.Body.Close()
 	expected := resp.Header.Get("X-Snapshot-SHA256")
 	if expected == "" {
-		return "", errors.New("baseline response missing X-Snapshot-SHA256")
+		return "", 0, errors.New("baseline response missing X-Snapshot-SHA256")
+	}
+	var epoch int64
+	if es := resp.Header.Get("X-Baseline-Epoch"); es != "" {
+		if n, perr := strconv.ParseInt(es, 10, 64); perr == nil {
+			epoch = n
+		}
 	}
 	f, err := os.OpenFile(destPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	h := sha256.New()
 	_, copyErr := io.Copy(io.MultiWriter(f, h), resp.Body)
@@ -317,20 +324,20 @@ func (c *Client) DownloadBaseline(ctx context.Context, projectID, destPath strin
 	closeErr := f.Close()
 	if copyErr != nil {
 		_ = os.Remove(destPath)
-		return "", copyErr
+		return "", 0, copyErr
 	}
 	if syncErr != nil {
 		_ = os.Remove(destPath)
-		return "", syncErr
+		return "", 0, syncErr
 	}
 	if closeErr != nil {
 		_ = os.Remove(destPath)
-		return "", closeErr
+		return "", 0, closeErr
 	}
 	sum := hex.EncodeToString(h.Sum(nil))
 	if !strings.EqualFold(sum, expected) {
 		_ = os.Remove(destPath)
-		return "", fmt.Errorf("baseline sha256 mismatch: got %s want %s", sum, expected)
+		return "", 0, fmt.Errorf("baseline sha256 mismatch: got %s want %s", sum, expected)
 	}
-	return sum, nil
+	return sum, epoch, nil
 }

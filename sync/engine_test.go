@@ -23,21 +23,22 @@ import (
 
 // fakeServer implements the /api/v1/projects/{pid}/sync/* endpoints in memory.
 type fakeServer struct {
-	mu            stdsync.Mutex
-	registered    bool
-	baseline      int64
-	baselineSnap  string
-	head          int64
-	epoch         int64
-	lastPushEpoch int64
-	lastPullEpoch int64
-	omitEpoch     bool
-	revs          map[string]int64
-	cur           map[string]*string
-	chg           []Change
-	ops           map[string]int64
-	snapshots     map[string][]byte
-	schemaVersion int
+	mu                    stdsync.Mutex
+	registered            bool
+	baseline              int64
+	baselineSnap          string
+	head                  int64
+	epoch                 int64
+	lastPushEpoch         int64
+	lastPullEpoch         int64
+	omitEpoch             bool
+	downloadEpochOverride int64
+	revs                  map[string]int64
+	cur                   map[string]*string
+	chg                   []Change
+	ops                   map[string]int64
+	snapshots             map[string][]byte
+	schemaVersion         int
 }
 
 func (f *fakeServer) effectiveEpoch() int64 {
@@ -152,6 +153,11 @@ func (f *fakeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		sum := sha256.Sum256(data)
 		w.Header().Set("X-Snapshot-SHA256", hex.EncodeToString(sum[:]))
+		ep := f.effectiveEpoch()
+		if f.downloadEpochOverride != 0 {
+			ep = f.downloadEpochOverride
+		}
+		w.Header().Set("X-Baseline-Epoch", strconv.FormatInt(ep, 10))
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(data)
 	case "push":

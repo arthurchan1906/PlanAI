@@ -299,6 +299,7 @@ type BindResult struct {
 	BaselineTotal  int            `json:"baseline_total"`
 	ArchivedTo     string         `json:"archived_to,omitempty"`
 	LocalHadData   bool           `json:"local_had_data"`
+	Rebind         *RebindSummary `json:"rebind,omitempty"`
 }
 
 // Bind installs the project's remote clean baseline on this device:
@@ -339,8 +340,10 @@ func Bind(ctx context.Context, opts BindOptions) (BindResult, error) {
 	}
 	defer os.RemoveAll(tmpDir)
 	basePath := filepath.Join(tmpDir, "baseline.db")
-	if _, err := client.DownloadBaseline(ctx, opts.ProjectID, basePath); err != nil {
+	if _, dlEpoch, err := client.DownloadBaseline(ctx, opts.ProjectID, basePath); err != nil {
 		return res, fmt.Errorf("download baseline: %w", err)
+	} else if NormalizeEpoch(dlEpoch) != NormalizeEpoch(st.BaselineEpoch) {
+		return res, fmt.Errorf("baseline epoch changed during download (got %d, status %d); retry `aipmc sync bind`", dlEpoch, st.BaselineEpoch)
 	}
 
 	// Validate the downloaded baseline.
@@ -412,6 +415,23 @@ func Bind(ctx context.Context, opts BindOptions) (BindResult, error) {
 	}
 	res.BaselineSeq = st.BaselineSeq
 	res.BaselineEpoch = st.BaselineEpoch
+
+	cfg, err := LoadConfig(opts.ProjectRoot)
+	if err != nil {
+		return res, err
+	}
+	rebind := isRebindScenario(cfg, st, opts.ProjectID, opts.ServerURL, statErr == nil)
+	if rebind && !opts.HardDiscard {
+		// Make sure the old DB is at the current schema before archiving so
+		// the ATTACH-based preservation sees identical tables/columns.
+		olddb, oerr := pmdb.OpenProject(opts.ProjectRoot)
+		if oerr != nil {
+			return res, fmt.Errorf("upgrade old db before rebind: %w", oerr)
+		}
+		if cerr := olddb.Close(); cerr != nil {
+			return res, cerr
+		}
+	}
 
 	// Stage the verified baseline next to the destination first, then swap it
 	// in. A failure while copying/validating never removes the existing DB.
@@ -525,10 +545,18 @@ func Bind(ctx context.Context, opts BindOptions) (BindResult, error) {
 		updb.Close()
 		return res, fmt.Errorf("bind init local revisions: %w", err)
 	}
+	if rebind && !opts.HardDiscard {
+		sum, perr := applyRebindPreservation(updb, res.ArchivedTo, opts.ProjectRoot, st.BaselineSeq)
+		if perr != nil {
+			updb.Close()
+			return res, fmt.Errorf("rebind preserve local data (old db archived at %s): %w", res.ArchivedTo, perr)
+		}
+		res.Rebind = &sum
+	}
 	if err := updb.Close(); err != nil {
 		return res, err
 	}
-	cfg, err := LoadConfig(opts.ProjectRoot)
+	cfg, err = LoadConfig(opts.ProjectRoot)
 	if err != nil {
 		return res, err
 	}
