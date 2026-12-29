@@ -402,14 +402,14 @@ func (s *mcpServer) registerTools() {
 
 	s.addTool(MCPTool{
 		Name:        "aipm_update_commit",
-		Description: "更新 Commit 的元数据——review 状态、test 状态、commit 状态、摘要等。\n\n常用场景：(1) 代码 review 通过后，将 review_status 改为 approved (2) 测试通过后，将 test_status 改为 passed (3) commit 合并后，将 status 改为 merged。\n\n注意：review_status=approved 且 test_status=passed（或 auto）的 commit 才能让关联 task 通过 done-gate。\n\n参数：commit_id（必填）。以下可选填一个或多个：status（committed/draft/merged）、review_status（pending/approved/rejected）、test_status（not_run/passed/failed）、summary。",
+		Description: "更新 Commit 的元数据——review 状态、test 状态、commit 状态、摘要等。\n\n常用场景：(1) 代码 review 通过后，将 review_status 改为 approved (2) 测试通过后，将 test_status 改为 passed (3) commit 合并后，将 status 改为 merged。\n\n注意：review_status=approved 且 test_status=passed（或 auto）的 commit 才能让关联 task 通过 done-gate。\n\n参数：commit_id（必填）。以下可选填一个或多个：status（committed/draft/merged）、review_status（pending/approved/rejected）、test_status（not_run/passed/failed）、summary、task_id（显式重绑：替换该 commit 的全部 task 关系；追加多 task 请用 record_commit）。",
 		InputSchema: MCPInputSchema{
 			Type: "object",
 			Properties: map[string]interface{}{
 				"commit_id":     map[string]string{"type": "string", "description": "Commit ID。必填"},
 				"status":        map[string]string{"type": "string", "description": "Commit 状态: committed/draft/merged（可选）"},
 				"review_status": map[string]string{"type": "string", "description": "Review 状态: pending/approved/rejected（可选）"},
-				"task_id":       map[string]string{"type": "string", "description": "可选: 将 commit 重新分配到不同的 task。用于修正错误的绑定。"},
+				"task_id":       map[string]string{"type": "string", "description": "可选: 显式重绑到该 task（替换全部既有关系，用于修正绑定）；追加多 task 请用 aipm_record_commit"},
 				"test_status":   map[string]string{"type": "string", "description": "Test 状态: not_run/passed/failed（可选）"},
 				"summary":       map[string]string{"type": "string", "description": "变更摘要（可选）"},
 			},

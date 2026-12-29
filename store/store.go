@@ -607,7 +607,19 @@ func ensureCanonicalExistingCommit(db *sql.DB, projectPath, commitHash, existing
 		return "", err
 	}
 	if id := findExistingCommitByHashQ(db, commitHash); id != "" {
+		if id != want {
+			if err := pmdb.RekeyCommitID(db, id, commitHash); err != nil {
+				return "", err
+			}
+			return want, nil
+		}
 		return id, nil
+	}
+	if existingID != want {
+		if err := pmdb.RekeyCommitID(db, existingID, commitHash); err != nil {
+			return "", err
+		}
+		return want, nil
 	}
 	return existingID, nil
 }
@@ -1012,34 +1024,46 @@ func BatchCreateCommits(projectPath, taskID, branch, status, testStatus, reviewS
 	if err := db.QueryRow("SELECT 1 FROM tasks WHERE id = ?", taskID).Scan(&_x); err != nil {
 		return nil, fmt.Errorf("task not found: %s", taskID)
 	}
-	if _, err := pmdb.MigrateCommitCanonicalIDs(db, projectPath); err != nil {
-		return nil, fmt.Errorf("migrate commit ids: %w", err)
-	}
-
 	result := &BatchRecordResult{Total: len(items), Details: make([]BatchRecordItem, len(items))}
+	// Validate/canonicalize up front and upgrade any matched legacy row via
+	// ensureCanonicalExistingCommit outside the write transaction. This keeps
+	// the hot path light: no full-table migration when no legacy row matches.
+	canonicalHashes := make([]string, len(items))
+	for i, item := range items {
+		if item.CommitHash == "" {
+			result.Failed++
+			result.Details[i] = BatchRecordItem{Index: i, Success: false, Error: "commit requires commit_hash — run `git rev-parse HEAD` and pass the full SHA"}
+			continue
+		}
+		if !validCommitHash(item.CommitHash) {
+			result.Failed++
+			result.Details[i] = BatchRecordItem{Index: i, Success: false, Error: fmt.Sprintf("invalid commit_hash %q: must be 4-64 lowercase hex (git object hash)", item.CommitHash)}
+			continue
+		}
+		commitHash, cerr := canonicalCommitHash(projectPath, item.CommitHash)
+		if cerr != nil {
+			result.Failed++
+			result.Details[i] = BatchRecordItem{Index: i, Success: false, Error: cerr.Error()}
+			continue
+		}
+		if !validCommitHash(commitHash) {
+			result.Failed++
+			result.Details[i] = BatchRecordItem{Index: i, Success: false, Error: fmt.Sprintf("invalid commit_hash %q: must be 4-64 lowercase hex (git object hash)", commitHash)}
+			continue
+		}
+		canonicalHashes[i] = commitHash
+		if existingID := findExistingCommitByHashQ(db, commitHash); existingID != "" {
+			if _, uerr := ensureCanonicalExistingCommit(db, projectPath, commitHash, existingID); uerr != nil {
+				return nil, fmt.Errorf("canonicalize existing commit %s: %w", existingID, uerr)
+			}
+		}
+	}
 
 	err = writeTx(db, func(tx *sql.Tx) error {
 		now := u.NowISO()
 		for i, item := range items {
-			if item.CommitHash == "" {
-				result.Failed++
-				result.Details[i] = BatchRecordItem{Index: i, Success: false, Error: "commit requires commit_hash — run `git rev-parse HEAD` and pass the full SHA"}
-				continue
-			}
-			if !validCommitHash(item.CommitHash) {
-				result.Failed++
-				result.Details[i] = BatchRecordItem{Index: i, Success: false, Error: fmt.Sprintf("invalid commit_hash %q: must be 4-64 lowercase hex (git object hash)", item.CommitHash)}
-				continue
-			}
-			commitHash, cerr := canonicalCommitHash(projectPath, item.CommitHash)
-			if cerr != nil {
-				result.Failed++
-				result.Details[i] = BatchRecordItem{Index: i, Success: false, Error: cerr.Error()}
-				continue
-			}
-			if !validCommitHash(commitHash) {
-				result.Failed++
-				result.Details[i] = BatchRecordItem{Index: i, Success: false, Error: fmt.Sprintf("invalid commit_hash %q: must be 4-64 lowercase hex (git object hash)", commitHash)}
+			commitHash := canonicalHashes[i]
+			if commitHash == "" {
 				continue
 			}
 			// Dedup: same hash may already exist (hook/GITSYNC task-less
@@ -1253,6 +1277,21 @@ func UpdateCommitFor(projectPath, id string, payload map[string]any) (map[string
 					return nil, cerr
 				} else {
 					v = canonical
+					// M3: commit id is derived from commit_hash. A hash
+					// correction that yields a different canonical id must
+					// rekey the row and all references, never leave a
+					// "full hash + legacy id" poison row.
+					want, werr := canonicalCommitIDForHash(db, canonical)
+					if werr != nil {
+						return nil, werr
+					}
+					if want != existingID {
+						if rerr := pmdb.RekeyCommitID(db, existingID, canonical); rerr != nil {
+							return nil, rerr
+						}
+						existingID = want
+						existing["id"] = want
+					}
 				}
 			}
 		}

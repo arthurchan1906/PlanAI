@@ -92,6 +92,18 @@ func TestCommitTasksOneRowPerHashAndMultiTask(t *testing.T) {
 	if err := d.QueryRow("SELECT COUNT(*) FROM commit_tasks WHERE commit_id=? AND task_id='task-3'", id).Scan(&n); err != nil || n != 1 {
 		t.Fatalf("task-3 relation = %d %v", n, err)
 	}
+	// update_commit(task_id=...) is an explicit rebind: replace all relations
+	// with the single chosen task.
+	if _, err := UpdateCommitFor("", id, map[string]any{"task_id": "task-2"}); err != nil {
+		t.Fatalf("UpdateCommitFor rebind: %v", err)
+	}
+	if err := d.QueryRow("SELECT COUNT(*) FROM commit_tasks WHERE commit_id=?", id).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("relations after rebind = %d %v, want 1", n, err)
+	}
+	var rebound string
+	if err := d.QueryRow("SELECT task_id FROM commit_tasks WHERE commit_id=?", id).Scan(&rebound); err != nil || rebound != "task-2" {
+		t.Fatalf("rebound task = %q %v, want task-2", rebound, err)
+	}
 }
 
 func TestStoreGitCommitOrphanThenBackfillUsesCommitTasks(t *testing.T) {
@@ -124,5 +136,92 @@ func TestStoreGitCommitOrphanThenBackfillUsesCommitTasks(t *testing.T) {
 	}
 	if got := countVerifiedCommits(d, "task-1"); got != 1 {
 		t.Fatalf("countVerifiedCommits = %d, want 1", got)
+	}
+}
+
+func insertLegacyCommit(t *testing.T, id, hash, taskID string) {
+	t.Helper()
+	d, err := pmdb.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	if _, err := d.Exec(`INSERT INTO commits (id, title, summary, evidence_summary, review_notes, branch, commit_hash, task_id, decision_id, status, test_status, review_status, files_json, created_at, updated_at)
+ VALUES (?, 'legacy', '', '', '', 'main', ?, ?, '', 'committed', 'auto', 'auto', '[]', '2026-01-01', '2026-01-01')`, id, hash, taskID); err != nil {
+		t.Fatal(err)
+	}
+	if taskID != "" {
+		if _, err := d.Exec(`INSERT INTO commit_tasks (commit_id, task_id, created_at) VALUES (?, ?, '2026-01-01')`, id, taskID); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestUpdateCommitHashRekeysLegacyRow(t *testing.T) {
+	setupProjectDB(t)
+	insertLegacyCommit(t, "commit-legacy", "abc1234", "task-1")
+	d, err := pmdb.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`INSERT INTO bugs (id, title, description, severity, status, commit_id, created_at, updated_at)
+ VALUES ('bug-1','b','d','major','open','commit-legacy','2026-01-01','2026-01-01')`); err != nil {
+		t.Fatal(err)
+	}
+	full := strings.Repeat("f", 40)
+	update, err := UpdateCommitFor("", "commit-legacy", map[string]any{
+		"commit_hash": full,
+		"summary":     "corrected",
+	})
+	if err != nil {
+		t.Fatalf("UpdateCommitFor: %v", err)
+	}
+	key, err := pmdb.CommitRecordKey(d, full)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := pmdb.CanonicalCommitID(key)
+	if update["id"] != want || update["summary"] != "corrected" {
+		t.Fatalf("updated = %+v, want id %s", update, want)
+	}
+	var count int
+	if err := d.QueryRow("SELECT COUNT(*) FROM commits").Scan(&count); err != nil || count != 1 {
+		t.Fatalf("commits count = %d %v, want 1", count, err)
+	}
+	var bugCommit, relCommit string
+	if err := d.QueryRow("SELECT commit_id FROM bugs WHERE id='bug-1'").Scan(&bugCommit); err != nil || bugCommit != want {
+		t.Fatalf("bug commit_id = %q %v, want %s", bugCommit, err, want)
+	}
+	if err := d.QueryRow("SELECT commit_id FROM commit_tasks WHERE task_id='task-1'").Scan(&relCommit); err != nil || relCommit != want {
+		t.Fatalf("commit_tasks commit_id = %q %v, want %s", relCommit, err, want)
+	}
+}
+
+func TestCreateCommitDedupRekeysUnresolvedShortRow(t *testing.T) {
+	setupProjectDB(t)
+	full := strings.Repeat("e", 40)
+	insertLegacyCommit(t, "commit-legacy", full[:7], "")
+	c, err := CreateCommit("", "dedup", "", "", "", "main", full, "task-1", "", "committed", "passed", "approved", nil)
+	if err != nil {
+		t.Fatalf("CreateCommit: %v", err)
+	}
+	d, err := pmdb.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := pmdb.CommitRecordKey(d, full)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := pmdb.CanonicalCommitID(key)
+	if c["id"] != want {
+		t.Fatalf("commit id = %v, want %s", c["id"], want)
+	}
+	var count int
+	if err := d.QueryRow("SELECT COUNT(*) FROM commits").Scan(&count); err != nil || count != 1 {
+		t.Fatalf("commits count = %d %v, want 1", count, err)
+	}
+	if err := d.QueryRow("SELECT COUNT(*) FROM commit_tasks WHERE commit_id=? AND task_id='task-1'", want).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("relation count = %d %v", count, err)
 	}
 }

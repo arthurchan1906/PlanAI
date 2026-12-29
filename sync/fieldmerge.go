@@ -30,27 +30,6 @@ func field3MergeTable(table string, base, local, remote map[string]any, cols []s
 	var conflicts []string
 	for _, c := range cols {
 		b, l, r := base[c], local[c], remote[c]
-		// M3 commits merge: review/test statuses use "strictest wins" so a
-		// done-gate decision is deterministic and never downgraded by an older
-		// record. task_id is legacy display-only metadata now that commit_tasks
-		// is the authoritative relation; differing values must not block sync.
-		if table == "commits" {
-			switch c {
-			case "review_status":
-				merged[c] = strictestReviewStatus(l, r)
-				continue
-			case "test_status":
-				merged[c] = strictestTestStatus(l, r)
-				continue
-			case "task_id":
-				if asString(l) == "" {
-					merged[c] = r
-				} else {
-					merged[c] = l
-				}
-				continue
-			}
-		}
 		switch {
 		case reflect.DeepEqual(l, r):
 			merged[c] = l
@@ -58,13 +37,37 @@ func field3MergeTable(table string, base, local, remote map[string]any, cols []s
 			merged[c] = r // only remote changed
 		case reflect.DeepEqual(r, b):
 			merged[c] = l // only local changed
-		case c == "updated_at":
-			merged[c] = laterString(l, r)
-		case c == "created_at":
-			merged[c] = earlierNonEmpty(l, r)
 		default:
-			conflicts = append(conflicts, c)
-			merged[c] = l
+			// Both sides changed this column to different values.
+			if table == "commits" {
+				switch c {
+				case "review_status":
+					merged[c] = strictestReviewStatus(l, r)
+					continue
+				case "test_status":
+					merged[c] = strictestTestStatus(l, r)
+					continue
+				case "task_id":
+					// commits.task_id is legacy display-only metadata now that
+					// commit_tasks is authoritative; both-changed must not block
+					// sync. Prefer a non-empty value deterministically.
+					if asString(l) == "" {
+						merged[c] = r
+					} else {
+						merged[c] = l
+					}
+					continue
+				}
+			}
+			switch c {
+			case "updated_at":
+				merged[c] = laterString(l, r)
+			case "created_at":
+				merged[c] = earlierNonEmpty(l, r)
+			default:
+				conflicts = append(conflicts, c)
+				merged[c] = l
+			}
 		}
 	}
 	sort.Strings(conflicts)
@@ -137,11 +140,14 @@ func commitReviewRank(s string) int {
 	switch strings.ToLower(strings.TrimSpace(s)) {
 	case "approved":
 		return 4
-	case "auto":
-		return 3
 	case "pending":
-		return 2
+		return 3
 	case "rejected":
+		return 2
+	case "auto":
+		// Hook default. It is eligible for done-gate only when no explicit
+		// pending/rejected review exists; both-changed merges prefer explicit
+		// review states over auto.
 		return 1
 	default:
 		return 0

@@ -98,6 +98,33 @@ func TestCommitField3MergeStrictStatusesAndLegacyTaskID(t *testing.T) {
 	if m["review_status"] != "approved" || m["test_status"] != "passed" || m["task_id"] != "task-2" {
 		t.Fatalf("merged commit = %v", m)
 	}
+	// Base-aware regression (Claude 09:32 P0): local unchanged from base,
+	// remote explicitly downgraded to rejected/failed. The remote edit must
+	// win — strictest ranking only applies when BOTH sides changed.
+	base["review_status"], base["test_status"] = "auto", "auto"
+	local["review_status"], local["test_status"] = "auto", "auto"
+	remote["review_status"], remote["test_status"] = "rejected", "failed"
+	mergedJSON, conflicts, err = field3MergeTable("commits", base, local, remote, commitCols())
+	if err != nil || len(conflicts) != 0 {
+		t.Fatalf("base-aware commit merge: conflicts=%v err=%v", conflicts, err)
+	}
+	m, _ = parseJSONObject(mergedJSON)
+	if m["review_status"] != "rejected" || m["test_status"] != "failed" {
+		t.Fatalf("remote downgrade lost: %v", m)
+	}
+	// When both sides change differently, auto must not outrank an explicit
+	// rejected review.
+	base["review_status"], base["test_status"] = "pending", "failed"
+	local["review_status"], local["test_status"] = "auto", "auto"
+	remote["review_status"], remote["test_status"] = "rejected", "passed"
+	mergedJSON, conflicts, err = field3MergeTable("commits", base, local, remote, commitCols())
+	if err != nil || len(conflicts) != 0 {
+		t.Fatalf("both-changed commit merge: conflicts=%v err=%v", conflicts, err)
+	}
+	m, _ = parseJSONObject(mergedJSON)
+	if m["review_status"] != "rejected" || m["test_status"] != "passed" {
+		t.Fatalf("strictest commit merge = %v", m)
+	}
 	if bad := validateMergedRow("commits", map[string]any{"id": "x", "commit_hash": "abc"}); len(bad) == 0 {
 		t.Fatal("short commit_hash must fail validation")
 	}

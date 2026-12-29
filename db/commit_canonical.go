@@ -294,6 +294,7 @@ func latestCommitRow(rows []commitMigrationRow, canonicalID string) commitMigrat
 
 func mergeCommitRows(rows []commitMigrationRow, canonicalID, normalizedHash string, taskIDs []string) commitMigrationRow {
 	merged := latestCommitRow(rows, canonicalID)
+	bestID := merged.ID
 	merged.ID = canonicalID
 	merged.CommitHash = normalizedHash
 	if len(taskIDs) > 0 {
@@ -302,7 +303,7 @@ func mergeCommitRows(rows []commitMigrationRow, canonicalID, normalizedHash stri
 		merged.TaskID = ""
 	}
 	for _, r := range rows {
-		if r.ID == merged.ID {
+		if r.ID == bestID {
 			continue
 		}
 		merged.ReviewStatus = strictestReviewStatus(merged.ReviewStatus, r.ReviewStatus)
@@ -1228,4 +1229,112 @@ func MigrateCommitCanonicalIDs(d *sql.DB, repoRoot string) (CommitMigrationStats
 	// so a migration during EnsureSchema does not leave stale FTS entries.
 	_ = SyncPendingCommitSearch(d)
 	return stats, nil
+}
+
+// RekeyCommitID explicitly rewrites one legacy commit row to the canonical id
+// derived from newHash, moving commit_tasks relations, references and local
+// sync bookkeeping in one transaction. It is used when a short/unresolved hash
+// row is later corrected to a full SHA (e.g. UpdateCommitFor commit_hash).
+func RekeyCommitID(d *sql.DB, oldID, newHash string) error {
+	if oldID == "" {
+		return errors.New("old commit id is required")
+	}
+	newHash = strings.ToLower(strings.TrimSpace(newHash))
+	if !ValidCommitHash(newHash) {
+		return fmt.Errorf("invalid commit_hash %q", newHash)
+	}
+	key, err := CommitRecordKey(d, newHash)
+	if err != nil {
+		return err
+	}
+	cid := CanonicalCommitID(key)
+	if cid == oldID {
+		return nil
+	}
+	tx, err := d.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	prevRemote, hadSyncState := 0, false
+	err = tx.QueryRow("SELECT remote FROM _aipmc_sync_state WHERE id=1").Scan(&prevRemote)
+	if err == nil {
+		hadSyncState = true
+		if _, err := tx.Exec("UPDATE _aipmc_sync_state SET remote=1 WHERE id=1"); err != nil {
+			return err
+		}
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+
+	var targetExists int
+	if err := tx.QueryRow("SELECT COUNT(*) FROM commits WHERE id=?", cid).Scan(&targetExists); err != nil {
+		return err
+	}
+	if targetExists > 0 {
+		return fmt.Errorf("canonical commit %s already exists (cannot rekey %s)", cid, oldID)
+	}
+	all, err := loadCommitMigrationRows(tx)
+	if err != nil {
+		return err
+	}
+	var oldRow *commitMigrationRow
+	for i := range all {
+		if all[i].ID == oldID {
+			r := all[i]
+			oldRow = &r
+			break
+		}
+	}
+	if oldRow == nil {
+		return fmt.Errorf("commit %s not found", oldID)
+	}
+	taskMap := map[string]string{}
+	if oldRow.TaskID != "" {
+		taskMap[oldRow.TaskID] = oldRow.CreatedAt
+	}
+	if rels, lerr := loadCommitTaskRelations(tx, []string{oldID}); lerr == nil {
+		for tid, ts := range rels {
+			if old, ok := taskMap[tid]; !ok || (ts != "" && ts < old) {
+				taskMap[tid] = ts
+			}
+		}
+	} else {
+		return lerr
+	}
+	taskIDs := sortedTaskIDs(taskMap)
+	merged := mergeCommitRows([]commitMigrationRow{*oldRow}, cid, newHash, taskIDs)
+	if err := upsertCommitRow(tx, merged); err != nil {
+		return err
+	}
+	if _, err := remapCommitReferences(tx, oldID, cid); err != nil {
+		return err
+	}
+	for _, tid := range taskIDs {
+		if _, err := ensureCommitTaskRow(tx, cid, tid, taskMap[tid]); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec("DELETE FROM commit_tasks WHERE commit_id=?", oldID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("DELETE FROM commits WHERE id=?", oldID); err != nil {
+		return err
+	}
+	if err := remapCommitSyncState(tx, map[string]string{oldID: cid}); err != nil {
+		return err
+	}
+	if hadSyncState {
+		if _, err := tx.Exec("UPDATE _aipmc_sync_state SET remote=? WHERE id=1", prevRemote); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	_ = SyncPendingCommitSearch(d)
+	if _, err := MigrateLinkCanonicalIDs(d); err != nil {
+		return err
+	}
+	return nil
 }

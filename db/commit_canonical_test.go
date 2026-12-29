@@ -229,3 +229,15 @@ func TestMigrateCommitCanonicalIDsRemapsSyncState(t *testing.T) {
 		t.Fatalf("payload not rewritten: base=%s out=%s", revLinkBase, outLinkPayload)
 	}
 }
+
+func TestMergeCommitRowsIncludesCanonicalRowWhenNotLatest(t *testing.T) {
+	canonical := "commit-9501b2e105d86031"
+	rows := []commitMigrationRow{
+		{ID: canonical, UpdatedAt: "2026-01-01", ReviewStatus: "approved", TestStatus: "passed"},
+		{ID: "commit-legacy", UpdatedAt: "2026-01-02", ReviewStatus: "rejected", TestStatus: "failed", Title: "newest"},
+	}
+	m := mergeCommitRows(rows, canonical, strings.Repeat("a", 40), nil)
+	if m.ID != canonical || m.Title != "newest" || m.ReviewStatus != "approved" || m.TestStatus != "passed" {
+		t.Fatalf("merged = %+v", m)
+	}
+}

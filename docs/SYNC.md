@@ -92,15 +92,21 @@ aipmc sync resolve <id> --discard-local   # 仅 err-* 毒丸
   - 自动合并后校验 `title` 非空 / `priority∈{P0,P1,P2}` / `status` 非空，不合规转字段冲突；
   - `field_select` 必须对**每个冲突字段**显式选 `local` 或 `remote`。
 - `task_notes`：append-only，无冲突。
-- `commits`：field3；`review_status` 严格者胜（approved > auto > pending > rejected），
+- `commits`：field3；`review_status` 严格者胜（approved > pending > rejected > auto），
   `test_status` 严格者胜（passed > auto > failed > not_run）；`task_id` 兼容镜像差异
   不阻塞同步（权威关系在 `commit_tasks`）；相同 payload 的 base-version 冲突自动收敛。
+  注意：先按 base 判定——一侧未改时取另一侧，只有两端都改且不同才走 rank
+  （因此显式 `rejected`/`failed` 不会被对端未改的 `auto` 覆盖）。
 - `commit_tasks`：field3（`created_at` 取较早）；双端独立创建同一关系时先自动
   合并/收敛，不产生手工冲突。
+- `aipm_update_commit(task_id=...)` 是显式重绑（替换全部关系）；追加多 task 请用
+  `aipm_record_commit` / `AttachCommitTask`。
 
 ## 8. 排障与升级
 
 - schema 版本两端必须一致（当前 **v13**）；不一致时 push 返回 `schema_mismatch`。
+  升级 M3 时必须 **server + 所有设备一起升级到 v13**；v12 客户端会被服务端拒绝，
+  旧设备完成升级后首次 `sync enable/status` 会触发本地迁移与服务端 registry/基线迁移。
 - 升级自旧 baseline（M2a/M2b 的 v10–v12）：服务端 `EnsureRegistryTables` 自动从
   `baseline.db` 回填新表 revisions/current；M3 还会原地迁移旧 baseline 的 commits
   canonical id / `commit_tasks` / 引用与 link id，并重写服务端 links 状态键、刷新
