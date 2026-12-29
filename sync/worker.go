@@ -11,15 +11,16 @@ import (
 // WorkerOptions configures the background push/pull loop that runs with
 // `aipmc serve` (M2-DESIGN §10.1).
 type WorkerOptions struct {
-	DB        *sql.DB
-	ProjectID string
-	Client    *Client
-	Interval  time.Duration // idle poll interval (default 10s)
-	PushLimit int           // ops per push request (default 200)
-	PullLimit int           // changes per pull request (default 50)
-	Pause     time.Duration // pause between batches (default 10ms per SPIKE)
-	OnStats   func(WorkerStats)
-	OnError   func(error)
+	DB            *sql.DB
+	ProjectID     string
+	Client        *Client
+	Interval      time.Duration // idle poll interval (default 10s)
+	PushLimit     int           // ops per push request (default 200)
+	PullLimit     int           // changes per pull request (default 50)
+	Pause         time.Duration // pause between batches (default 10ms per SPIKE)
+	BaselineEpoch int64         // local baseline_epoch (0 treated as 1)
+	OnStats       func(WorkerStats)
+	OnError       func(error)
 }
 
 // WorkerStats summarizes one sync cycle.
@@ -62,7 +63,7 @@ func SyncOnce(ctx context.Context, opts WorkerOptions) (WorkerStats, error) {
 	if opts.ProjectID == "" {
 		return st, errors.New("project id is required")
 	}
-	eng := &Engine{DB: opts.DB, ProjectID: opts.ProjectID, Client: opts.Client}
+	eng := &Engine{DB: opts.DB, ProjectID: opts.ProjectID, Client: opts.Client, BaselineEpoch: opts.BaselineEpoch}
 	pushLimit := opts.PushLimit
 	if pushLimit <= 0 {
 		pushLimit = 200
@@ -143,6 +144,14 @@ func RunWorker(ctx context.Context, opts WorkerOptions) error {
 		st, err := SyncOnce(ctx, opts)
 		if err != nil {
 			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if errors.Is(err, ErrRebindRequired) {
+				if opts.OnError != nil {
+					opts.OnError(err)
+				}
+				// Stale epoch: stop retrying until the user rebinds (aipmc sync bind).
+				<-ctx.Done()
 				return ctx.Err()
 			}
 			if opts.OnError != nil {

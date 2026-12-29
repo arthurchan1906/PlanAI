@@ -57,9 +57,10 @@ type LocalState struct {
 
 // Engine performs one push or pull against the server for a local database.
 type Engine struct {
-	DB        *sql.DB
-	ProjectID string
-	Client    *Client
+	DB            *sql.DB
+	ProjectID     string
+	Client        *Client
+	BaselineEpoch int64
 }
 
 // LocalState reads the current device-side sync counters.
@@ -428,9 +429,15 @@ func (e *Engine) PushOnce(ctx context.Context, limit int) (pushSummary, error) {
 		ops[i] = p.op
 	}
 	sum.Sent = len(ops)
-	res, err := e.Client.Push(ctx, e.ProjectID, SchemaVersion, ops)
+	res, err := e.Client.Push(ctx, e.ProjectID, SchemaVersion, e.BaselineEpoch, ops)
 	if err != nil {
+		if seq, ep, ok := epochMismatchFromErr(err); ok {
+			return sum, rebindErr(e.ProjectID, NormalizeEpoch(e.BaselineEpoch), NormalizeEpoch(ep), seq)
+		}
 		return sum, err
+	}
+	if res.BaselineEpoch != 0 && NormalizeEpoch(res.BaselineEpoch) != NormalizeEpoch(e.BaselineEpoch) {
+		return sum, rebindErr(e.ProjectID, NormalizeEpoch(e.BaselineEpoch), NormalizeEpoch(res.BaselineEpoch), res.BaselineSeq)
 	}
 	if len(res.Results) != len(ops) {
 		return sum, fmt.Errorf("push response has %d results for %d ops", len(res.Results), len(ops))
@@ -655,9 +662,15 @@ func (e *Engine) PullOnce(ctx context.Context, limit int) (pullSummary, error) {
 	if err := e.DB.QueryRow("SELECT cursor FROM _aipmc_sync_state WHERE id=1").Scan(&cursor); err != nil {
 		return sum, err
 	}
-	res, err := e.Client.Pull(ctx, e.ProjectID, cursor, limit)
+	res, err := e.Client.Pull(ctx, e.ProjectID, cursor, limit, e.BaselineEpoch)
 	if err != nil {
+		if seq, ep, ok := epochMismatchFromErr(err); ok {
+			return sum, rebindErr(e.ProjectID, NormalizeEpoch(e.BaselineEpoch), NormalizeEpoch(ep), seq)
+		}
 		return sum, err
+	}
+	if res.BaselineEpoch != 0 && NormalizeEpoch(res.BaselineEpoch) != NormalizeEpoch(e.BaselineEpoch) {
+		return sum, rebindErr(e.ProjectID, NormalizeEpoch(e.BaselineEpoch), NormalizeEpoch(res.BaselineEpoch), res.BaselineSeq)
 	}
 	sum.Fetched = len(res.Changes)
 	sum.HasMore = res.HasMore

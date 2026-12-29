@@ -28,6 +28,10 @@ type RemoteStatus struct {
 	HasBaseline        bool   `json:"has_baseline"`
 	BaselineSnapshotID string `json:"baseline_snapshot_id,omitempty"`
 	BaselineDeviceID   string `json:"baseline_device_id,omitempty"`
+	ChangesCount       int64  `json:"changes_count"`
+	ChangesBytes       int64  `json:"changes_bytes"`
+	ChangesWarn        bool   `json:"changes_warn"`
+	ChangesWarnRows    int64  `json:"changes_warn_rows"`
 }
 
 // Op is one outbox operation sent to /sync/push.
@@ -54,9 +58,10 @@ type OpResult struct {
 
 // PushResult is the response of /sync/push.
 type PushResult struct {
-	Results     []OpResult `json:"results"`
-	HeadSeq     int64      `json:"head_seq"`
-	BaselineSeq int64      `json:"baseline_seq"`
+	Results       []OpResult `json:"results"`
+	HeadSeq       int64      `json:"head_seq"`
+	BaselineSeq   int64      `json:"baseline_seq"`
+	BaselineEpoch int64      `json:"baseline_epoch"`
 }
 
 // Change is one entry of the server change log.
@@ -72,11 +77,12 @@ type Change struct {
 
 // PullResult is the response of /sync/pull.
 type PullResult struct {
-	Changes     []Change `json:"changes"`
-	NextSeq     int64    `json:"next_seq"`
-	HasMore     bool     `json:"has_more"`
-	HeadSeq     int64    `json:"head_seq"`
-	BaselineSeq int64    `json:"baseline_seq"`
+	Changes       []Change `json:"changes"`
+	NextSeq       int64    `json:"next_seq"`
+	HasMore       bool     `json:"has_more"`
+	HeadSeq       int64    `json:"head_seq"`
+	BaselineSeq   int64    `json:"baseline_seq"`
+	BaselineEpoch int64    `json:"baseline_epoch"`
 }
 
 // Client is the HTTP client for the sync endpoints on aipmc-server.
@@ -115,8 +121,10 @@ func (c *Client) doContentType(ctx context.Context, method, path string, body io
 
 // APIError is a non-2xx response from aipmc-server.
 type APIError struct {
-	StatusCode int
-	Message    string
+	StatusCode    int
+	Message       string
+	BaselineSeq   int64
+	BaselineEpoch int64
 }
 
 func (e *APIError) Error() string {
@@ -130,10 +138,12 @@ func apiError(resp *http.Response) error {
 	defer resp.Body.Close()
 	b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	var e struct {
-		Error string `json:"error"`
+		Error         string `json:"error"`
+		BaselineSeq   int64  `json:"baseline_seq"`
+		BaselineEpoch int64  `json:"baseline_epoch"`
 	}
 	if json.Unmarshal(b, &e) == nil && e.Error != "" {
-		return &APIError{StatusCode: resp.StatusCode, Message: e.Error}
+		return &APIError{StatusCode: resp.StatusCode, Message: e.Error, BaselineSeq: e.BaselineSeq, BaselineEpoch: e.BaselineEpoch}
 	}
 	return &APIError{StatusCode: resp.StatusCode}
 }
@@ -154,9 +164,9 @@ func (c *Client) Status(ctx context.Context, projectID string) (RemoteStatus, er
 	return st, nil
 }
 
-func (c *Client) Push(ctx context.Context, projectID string, schemaVersion int, ops []Op) (PushResult, error) {
+func (c *Client) Push(ctx context.Context, projectID string, schemaVersion int, epoch int64, ops []Op) (PushResult, error) {
 	var res PushResult
-	body, err := json.Marshal(map[string]any{"schema_version": schemaVersion, "ops": ops})
+	body, err := json.Marshal(map[string]any{"schema_version": schemaVersion, "baseline_epoch": epoch, "ops": ops})
 	if err != nil {
 		return res, err
 	}
@@ -174,9 +184,9 @@ func (c *Client) Push(ctx context.Context, projectID string, schemaVersion int, 
 	return res, nil
 }
 
-func (c *Client) Pull(ctx context.Context, projectID string, since int64, limit int) (PullResult, error) {
+func (c *Client) Pull(ctx context.Context, projectID string, since int64, limit int, epoch int64) (PullResult, error) {
 	var res PullResult
-	path := fmt.Sprintf("/api/v1/projects/%s/sync/pull?since=%d", url.PathEscape(projectID), since)
+	path := fmt.Sprintf("/api/v1/projects/%s/sync/pull?since=%d&epoch=%d", url.PathEscape(projectID), since, epoch)
 	if limit > 0 {
 		path += fmt.Sprintf("&limit=%d", limit)
 	}

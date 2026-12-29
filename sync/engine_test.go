@@ -28,6 +28,10 @@ type fakeServer struct {
 	baseline      int64
 	baselineSnap  string
 	head          int64
+	epoch         int64
+	lastPushEpoch int64
+	lastPullEpoch int64
+	omitEpoch     bool
 	revs          map[string]int64
 	cur           map[string]*string
 	chg           []Change
@@ -36,9 +40,23 @@ type fakeServer struct {
 	schemaVersion int
 }
 
+func (f *fakeServer) effectiveEpoch() int64 {
+	if f.epoch == 0 {
+		return 1
+	}
+	return f.epoch
+}
+
+func (f *fakeServer) respEpoch() int64 {
+	if f.omitEpoch {
+		return 0
+	}
+	return f.effectiveEpoch()
+}
+
 func newFakeServer() *fakeServer {
 	return &fakeServer{
-		baseline: 1, head: 1,
+		baseline: 1, head: 1, epoch: 1,
 		revs: map[string]int64{}, cur: map[string]*string{},
 		ops: map[string]int64{}, snapshots: map[string][]byte{},
 	}
@@ -101,7 +119,7 @@ func (f *fakeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			sv = SchemaVersion
 		}
 		writeJSONTest(w, RemoteStatus{
-			BaselineSeq: f.baseline, HeadSeq: f.head, BaselineEpoch: 1,
+			BaselineSeq: f.baseline, HeadSeq: f.head, BaselineEpoch: f.effectiveEpoch(),
 			SchemaVersion: sv, HasBaseline: f.baseline > 0,
 			BaselineSnapshotID: f.baselineSnap,
 		})
@@ -138,14 +156,21 @@ func (f *fakeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(data)
 	case "push":
 		var req struct {
-			SchemaVersion int  `json:"schema_version"`
-			Ops           []Op `json:"ops"`
+			SchemaVersion int   `json:"schema_version"`
+			BaselineEpoch int64 `json:"baseline_epoch"`
+			Ops           []Op  `json:"ops"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		res := PushResult{HeadSeq: f.head, BaselineSeq: f.baseline}
+		f.lastPushEpoch = req.BaselineEpoch
+		if !f.omitEpoch && NormalizeEpoch(req.BaselineEpoch) != f.effectiveEpoch() {
+			w.WriteHeader(http.StatusConflict)
+			writeJSONTest(w, map[string]any{"error": "baseline_epoch_mismatch", "baseline_seq": f.baseline, "baseline_epoch": f.effectiveEpoch()})
+			return
+		}
+		res := PushResult{HeadSeq: f.head, BaselineSeq: f.baseline, BaselineEpoch: f.respEpoch()}
 		// Group ops by non-empty txn_id (first-occurrence order) with
 		// all-or-nothing semantics.
 		type grp struct{ idx []int }
@@ -212,7 +237,14 @@ func (f *fakeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSONTest(w, res)
 	case "pull":
 		since, _ := strconv.ParseInt(r.URL.Query().Get("since"), 10, 64)
-		res := PullResult{HeadSeq: f.head, BaselineSeq: f.baseline, NextSeq: since}
+		ep, _ := strconv.ParseInt(r.URL.Query().Get("epoch"), 10, 64)
+		f.lastPullEpoch = ep
+		if !f.omitEpoch && NormalizeEpoch(ep) != f.effectiveEpoch() {
+			w.WriteHeader(http.StatusConflict)
+			writeJSONTest(w, map[string]any{"error": "baseline_epoch_mismatch", "baseline_seq": f.baseline, "baseline_epoch": f.effectiveEpoch()})
+			return
+		}
+		res := PullResult{HeadSeq: f.head, BaselineSeq: f.baseline, NextSeq: since, BaselineEpoch: f.respEpoch()}
 		for _, ch := range f.chg {
 			if ch.Seq > since {
 				res.Changes = append(res.Changes, ch)

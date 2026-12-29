@@ -1083,7 +1083,7 @@ func startSyncWorker() context.CancelFunc {
 		defer db.Close()
 		u.LogShared("SYNC", "worker started project=%s server=%s", cfg.ProjectID, cfg.ServerURL)
 		err := syncpkg.RunWorker(ctx, syncpkg.WorkerOptions{
-			DB: db, ProjectID: cfg.ProjectID, Client: client,
+			DB: db, ProjectID: cfg.ProjectID, Client: client, BaselineEpoch: cfg.BaselineEpoch,
 			OnError: func(e error) { u.LogShared("SYNC", "worker cycle err=%v", e) },
 		})
 		if err != nil && ctx.Err() == nil {
