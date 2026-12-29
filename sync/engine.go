@@ -424,6 +424,20 @@ func (e *Engine) PushOnce(ctx context.Context, limit int) (pushSummary, error) {
 	var pending []pendingOp
 	for _, r := range coalesced {
 		op := r.op
+		// A delete of a key this device has never synced (base 0 / no
+		// revision) has nothing to remove server-side; the server rejects it
+		// ("delete of unknown key"). Drop it locally so a local create+delete
+		// before the first push converges silently instead of turning into an
+		// err- poison conflict.
+		if op.Op == "delete" && op.BaseVersion == 0 {
+			if _, derr := e.DB.Exec("DELETE FROM _aipmc_sync_outbox WHERE op_id IN ("+placeholders(len(r.opIDs))+")", anyStrings(r.opIDs)...); derr != nil {
+				return sum, derr
+			}
+			if _, derr := e.DB.Exec("DELETE FROM _aipmc_sync_revisions WHERE table_name=? AND record_key=?", r.spec.name, op.Key); derr != nil {
+				return sum, derr
+			}
+			continue
+		}
 		if r.spec.capture == "key" && op.Payload == nil {
 			frozen, err := rowJSONByKey(e.DB, r.spec, op.Key)
 			if err != nil {
@@ -641,6 +655,20 @@ func (e *Engine) PushOnce(ctx context.Context, limit int) (pushSummary, error) {
 		case "blocked":
 			sum.Blocked++
 		default:
+			// Belt-and-suspenders for outbox rows created before the pre-send
+			// drop above (or by an older binary): a delete the server has no
+			// revision for is already converged — remove it instead of pausing
+			// the key with an err- conflict.
+			if p.op.Op == "delete" && strings.Contains(r.Error, "delete of unknown key") {
+				if _, derr := tx.Exec("DELETE FROM _aipmc_sync_outbox WHERE table_name=? AND record_key=?", p.op.Table, p.op.Key); derr != nil {
+					return sum, derr
+				}
+				if _, derr := tx.Exec("DELETE FROM _aipmc_sync_revisions WHERE table_name=? AND record_key=?", p.op.Table, p.op.Key); derr != nil {
+					return sum, derr
+				}
+				sum.Merged++
+				break
+			}
 			// A commit_tasks op rejected because its parent commit does not
 			// exist on the server (e.g. a pre-upgrade local-only commit seeded
 			// at baseline_seq, or ordering across groups): queue the parent

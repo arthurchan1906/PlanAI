@@ -34,6 +34,7 @@ type fakeServer struct {
 	omitEpoch             bool
 	downloadEpochOverride int64
 	validateCommitTasks   bool
+	rejectUnknownDelete   bool
 	pushCounts            []int
 	revs                  map[string]int64
 	cur                   map[string]*string
@@ -218,6 +219,11 @@ func (f *fakeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 							break
 						}
 					}
+				}
+				if f.rejectUnknownDelete && op.Op == "delete" {
+					res.Results[i] = OpResult{OpID: op.OpID, Status: "error", Error: "delete of unknown key"}
+					groupFailed = true
+					break
 				}
 				if f.revs[key] != op.BaseVersion {
 					res.Results[i] = OpResult{OpID: op.OpID, Status: "conflict", Version: f.revs[key], CurrentPayload: f.cur[key]}

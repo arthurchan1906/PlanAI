@@ -281,7 +281,9 @@ rebaseline 崩溃恢复：staging + `rebaseline.pending.json` 标记 + `Store.Op
 - 服务端 push 校验（2026-12-29 审核补强）：`capture=full` payload 的列集合必须与注册表
   完全一致（缺列/多列 → 该 op `error`，M2-DESIGN §8）；`record_key` 分量必须全是字符串且与
   payload PK 字符串一致（`capture=key` 同样校验 PK）；`delete` 要求该 key 在服务端有
-  revision（不存在 → `error: delete of unknown key`）；`commits` 的 record_key 必须是
+  revision（不存在 → `error: delete of unknown key`；客户端在发送前会丢弃 `base_version=0`
+  的 delete——本地新建后未推送即删除，服务端无行可删——并在收到该 error 时静默收敛，
+  不会落 `err-` 毒丸）；`commits` 的 record_key 必须是
   canonical id。冲突响应 `current_version=0`（服务端没有该 key，例如旧库补种 revision 的
   行）时，客户端不再落不可解的 version-0 冲突，而是把 outbox 重定到 base 0 自动重推
   （delete 则直接完成）；`commit_tasks` 因父 commit 不存在被拒时，客户端会自动把本地
