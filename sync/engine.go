@@ -11,8 +11,8 @@ import (
 	"aipmc/u"
 )
 
-// SchemaVersion is the aipmc DB schema version expected by M2 sync.
-const SchemaVersion = 12
+// SchemaVersion is the aipmc DB schema version expected by M3 sync.
+const SchemaVersion = 13
 
 type tableSpec struct {
 	name        string
@@ -20,13 +20,21 @@ type tableSpec struct {
 	capture     string // "key" | "full"
 	conflict    string // "lww" | "field3"
 	allowDelete bool
+	where       string // optional local row filter (commits: full SHA only)
 }
+
+const (
+	commitSyncWhere     = `length(commit_hash) IN (40,64) AND commit_hash NOT GLOB '*[^0-9a-f]*'`
+	commitTaskSyncWhere = `EXISTS (SELECT 1 FROM commits c WHERE c.id=commit_tasks.commit_id AND length(c.commit_hash) IN (40,64) AND c.commit_hash NOT GLOB '*[^0-9a-f]*')`
+)
 
 var syncedTables = []tableSpec{
 	{name: "discussion_log", pk: []string{"id"}, capture: "key", conflict: "lww"},
 	{name: "links", pk: []string{"source_type", "source_id", "relation", "target_type", "target_id"}, capture: "full", conflict: "lww", allowDelete: true},
 	{name: "tasks", pk: []string{"id"}, capture: "full", conflict: "field3", allowDelete: true},
 	{name: "task_notes", pk: []string{"id"}, capture: "key", conflict: "append"},
+	{name: "commits", pk: []string{"id"}, capture: "full", conflict: "field3", allowDelete: true, where: commitSyncWhere},
+	{name: "commit_tasks", pk: []string{"commit_id", "task_id"}, capture: "full", conflict: "field3", allowDelete: true, where: commitTaskSyncWhere},
 }
 
 func specFor(table string) (tableSpec, bool) {
@@ -167,7 +175,11 @@ func selectRowKeys(q interface {
 	if spec.capture == "full" {
 		sel += ", " + jsonObjectSQL(cols)
 	}
-	rows, err := q.Query("SELECT " + sel + " FROM " + quoteIdent(spec.name))
+	query := "SELECT " + sel + " FROM " + quoteIdent(spec.name)
+	if spec.where != "" {
+		query += " WHERE " + spec.where
+	}
+	rows, err := q.Query(query)
 	if err != nil {
 		return nil, err
 	}
@@ -462,9 +474,34 @@ func (e *Engine) PushOnce(ctx context.Context, limit int) (pushSummary, error) {
 				return sum, err
 			}
 		case "conflict":
-			// M2b: field-level three-way merge for field3 tables (tasks). If
-			// the merge is clean, the merged row is written locally and the
-			// pending op is rebased so the next push carries it.
+			// Two devices may independently create the same semantic row
+			// (notably commit_tasks): the server still reports a base-version
+			// conflict even though both snapshots are identical. Converge
+			// locally instead of leaving a spurious manual conflict.
+			if p.spec.capture == "full" && p.op.Payload != nil && r.CurrentPayload != nil &&
+				p.op.Op != "delete" && jsonPayloadsEqual(*p.op.Payload, *r.CurrentPayload) {
+				if _, err := tx.Exec("DELETE FROM _aipmc_sync_outbox WHERE op_id IN ("+placeholders(len(p.opIDs))+")", anyStrings(p.opIDs)...); err != nil {
+					return sum, err
+				}
+				if _, err := tx.Exec(`INSERT INTO _aipmc_sync_revisions (table_name, record_key, version, deleted, base_json) VALUES (?, ?, ?, 0, ?)
+ ON CONFLICT(table_name, record_key) DO UPDATE SET version=excluded.version, deleted=0, base_json=excluded.base_json`,
+					p.op.Table, p.op.Key, r.Version, *r.CurrentPayload); err != nil {
+					return sum, err
+				}
+				if _, err := tx.Exec(`UPDATE _aipmc_sync_outbox SET base_version=?
+ WHERE table_name=? AND record_key=? AND base_version < ?`, r.Version, p.op.Table, p.op.Key, r.Version); err != nil {
+					return sum, err
+				}
+				if _, err := tx.Exec("DELETE FROM _aipmc_sync_shadow WHERE table_name=? AND record_key=? AND seq<=?",
+					p.op.Table, p.op.Key, r.Version); err != nil {
+					return sum, err
+				}
+				sum.Merged++
+				break
+			}
+			// field3 tables (tasks/commits/commit_tasks): if the merge is clean,
+			// the merged row is written locally and the pending op is rebased so
+			// the next push carries it.
 			merged, fields, merr := e.tryField3Merge(tx, p.spec, p.op, r, p.opIDs)
 			if merr != nil {
 				return sum, merr
@@ -549,7 +586,7 @@ func (e *Engine) tryField3Merge(tx *sql.Tx, spec tableSpec, op Op, r OpResult, o
 	if err != nil {
 		return false, nil, err
 	}
-	merged, conflicts, err := field3Merge(baseMap, localMap, remoteMap, cols)
+	merged, conflicts, err := field3MergeTable(spec.name, baseMap, localMap, remoteMap, cols)
 	if err != nil {
 		return false, nil, err
 	}

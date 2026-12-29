@@ -38,7 +38,7 @@ fi
 
 if [ "${AIPMC_REAL_E2E:-0}" = "1" ]; then
   echo "==> [optional] aipmc: real aipmc-server three-device sync E2E"
-  (cd "$ROOT" && AIPMC_REAL_E2E=1 CGO_ENABLED=0 go test -count=1 -v -run 'TestRealServerThreeDeviceE2E|TestRealServerUpgradeBackfillE2E|TestRealBacklogSyncDrill|TestRealPullLatencyWithForegroundWrites' ./sync)
+  (cd "$ROOT" && AIPMC_REAL_E2E=1 CGO_ENABLED=0 go test -count=1 -v -run 'TestRealServerThreeDeviceE2E|TestRealServerUpgradeBackfillE2E|TestRealServerCommitsSyncE2E|TestRealBacklogSyncDrill|TestRealPullLatencyWithForegroundWrites' ./sync)
 fi
 
 if [ -n "${AIPMC_SYNC_DRILL_DB:-}" ]; then

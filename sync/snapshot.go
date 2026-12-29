@@ -153,10 +153,10 @@ func fileDigest(path string) (string, int64, error) {
 	return hex.EncodeToString(h.Sum(nil)), n, nil
 }
 
-// PreviewCounts returns row counts for the M2a + M2b synced tables.
+// PreviewCounts returns row counts for the M2a + M2b + M3 synced tables.
 func PreviewCounts(db *sql.DB) (map[string]int, error) {
 	out := map[string]int{}
-	for _, t := range []string{"tasks", "discussion_log", "commits", "links"} {
+	for _, t := range []string{"tasks", "task_notes", "discussion_log", "commits", "commit_tasks", "links"} {
 		var n int
 		if err := db.QueryRow("SELECT COUNT(*) FROM " + quoteIdent(t)).Scan(&n); err != nil {
 			return nil, fmt.Errorf("count %s: %w", t, err)
@@ -172,7 +172,7 @@ func PreviewCounts(db *sql.DB) (map[string]int, error) {
 var businessTables = []string{
 	"canon", "canon_items", "visions", "roadmap", "plans", "tasks", "principles",
 	"decisions", "ideas", "idea_comments", "links", "doc_records", "daily_notes",
-	"commits", "bugs", "task_notes", "threads", "thread_items", "events",
+	"commits", "commit_tasks", "bugs", "task_notes", "threads", "thread_items", "events",
 	"verification_log", "agent_profiles", "agent_status", "audit_log",
 	"graph_edges", "inject_log", "session_summaries", "vectors", "discussion_log",
 }

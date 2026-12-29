@@ -23,6 +23,9 @@ func openTestDB(t *testing.T) *sql.DB {
 	if _, err := d.Exec(`CREATE TABLE commits (id TEXT PRIMARY KEY, commit_hash TEXT, task_id TEXT, status TEXT, review_status TEXT, test_status TEXT, created_at TEXT)`); err != nil {
 		t.Fatalf("create table: %v", err)
 	}
+	if _, err := d.Exec(`CREATE TABLE commit_tasks (commit_id TEXT NOT NULL, task_id TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT '', PRIMARY KEY(commit_id, task_id))`); err != nil {
+		t.Fatalf("create commit_tasks: %v", err)
+	}
 	return d
 }
 
@@ -207,6 +210,9 @@ func TestCountVerifiedCommitsRejectsEmptyHash(t *testing.T) {
 	} {
 		if _, err := d.Exec(seed, row[0], row[1], row[2]); err != nil {
 			t.Fatalf("seed %s: %v", row[0], err)
+		}
+		if _, err := d.Exec(`INSERT INTO commit_tasks (commit_id, task_id) VALUES (?, ?)`, row[0], row[1]); err != nil {
+			t.Fatalf("seed relation %s: %v", row[0], err)
 		}
 	}
 

@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	pmdb "aipmc/db"
 )
 
 func taskCols() []string {
@@ -58,6 +60,165 @@ func TestField3MergeUnits(t *testing.T) {
 	if err != nil || len(conflicts) != 1 || conflicts[0] != "title" {
 		t.Fatalf("conflict merge: conflicts=%v err=%v", conflicts, err)
 	}
+}
+
+func commitCols() []string {
+	return []string{
+		"id", "title", "summary", "evidence_summary", "review_notes", "branch",
+		"commit_hash", "task_id", "decision_id", "status", "test_status",
+		"review_status", "files_json", "created_at", "updated_at",
+	}
+}
+
+func TestCommitField3MergeStrictStatusesAndLegacyTaskID(t *testing.T) {
+	hash := strings.Repeat("a", 40)
+	base := map[string]any{
+		"id": "commit-9501b2e105d86031", "title": "T", "summary": "", "evidence_summary": "",
+		"review_notes": "", "branch": "main", "commit_hash": hash, "task_id": "task-1",
+		"decision_id": "", "status": "committed", "test_status": "failed", "review_status": "pending",
+		"files_json": "[]", "created_at": "2026-01-01", "updated_at": "2026-01-01",
+	}
+	local := map[string]any{}
+	remote := map[string]any{}
+	for k, v := range base {
+		local[k], remote[k] = v, v
+	}
+	local["review_status"], remote["review_status"] = "approved", "rejected"
+	local["test_status"], remote["test_status"] = "auto", "passed"
+	local["task_id"], remote["task_id"] = "task-2", "task-3"
+
+	mergedJSON, conflicts, err := field3MergeTable("commits", base, local, remote, commitCols())
+	if err != nil || len(conflicts) != 0 {
+		t.Fatalf("commit merge: conflicts=%v err=%v", conflicts, err)
+	}
+	m, err := parseJSONObject(mergedJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m["review_status"] != "approved" || m["test_status"] != "passed" || m["task_id"] != "task-2" {
+		t.Fatalf("merged commit = %v", m)
+	}
+	if bad := validateMergedRow("commits", map[string]any{"id": "x", "commit_hash": "abc"}); len(bad) == 0 {
+		t.Fatal("short commit_hash must fail validation")
+	}
+}
+
+func commitPayloadJSON(t *testing.T, d *sql.DB, id string) string {
+	t.Helper()
+	var payload string
+	if err := d.QueryRow(`SELECT json_object('id', id, 'title', title, 'summary', summary,
+ 'evidence_summary', evidence_summary, 'review_notes', review_notes, 'branch', branch,
+ 'commit_hash', commit_hash, 'task_id', task_id, 'decision_id', decision_id,
+ 'status', status, 'test_status', test_status, 'review_status', review_status,
+ 'files_json', files_json, 'created_at', created_at, 'updated_at', updated_at)
+ FROM commits WHERE id=?`, id).Scan(&payload); err != nil {
+		t.Fatal(err)
+	}
+	return payload
+}
+
+func commitTaskPayloadJSON(t *testing.T, d *sql.DB, commitID, taskID string) string {
+	t.Helper()
+	var payload string
+	if err := d.QueryRow(`SELECT json_object('commit_id', commit_id, 'task_id', task_id, 'created_at', created_at)
+ FROM commit_tasks WHERE commit_id=? AND task_id=?`, commitID, taskID).Scan(&payload); err != nil {
+		t.Fatal(err)
+	}
+	return payload
+}
+
+func TestCommitsAndCommitTasksSync(t *testing.T) {
+	ctx := context.Background()
+	f := newFakeServer()
+	hash := strings.Repeat("c", 40)
+	mkDevice := func() *sql.DB {
+		d := newTestDB(t)
+		for _, tid := range []string{"task-1", "task-2", "task-3"} {
+			execT(t, d, `INSERT INTO tasks (id, title, status, priority, phase, acceptance_json, related_docs_json, related_decisions_json, last_note, updated_at, created_at)
+ VALUES (?, ?, 'in_progress', 'P1', 'p', '[]', '[]', '[]', '', '2026-01-01', '2026-01-01')`, tid, tid)
+		}
+		return d
+	}
+	dA, dB := mkDevice(), mkDevice()
+	key, err := pmdb.CommitRecordKey(dA, hash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cid := pmdb.CanonicalCommitID(key)
+	insertCommit := `INSERT INTO commits (id, title, summary, evidence_summary, review_notes, branch, commit_hash, task_id, decision_id, status, test_status, review_status, files_json, created_at, updated_at)
+ VALUES (?, 'commit title', '', '', '', 'main', ?, 'task-1', '', 'committed', 'not_run', 'pending', '["a.go"]', '2026-01-01', '2026-01-01')`
+	for _, d := range []*sql.DB{dA, dB} {
+		execT(t, d, insertCommit, cid, hash)
+		execT(t, d, `INSERT INTO commit_tasks (commit_id, task_id, created_at) VALUES (?, 'task-1', '2026-01-01')`, cid)
+	}
+	cKey := `["` + cid + `"]`
+	ctKey := `["` + cid + `","task-1"]`
+	f.seed("commits", cKey, strp(commitPayloadJSON(t, dA, cid)))
+	f.seed("commit_tasks", ctKey, strp(commitTaskPayloadJSON(t, dA, cid, "task-1")))
+	if err := InitLocal(dA, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := InitLocal(dB, 1); err != nil {
+		t.Fatal(err)
+	}
+
+	// A edits commit metadata and adds a second task relation.
+	execT(t, dA, `UPDATE commits SET review_status='approved', test_status='passed', updated_at='2026-01-02' WHERE id=?`, cid)
+	execT(t, dA, `INSERT INTO commit_tasks (commit_id, task_id, created_at) VALUES (?, 'task-2', '2026-01-02')`, cid)
+	engA, engB := newTestEngine(dA, f), newTestEngine(dB, f)
+	if sum, err := engA.PushOnce(ctx, 0); err != nil || sum.Accepted != 2 {
+		t.Fatalf("A push: %+v %v", sum, err)
+	}
+	if sum, err := engB.PullOnce(ctx, 0); err != nil || sum.Applied != 2 {
+		t.Fatalf("B pull: %+v %v", sum, err)
+	}
+	assertRow(t, dB, "SELECT review_status FROM commits WHERE id='"+cid+"'", "approved")
+	assertRow(t, dB, "SELECT test_status FROM commits WHERE id='"+cid+"'", "passed")
+	if n := len(commitTaskIDsForTest(t, dB, cid)); n != 2 {
+		t.Fatalf("B commit_tasks = %d, want 2", n)
+	}
+
+	// Both devices independently create the same relation with different
+	// timestamps. The second push conflicts, auto-merges created_at (earliest),
+	// rebases, and succeeds on retry.
+	execT(t, dA, `INSERT INTO commit_tasks (commit_id, task_id, created_at) VALUES (?, 'task-3', '2026-01-03')`, cid)
+	execT(t, dB, `INSERT INTO commit_tasks (commit_id, task_id, created_at) VALUES (?, 'task-3', '2026-01-04')`, cid)
+	if sum, err := engA.PushOnce(ctx, 0); err != nil || sum.Accepted != 1 {
+		t.Fatalf("A push task-3: %+v %v", sum, err)
+	}
+	if sum, err := engB.PushOnce(ctx, 0); err != nil || sum.Merged != 1 {
+		t.Fatalf("B conflict merge: %+v %v", sum, err)
+	}
+	if sum, err := engB.PushOnce(ctx, 0); err != nil || sum.Accepted != 1 {
+		t.Fatalf("B retry push: %+v %v", sum, err)
+	}
+	assertRow(t, dB, `SELECT created_at FROM commit_tasks WHERE commit_id='`+cid+`' AND task_id='task-3'`, "2026-01-03")
+
+	// Legacy short hashes are local-only: updates do not enter the outbox.
+	execT(t, dA, `INSERT INTO commits (id, title, branch, commit_hash, status, test_status, review_status, files_json, created_at, updated_at)
+ VALUES ('commit-short','short','main','abc1234','committed','auto','auto','[]','2026-01-01','2026-01-01')`)
+	execT(t, dA, `UPDATE commits SET title='short2' WHERE id='commit-short'`)
+	if st, err := LocalStateOf(dA); err != nil || st.Outbox != 0 {
+		t.Fatalf("legacy commit captured outbox=%d err=%v", st.Outbox, err)
+	}
+}
+
+func commitTaskIDsForTest(t *testing.T, d *sql.DB, commitID string) []string {
+	t.Helper()
+	rows, err := d.Query(`SELECT task_id FROM commit_tasks WHERE commit_id=? ORDER BY task_id`, commitID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var tid string
+		if err := rows.Scan(&tid); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, tid)
+	}
+	return out
 }
 
 // setupTaskConflict creates a task on both sides; remote (server) moves to

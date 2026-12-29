@@ -99,13 +99,13 @@ func ThreadsPayload() map[string]any {
 	threads, err := store.ListThreads("")
 	u.LogIgnore("WEB", err)
 	return map[string]any{
-		"threads":             threads,
-		"thread_suggestions":  analyze.AnalyzeThreadSuggestions(),
-		"thread_status":       analyze.AnalyzeThreadStatus(),
-		"plans":               b.plans,
-		"tasks":               b.enhancedTasks(),
-		"commits":             b.enhancedCommits(),
-		"decisions":           b.enhancedDecisions(),
+		"threads":            threads,
+		"thread_suggestions": analyze.AnalyzeThreadSuggestions(),
+		"thread_status":      analyze.AnalyzeThreadStatus(),
+		"plans":              b.plans,
+		"tasks":              b.enhancedTasks(),
+		"commits":            b.enhancedCommits(),
+		"decisions":          b.enhancedDecisions(),
 	}
 }
 
@@ -206,10 +206,10 @@ func ActivityPayload() map[string]any {
 
 	for _, s := range sessions {
 		card := activityCard{
-			SessionID:   s.SessionID,
-			Source:      s.Source,
-			MsgCount:    s.UserPromptCount + s.ToolCallCount,
-			FirstSeen:   s.FirstSeen,
+			SessionID: s.SessionID,
+			Source:    s.Source,
+			MsgCount:  s.UserPromptCount + s.ToolCallCount,
+			FirstSeen: s.FirstSeen,
 		}
 
 		// B1 data: intent + first user prompt
@@ -241,8 +241,8 @@ func ActivityPayload() map[string]any {
 		// L2 data if available
 		if ss, ok := summaryMap[s.SessionID]; ok && ss.Summary != "" {
 			var l2 struct {
-				Goal   string   `json:"goal"`
-				Files  []string `json:"files"`
+				Goal  string   `json:"goal"`
+				Files []string `json:"files"`
 			}
 			if json.Unmarshal([]byte(ss.Summary), &l2) == nil && l2.Goal != "" {
 				card.Goal = l2.Goal
@@ -337,8 +337,8 @@ func lookupEntityTitle(id string) string {
 	if len(parts) < 2 {
 		return id
 	}
-	prefix := parts[0]  // "task", "bug", "commit", "plan", "decision"
-	eid := parts[1]     // "task-20260615-xxx"
+	prefix := parts[0] // "task", "bug", "commit", "plan", "decision"
+	eid := parts[1]    // "task-20260615-xxx"
 
 	switch prefix {
 	case "task":
@@ -530,7 +530,9 @@ func resolveFKChains(db *sql.DB, edges [][3]string, seen map[string]bool) ([][3]
 		for id := range commitIDs {
 			cids = append(cids, id)
 		}
-		q := "SELECT id, task_id FROM commits WHERE id IN (?" + strings.Repeat(",?", len(cids)-1) + ")"
+		q := `SELECT c.id, COALESCE(ct.task_id, c.task_id, '')
+ FROM commits c LEFT JOIN commit_tasks ct ON ct.commit_id = c.id
+ WHERE c.id IN (?` + strings.Repeat(",?", len(cids)-1) + `)`
 		rows, err := db.Query(q, cids...)
 		if err == nil {
 			for rows.Next() {

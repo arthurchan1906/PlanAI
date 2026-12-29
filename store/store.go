@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -483,6 +482,136 @@ func UpdateTaskCheckpoint(taskID string, index int, done bool) (map[string]any, 
 // Commits
 // ============================================================
 
+type commitQueryer interface {
+	Query(string, ...any) (*sql.Rows, error)
+	QueryRow(string, ...any) *sql.Row
+}
+
+// canonicalCommitIDForHash asks SQLite for json_array(commit_hash) so the
+// canonical id is byte-identical to the sync record key (M3 scheme A).
+func canonicalCommitIDForHash(q commitQueryer, commitHash string) (string, error) {
+	key, err := pmdb.CommitRecordKey(q, commitHash)
+	if err != nil {
+		return "", err
+	}
+	return pmdb.CanonicalCommitID(key), nil
+}
+
+// commitTaskIDs returns every task associated with a commit, deterministic
+// (oldest relation first). commit_tasks is the source of truth; legacy
+// commits.task_id is used only as a compatibility fallback when the relation
+// row has not been backfilled.
+func commitTaskIDs(q commitQueryer, commitID string) ([]string, error) {
+	rows, err := q.Query(`SELECT task_id FROM commit_tasks WHERE commit_id=? ORDER BY created_at, task_id`, commitID)
+	if err != nil {
+		if strings.Contains(err.Error(), "no such table") {
+			return nil, nil
+		}
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var tid string
+		if err := rows.Scan(&tid); err != nil {
+			return nil, err
+		}
+		if tid != "" {
+			ids = append(ids, tid)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(ids) == 0 {
+		var legacy string
+		if err := q.QueryRow(`SELECT COALESCE(task_id,'') FROM commits WHERE id=?`, commitID).Scan(&legacy); err == nil && legacy != "" {
+			ids = []string{legacy}
+		}
+	}
+	return ids, nil
+}
+
+func enrichCommitTaskLinks(q commitQueryer, commits []map[string]any) error {
+	for _, c := range commits {
+		id, _ := c["id"].(string)
+		if id == "" {
+			continue
+		}
+		ids, err := commitTaskIDs(q, id)
+		if err != nil {
+			return err
+		}
+		c["task_ids"] = ids
+		if len(ids) > 0 {
+			c["task_id"] = ids[0]
+		}
+	}
+	return nil
+}
+
+func linkCommitTaskTx(tx *sql.Tx, commitID, taskID, createdAt string) (bool, error) {
+	if commitID == "" || taskID == "" {
+		return false, nil
+	}
+	res, err := tx.Exec(`INSERT INTO commit_tasks (commit_id, task_id, created_at) VALUES (?, ?, ?)
+ ON CONFLICT(commit_id, task_id) DO NOTHING`, commitID, taskID, createdAt)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	if n > 0 {
+		// Keep commits.task_id as a display-only legacy mirror for the first
+		// relation. Queries and sync semantics use commit_tasks exclusively.
+		if _, err := tx.Exec(`UPDATE commits SET task_id=?
+ WHERE id=? AND (task_id IS NULL OR task_id='')`, taskID, commitID); err != nil {
+			return false, err
+		}
+	}
+	return n > 0, nil
+}
+
+func findExistingCommitByHashQ(q commitQueryer, commitHash string) string {
+	if commitHash == "" {
+		return ""
+	}
+	var existingID string
+	if err := q.QueryRow(`SELECT id FROM commits WHERE commit_hash=? LIMIT 1`, commitHash).Scan(&existingID); err == nil {
+		return existingID
+	}
+	// Legacy short/full prefix compatibility. Empty stored hashes are excluded
+	// so they never match every row.
+	_ = q.QueryRow(`SELECT id FROM commits WHERE commit_hash IS NOT NULL AND commit_hash <> ''
+ AND (? LIKE commit_hash || '%' OR commit_hash LIKE ? || '%') LIMIT 1`, commitHash, commitHash).Scan(&existingID)
+	return existingID
+}
+
+// ensureCanonicalExistingCommit upgrades a legacy non-canonical row on the
+// rare path where a client already at schema v13 still holds a pre-M3 commit
+// id. The migration is idempotent and will rewrite all references too.
+func ensureCanonicalExistingCommit(db *sql.DB, projectPath, commitHash, existingID string) (string, error) {
+	if existingID == "" {
+		return "", nil
+	}
+	want, err := canonicalCommitIDForHash(db, commitHash)
+	if err != nil {
+		return existingID, nil
+	}
+	if existingID == want {
+		return existingID, nil
+	}
+	if _, err := pmdb.MigrateCommitCanonicalIDs(db, projectPath); err != nil {
+		return "", err
+	}
+	if _, err := pmdb.MigrateLinkCanonicalIDs(db); err != nil {
+		return "", err
+	}
+	if id := findExistingCommitByHashQ(db, commitHash); id != "" {
+		return id, nil
+	}
+	return existingID, nil
+}
+
 func ListCommits(status, taskID, decisionID, since string, limit int) ([]map[string]any, error) {
 	return ListCommitsFor("", status, taskID, decisionID, since, limit)
 }
@@ -503,8 +632,9 @@ func ListCommitsFor(projectPath, status, taskID, decisionID, since string, limit
 		args = append(args, status)
 	}
 	if taskID != "" {
-		clauses = append(clauses, "task_id = ?")
-		args = append(args, taskID)
+		clauses = append(clauses, `(EXISTS (SELECT 1 FROM commit_tasks ct WHERE ct.commit_id=commits.id AND ct.task_id=?)
+   OR (commits.task_id = ? AND NOT EXISTS (SELECT 1 FROM commit_tasks ct0 WHERE ct0.commit_id=commits.id)))`)
+		args = append(args, taskID, taskID)
 	}
 	if decisionID != "" {
 		clauses = append(clauses, "decision_id = ?")
@@ -530,7 +660,14 @@ func ListCommitsFor(projectPath, status, taskID, decisionID, since string, limit
 		return nil, err
 	}
 	defer rows.Close()
-	return ScanCommitRows(rows)
+	commits, err := ScanCommitRows(rows)
+	if err != nil {
+		return nil, err
+	}
+	if err := enrichCommitTaskLinks(db, commits); err != nil {
+		return nil, err
+	}
+	return commits, nil
 }
 
 func ListCommitsByTask(taskID string) ([]map[string]any, error) {
@@ -552,8 +689,9 @@ func ListCommitsWithOffset(status, taskID, decisionID, since string, limit, offs
 		args = append(args, status)
 	}
 	if taskID != "" {
-		clauses = append(clauses, "task_id = ?")
-		args = append(args, taskID)
+		clauses = append(clauses, `(EXISTS (SELECT 1 FROM commit_tasks ct WHERE ct.commit_id=commits.id AND ct.task_id=?)
+   OR (commits.task_id = ? AND NOT EXISTS (SELECT 1 FROM commit_tasks ct0 WHERE ct0.commit_id=commits.id)))`)
+		args = append(args, taskID, taskID)
 	}
 	if decisionID != "" {
 		clauses = append(clauses, "decision_id = ?")
@@ -583,7 +721,14 @@ func ListCommitsWithOffset(status, taskID, decisionID, since string, limit, offs
 		return nil, err
 	}
 	defer rows.Close()
-	return ScanCommitRows(rows)
+	commits, err := ScanCommitRows(rows)
+	if err != nil {
+		return nil, err
+	}
+	if err := enrichCommitTaskLinks(db, commits); err != nil {
+		return nil, err
+	}
+	return commits, nil
 }
 
 // ListOrphanCommits returns commits that have no task_id (orphan commits).
@@ -596,7 +741,7 @@ func ListOrphanCommits(limit, offset int) ([]map[string]any, error) {
 	if limit <= 0 {
 		limit = 50
 	}
-	q := "SELECT " + commitColumns + " FROM commits WHERE task_id IS NULL OR task_id = '' ORDER BY created_at DESC, id DESC LIMIT ?"
+	q := "SELECT " + commitColumns + " FROM commits WHERE NOT EXISTS (SELECT 1 FROM commit_tasks ct WHERE ct.commit_id=commits.id) AND (task_id IS NULL OR task_id = '') ORDER BY created_at DESC, id DESC LIMIT ?"
 	args := []any{limit}
 	if offset > 0 {
 		q += " OFFSET ?"
@@ -607,7 +752,14 @@ func ListOrphanCommits(limit, offset int) ([]map[string]any, error) {
 		return nil, err
 	}
 	defer rows.Close()
-	return ScanCommitRows(rows)
+	commits, err := ScanCommitRows(rows)
+	if err != nil {
+		return nil, err
+	}
+	if err := enrichCommitTaskLinks(db, commits); err != nil {
+		return nil, err
+	}
+	return commits, nil
 }
 
 func GetCommit(id string) (map[string]any, error) {
@@ -643,6 +795,9 @@ func getCommitFor(projectPath, id string) (map[string]any, error) {
 	c := map[string]any{}
 	row := db.QueryRow("SELECT "+commitColumns+" FROM commits WHERE id = ? OR commit_hash = ?", lookup, lookup)
 	if err := ScanCommitRow(row, c); err != nil {
+		return nil, err
+	}
+	if err := enrichCommitTaskLinks(db, []map[string]any{c}); err != nil {
 		return nil, err
 	}
 	if tid, _ := c["task_id"].(string); tid != "" {
@@ -699,24 +854,6 @@ func validCommitHash(h string) bool {
 	return true
 }
 
-// repoRootForCommitCheck 定位 git 校验用的仓库根目录。
-func repoRootForCommitCheck(projectPath string) string {
-	if projectPath != "" {
-		return projectPath
-	}
-	d, err := pmdb.RuntimeDir()
-	if err != nil {
-		return ""
-	}
-	return filepath.Dir(d)
-}
-
-func gitTrimmedOut(dir string, args ...string) (string, error) {
-	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
-	out, err := cmd.CombinedOutput()
-	return strings.TrimSpace(string(out)), err
-}
-
 // canonicalCommitHash 把提交引用规范化成仓库内的完整 SHA（反馈 #40）。
 //
 // 背景：record_commit 此前只校验「是不是 hex」，不校验「仓库里有没有这个
@@ -731,25 +868,7 @@ func gitTrimmedOut(dir string, args ...string) (string, error) {
 //   - 仓库内可解析 → 返回完整 SHA（短前缀也规范化，去重因此能命中 hook 行）
 //   - 仓库内不存在 / 前缀有歧义 → 报错并给出取真实 hash 的方式
 func canonicalCommitHash(projectPath, ref string) (string, error) {
-	root := repoRootForCommitCheck(projectPath)
-	if root == "" {
-		return ref, nil
-	}
-	if _, err := gitTrimmedOut(root, "rev-parse", "--git-dir"); err != nil {
-		return ref, nil
-	}
-	out, err := gitTrimmedOut(root, "rev-parse", "--verify", "--quiet", ref+"^{commit}")
-	if err == nil {
-		if out != "" {
-			return out, nil
-		}
-		return ref, nil
-	}
-	if out != "" {
-		return "", fmt.Errorf("commit_hash %q 在仓库 %s 中无法解析：%s（前缀有歧义时请传更长的 SHA）", ref, root, out)
-	}
-	return "", fmt.Errorf("commit_hash %q 在仓库 %s 中不存在——git 找不到该对象，账本拒绝记录一笔无法溯源的提交；"+
-		"请用 `git rev-parse HEAD` 取本仓库完整 SHA，若该提交属于另一个仓库请把 project_path 指向那个仓库", ref, root)
+	return pmdb.CanonicalCommitHash(projectPath, ref)
 }
 
 func CreateCommit(projectPath string, title, summary, evidenceSummary, reviewNotes, branch, commitHash, taskID, decisionID, status, testStatus, reviewStatus string, files []string) (map[string]any, error) {
@@ -777,29 +896,66 @@ func CreateCommit(projectPath string, title, summary, evidenceSummary, reviewNot
 	if err := db.QueryRow("SELECT 1 FROM tasks WHERE id = ?", taskID).Scan(&_x); err != nil {
 		return nil, fmt.Errorf("task not found: %s", taskID)
 	}
-	// Dedup: the git hook / GITSYNC usually records the commit first as a
-	// task-less row; a later record_commit for the same hash must bind that
-	// row instead of inserting a duplicate (empty-task dup pollutes
-	// hash_uniqueness and orphan metrics). Rows already bound to a task keep
-	// the current insert semantics (multi-task references are allowed).
-	if existingID := findExistingCommitByHash(db, commitHash); existingID != "" {
-		var curTask string
-		if err := db.QueryRow("SELECT COALESCE(task_id,'') FROM commits WHERE id = ?", existingID).Scan(&curTask); err == nil && curTask == "" {
-			if _, err := BackfillCommitTask(projectPath, existingID, taskID, title, files); err != nil {
-				return nil, fmt.Errorf("merge existing commit %s: %w", existingID, err)
-			}
-			u.LogShared("MCP", "tool=aipm_record_commit status=dedup id=%s task=%s", existingID, taskID)
-			return GetCommitFor(projectPath, existingID)
-		}
-	}
-	id := u.Slug("commit")
 	now := u.NowISO()
 	filesJSON := "[]"
 	if len(files) > 0 {
 		filesJSON = u.JsonStr(files)
 	}
-	err = retryOnBusy(func() error {
-		_, derr := execBusy(db, "INSERT INTO commits (id, title, summary, evidence_summary, review_notes, branch, commit_hash, task_id, decision_id, status, test_status, review_status, files_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", id, title, summary, evidenceSummary, reviewNotes, branch, commitHash, taskID, decisionID, status, testStatus, reviewStatus, filesJSON, now, now)
+	// Dedup by normalized hash: one commits row per commit_hash, with any
+	// number of task bindings in commit_tasks (M3 scheme A).
+	if existingID := findExistingCommitByHashQ(db, commitHash); existingID != "" {
+		existingID, err = ensureCanonicalExistingCommit(db, projectPath, commitHash, existingID)
+		if err != nil {
+			return nil, err
+		}
+		err = writeTx(db, func(tx *sql.Tx) error {
+			var curTitle, curFiles, curHash string
+			if err := tx.QueryRow(`SELECT COALESCE(title,''), COALESCE(files_json,''), COALESCE(commit_hash,'') FROM commits WHERE id=?`, existingID).
+				Scan(&curTitle, &curFiles, &curHash); err != nil {
+				return err
+			}
+			setParts := []string{}
+			args := []any{}
+			if curHash != commitHash && commitHash != "" {
+				setParts = append(setParts, "commit_hash=?")
+				args = append(args, commitHash)
+			}
+			if strings.TrimSpace(curTitle) == "" && strings.TrimSpace(title) != "" {
+				setParts = append(setParts, "title=?")
+				args = append(args, title)
+			}
+			if (curFiles == "" || curFiles == "[]" || curFiles == "null") && len(files) > 0 {
+				setParts = append(setParts, "files_json=?")
+				args = append(args, filesJSON)
+			}
+			if len(setParts) > 0 {
+				setParts = append(setParts, "updated_at=?")
+				args = append(args, now, existingID)
+				if _, err := tx.Exec("UPDATE commits SET "+strings.Join(setParts, ", ")+" WHERE id=?", args...); err != nil {
+					return err
+				}
+			}
+			if _, err := linkCommitTaskTx(tx, existingID, taskID, now); err != nil {
+				return err
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, fmt.Errorf("merge existing commit %s: %w", existingID, err)
+		}
+		u.LogShared("MCP", "tool=aipm_record_commit status=dedup id=%s task=%s", existingID, taskID)
+		markEventProcessed(db, "commit_orphan", existingID)
+		return GetCommitFor(projectPath, existingID)
+	}
+	id, err := canonicalCommitIDForHash(db, commitHash)
+	if err != nil {
+		return nil, err
+	}
+	err = writeTx(db, func(tx *sql.Tx) error {
+		if _, derr := tx.Exec("INSERT INTO commits (id, title, summary, evidence_summary, review_notes, branch, commit_hash, task_id, decision_id, status, test_status, review_status, files_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", id, title, summary, evidenceSummary, reviewNotes, branch, commitHash, taskID, decisionID, status, testStatus, reviewStatus, filesJSON, now, now); derr != nil {
+			return derr
+		}
+		_, derr := linkCommitTaskTx(tx, id, taskID, now)
 		return derr
 	})
 	if err != nil {
@@ -856,79 +1012,101 @@ func BatchCreateCommits(projectPath, taskID, branch, status, testStatus, reviewS
 	if err := db.QueryRow("SELECT 1 FROM tasks WHERE id = ?", taskID).Scan(&_x); err != nil {
 		return nil, fmt.Errorf("task not found: %s", taskID)
 	}
+	if _, err := pmdb.MigrateCommitCanonicalIDs(db, projectPath); err != nil {
+		return nil, fmt.Errorf("migrate commit ids: %w", err)
+	}
 
 	result := &BatchRecordResult{Total: len(items), Details: make([]BatchRecordItem, len(items))}
 
-	tx, err := db.Begin()
-	if err != nil {
-		return nil, fmt.Errorf("begin tx: %w", err)
-	}
-	defer tx.Rollback()
-
-	now := u.NowISO()
-	for i, item := range items {
-		if item.CommitHash == "" {
-			result.Failed++
-			result.Details[i] = BatchRecordItem{Index: i, Success: false, Error: "commit requires commit_hash — run `git rev-parse HEAD` and pass the full SHA"}
-			continue
-		}
-		if !validCommitHash(item.CommitHash) {
-			result.Failed++
-			result.Details[i] = BatchRecordItem{Index: i, Success: false, Error: fmt.Sprintf("invalid commit_hash %q: must be 4-64 lowercase hex (git object hash)", item.CommitHash)}
-			continue
-		}
-		// Dedup: same hash may already exist (hook/GITSYNC task-less row) —
-		// bind task + backfill gaps instead of inserting a duplicate row.
-		var existingID, existingTask string
-		tx.QueryRow("SELECT id, COALESCE(task_id,'') FROM commits WHERE commit_hash IS NOT NULL AND commit_hash != '' AND (? LIKE commit_hash || '%' OR commit_hash LIKE ? || '%') LIMIT 1",
-			item.CommitHash, item.CommitHash).Scan(&existingID, &existingTask)
-		if existingID != "" {
-			upd := []string{}
-			args := []any{}
-			if existingTask == "" {
-				upd = append(upd, "task_id = ?")
-				args = append(args, taskID)
+	err = writeTx(db, func(tx *sql.Tx) error {
+		now := u.NowISO()
+		for i, item := range items {
+			if item.CommitHash == "" {
+				result.Failed++
+				result.Details[i] = BatchRecordItem{Index: i, Success: false, Error: "commit requires commit_hash — run `git rev-parse HEAD` and pass the full SHA"}
+				continue
 			}
-			var curTitle, curFiles string
-			tx.QueryRow("SELECT COALESCE(title,''), COALESCE(files_json,'') FROM commits WHERE id = ?", existingID).Scan(&curTitle, &curFiles)
-			if curTitle == "" && item.Title != "" {
-				upd = append(upd, "title = ?")
-				args = append(args, item.Title)
+			if !validCommitHash(item.CommitHash) {
+				result.Failed++
+				result.Details[i] = BatchRecordItem{Index: i, Success: false, Error: fmt.Sprintf("invalid commit_hash %q: must be 4-64 lowercase hex (git object hash)", item.CommitHash)}
+				continue
 			}
-			if (curFiles == "" || curFiles == "[]" || curFiles == "null") && len(item.Files) > 0 {
-				upd = append(upd, "files_json = ?")
-				args = append(args, u.JsonStr(item.Files))
+			commitHash, cerr := canonicalCommitHash(projectPath, item.CommitHash)
+			if cerr != nil {
+				result.Failed++
+				result.Details[i] = BatchRecordItem{Index: i, Success: false, Error: cerr.Error()}
+				continue
 			}
-			if len(upd) > 0 {
-				args = append(args, u.NowISO(), existingID)
-				if _, err := tx.Exec("UPDATE commits SET "+strings.Join(upd, ", ")+", updated_at = ? WHERE id = ?", args...); err != nil {
+			if !validCommitHash(commitHash) {
+				result.Failed++
+				result.Details[i] = BatchRecordItem{Index: i, Success: false, Error: fmt.Sprintf("invalid commit_hash %q: must be 4-64 lowercase hex (git object hash)", commitHash)}
+				continue
+			}
+			// Dedup: same hash may already exist (hook/GITSYNC task-less
+			// row) — add a commit_tasks relation and backfill gaps instead of
+			// inserting a duplicate commits row.
+			if existingID := findExistingCommitByHashQ(tx, commitHash); existingID != "" {
+				upd := []string{}
+				args := []any{}
+				var curTitle, curFiles, curHash string
+				tx.QueryRow("SELECT COALESCE(title,''), COALESCE(files_json,''), COALESCE(commit_hash,'') FROM commits WHERE id = ?", existingID).Scan(&curTitle, &curFiles, &curHash)
+				if curHash != commitHash && commitHash != "" {
+					upd = append(upd, "commit_hash = ?")
+					args = append(args, commitHash)
+				}
+				if curTitle == "" && item.Title != "" {
+					upd = append(upd, "title = ?")
+					args = append(args, item.Title)
+				}
+				if (curFiles == "" || curFiles == "[]" || curFiles == "null") && len(item.Files) > 0 {
+					upd = append(upd, "files_json = ?")
+					args = append(args, u.JsonStr(item.Files))
+				}
+				if len(upd) > 0 {
+					args = append(args, now, existingID)
+					if _, uerr := tx.Exec("UPDATE commits SET "+strings.Join(upd, ", ")+", updated_at = ? WHERE id = ?", args...); uerr != nil {
+						result.Failed++
+						result.Details[i] = BatchRecordItem{Index: i, Success: false, Error: uerr.Error()}
+						continue
+					}
+				}
+				if _, lerr := linkCommitTaskTx(tx, existingID, taskID, now); lerr != nil {
 					result.Failed++
-					result.Details[i] = BatchRecordItem{Index: i, Success: false, Error: err.Error()}
+					result.Details[i] = BatchRecordItem{Index: i, Success: false, Error: lerr.Error()}
 					continue
 				}
+				u.LogShared("MCP", "tool=aipm_record_commits status=dedup id=%s task=%s", existingID, taskID)
+				result.Success++
+				result.Details[i] = BatchRecordItem{Index: i, Success: true, ID: existingID}
+				continue
 			}
-			u.LogShared("MCP", "tool=aipm_record_commits status=dedup id=%s task=%s", existingID, taskID)
+			id, ierr := canonicalCommitIDForHash(tx, commitHash)
+			if ierr != nil {
+				result.Failed++
+				result.Details[i] = BatchRecordItem{Index: i, Success: false, Error: ierr.Error()}
+				continue
+			}
+			filesJSON := "[]"
+			if len(item.Files) > 0 {
+				filesJSON = u.JsonStr(item.Files)
+			}
+			if _, ierr := tx.Exec("INSERT INTO commits (id, title, summary, evidence_summary, review_notes, branch, commit_hash, task_id, decision_id, status, test_status, review_status, files_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+				id, item.Title, item.Summary, "", "", branch, commitHash, taskID, "", status, testStatus, reviewStatus, filesJSON, now, now); ierr != nil {
+				result.Failed++
+				result.Details[i] = BatchRecordItem{Index: i, Success: false, Error: ierr.Error()}
+				continue
+			}
+			if _, lerr := linkCommitTaskTx(tx, id, taskID, now); lerr != nil {
+				result.Failed++
+				result.Details[i] = BatchRecordItem{Index: i, Success: false, Error: lerr.Error()}
+				continue
+			}
 			result.Success++
-			result.Details[i] = BatchRecordItem{Index: i, Success: true, ID: existingID}
-			continue
+			result.Details[i] = BatchRecordItem{Index: i, Success: true, ID: id}
 		}
-		id := u.Slug("commit")
-		filesJSON := "[]"
-		if len(item.Files) > 0 {
-			filesJSON = u.JsonStr(item.Files)
-		}
-		_, err := tx.Exec("INSERT INTO commits (id, title, summary, evidence_summary, review_notes, branch, commit_hash, task_id, decision_id, status, test_status, review_status, files_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-			id, item.Title, item.Summary, "", "", branch, item.CommitHash, taskID, "", status, testStatus, reviewStatus, filesJSON, now, now)
-		if err != nil {
-			result.Failed++
-			result.Details[i] = BatchRecordItem{Index: i, Success: false, Error: err.Error()}
-			continue
-		}
-		result.Success++
-		result.Details[i] = BatchRecordItem{Index: i, Success: true, ID: id}
-	}
-
-	if err := tx.Commit(); err != nil {
+		return nil
+	})
+	if err != nil {
 		return nil, fmt.Errorf("commit tx: %w", err)
 	}
 	return result, nil
@@ -940,6 +1118,11 @@ func BatchCreateCommits(projectPath, taskID, branch, status, testStatus, reviewS
 func StoreGitCommit(projectPath, title, commitHash, date string, files []string) (map[string]any, error) {
 	if !validCommitHash(commitHash) {
 		return nil, fmt.Errorf("invalid commit_hash %q: must be 4-64 lowercase hex (git object hash)", commitHash)
+	}
+	if canonical, cerr := canonicalCommitHash(projectPath, commitHash); cerr != nil {
+		return nil, cerr
+	} else {
+		commitHash = canonical
 	}
 	db, err := pmdb.OpenProject(projectPath)
 	if err != nil {
@@ -954,6 +1137,13 @@ func StoreGitCommit(projectPath, title, commitHash, date string, files []string)
 	// every row, silently merging new hook-recorded commits into old rows
 	// (data loss: hook reported success but no row was created).
 	existingID := findExistingCommitByHash(db, commitHash)
+	if existingID != "" {
+		var cerr error
+		existingID, cerr = ensureCanonicalExistingCommit(db, projectPath, commitHash, existingID)
+		if cerr != nil {
+			return nil, cerr
+		}
+	}
 
 	filesJSON := "[]"
 	if len(files) > 0 {
@@ -961,11 +1151,11 @@ func StoreGitCommit(projectPath, title, commitHash, date string, files []string)
 	}
 
 	if existingID != "" {
-		// Update existing — backfill files if empty
-		var existingFiles string
-		db.QueryRow("SELECT files_json FROM commits WHERE id = ?", existingID).Scan(&existingFiles)
-		if existingFiles == "" || existingFiles == "[]" || existingFiles == "null" {
-			if _, err := execBusy(db, "UPDATE commits SET files_json = ?, commit_hash = ?, updated_at = ? WHERE id = ?",
+		// Update existing — backfill files if empty and normalize the stored hash.
+		var existingFiles, existingHash string
+		db.QueryRow("SELECT COALESCE(files_json,''), COALESCE(commit_hash,'') FROM commits WHERE id = ?", existingID).Scan(&existingFiles, &existingHash)
+		if existingFiles == "" || existingFiles == "[]" || existingFiles == "null" || (existingHash != "" && existingHash != commitHash) {
+			if _, err := execBusy(db, "UPDATE commits SET files_json = CASE WHEN files_json IS NULL OR files_json IN ('','[]','null') THEN ? ELSE files_json END, commit_hash = ?, updated_at = ? WHERE id = ?",
 				filesJSON, commitHash, u.NowISO(), existingID); err != nil {
 				return nil, err
 			}
@@ -974,7 +1164,10 @@ func StoreGitCommit(projectPath, title, commitHash, date string, files []string)
 	}
 
 	// Insert new
-	id := u.Slug("commit")
+	id, err := canonicalCommitIDForHash(db, commitHash)
+	if err != nil {
+		return nil, err
+	}
 	now := u.NowISO()
 	_, err = execBusy(db, "INSERT INTO commits (id, title, summary, evidence_summary, review_notes, branch, commit_hash, task_id, decision_id, status, test_status, review_status, files_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
 		id, title, "", "", "", "", commitHash, "", "", "committed", "auto", "auto", filesJSON, date, now)
@@ -988,9 +1181,7 @@ func StoreGitCommit(projectPath, title, commitHash, date string, files []string)
 // prefix of commitHash. Empty/NULL stored hashes never match: `” || '%'`
 // would otherwise match every row and swallow new commits into old rows.
 func findExistingCommitByHash(db *sql.DB, commitHash string) string {
-	var existingID string
-	db.QueryRow("SELECT id FROM commits WHERE commit_hash IS NOT NULL AND commit_hash != '' AND ? LIKE commit_hash || '%' LIMIT 1", commitHash).Scan(&existingID)
-	return existingID
+	return findExistingCommitByHashQ(db, commitHash)
 }
 
 // countVerifiedCommits counts commits satisfying the done-gate: linked to the
@@ -998,7 +1189,13 @@ func findExistingCommitByHash(db *sql.DB, commitHash string) string {
 // Empty-hash commits (e.g. MCP-recorded without commit_hash) must NOT count —
 // they cannot be traced to an actual git object, so letting them pass the gate
 // would mark tasks done on untraceable records (data-integrity hole).
-const verifiedCountSQL = "SELECT COUNT(*) FROM commits WHERE task_id = ? AND status IN ('committed','merged') AND review_status IN ('approved','auto') AND test_status IN ('passed','auto') AND commit_hash IS NOT NULL AND commit_hash != ''"
+const verifiedCountSQL = `SELECT COUNT(DISTINCT c.id) FROM commits c
+ JOIN commit_tasks ct ON ct.commit_id = c.id
+ WHERE ct.task_id = ?
+   AND c.status IN ('committed','merged')
+   AND c.review_status IN ('approved','auto')
+   AND c.test_status IN ('passed','auto')
+   AND c.commit_hash IS NOT NULL AND c.commit_hash != ''`
 
 func countVerifiedCommits(db *sql.DB, taskID string) int {
 	var count int
@@ -1035,6 +1232,7 @@ func UpdateCommitFor(projectPath, id string, payload map[string]any) (map[string
 	if existingID == "" {
 		existingID = id
 	}
+	taskIDValue, taskIDProvided := payload["task_id"].(string)
 	setParts := []string{}
 	args := []any{}
 	for k, v := range payload {
@@ -1047,28 +1245,62 @@ func UpdateCommitFor(projectPath, id string, payload map[string]any) (map[string
 		if col == "commit_hash" {
 			// 空串 = 清空允许：历史脏数据/修正操作会刻意把 hash 清成空，
 			// 只对「非空」字段校验格式，不影响清空语义。
-			if s, ok := v.(string); ok && s != "" && !validCommitHash(s) {
-				return nil, fmt.Errorf("invalid commit_hash %q: must be 4-64 lowercase hex (git object hash)", s)
+			if s, ok := v.(string); ok && s != "" {
+				if !validCommitHash(s) {
+					return nil, fmt.Errorf("invalid commit_hash %q: must be 4-64 lowercase hex (git object hash)", s)
+				}
+				if canonical, cerr := canonicalCommitHash(projectPath, s); cerr != nil {
+					return nil, cerr
+				} else {
+					v = canonical
+				}
 			}
 		}
 		setParts = append(setParts, col+" = ?")
 		args = append(args, v)
 	}
-	if len(setParts) == 0 {
+	if len(setParts) == 0 && !taskIDProvided {
+		_ = enrichCommitTaskLinks(db, []map[string]any{existing})
 		return existing, nil
 	}
-	setParts = append(setParts, "updated_at = ?")
-	args = append(args, u.NowISO())
-	args = append(args, existingID)
-	_, err = execBusy(db, fmt.Sprintf("UPDATE commits SET %s WHERE id = ?", strings.Join(setParts, ", ")), args...)
+	now := u.NowISO()
+	if !taskIDProvided || taskIDValue != "" || len(setParts) > 0 {
+		setParts = append(setParts, "updated_at = ?")
+		args = append(args, now)
+	}
+	err = writeTx(db, func(tx *sql.Tx) error {
+		if len(setParts) > 0 {
+			txArgs := append(append([]any{}, args...), existingID)
+			if _, err := tx.Exec(fmt.Sprintf("UPDATE commits SET %s WHERE id = ?", strings.Join(setParts, ", ")), txArgs...); err != nil {
+				return err
+			}
+		}
+		if taskIDProvided {
+			// aipm_update_commit task_id = explicit reassignment. commit_tasks
+			// is authoritative; commits.task_id is kept as a legacy mirror.
+			if _, err := tx.Exec("DELETE FROM commit_tasks WHERE commit_id=?", existingID); err != nil {
+				return err
+			}
+			if taskIDValue != "" {
+				if _, err := tx.Exec("INSERT INTO commit_tasks (commit_id, task_id, created_at) VALUES (?, ?, ?) ON CONFLICT(commit_id, task_id) DO NOTHING",
+					existingID, taskIDValue, now); err != nil {
+					return err
+				}
+			}
+			if _, err := tx.Exec("UPDATE commits SET task_id=?, updated_at=? WHERE id=?", taskIDValue, now, existingID); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	if tid, _ := payload["task_id"].(string); tid != "" {
+	if taskIDProvided && taskIDValue != "" {
 		// 2.3: binding an orphan commit to a task resolves its orphan event.
 		markEventProcessed(db, "commit_orphan", existingID)
 	}
-	return existing, nil
+	return GetCommitFor(projectPath, existingID)
 }
 
 // Backfill outcome codes for BackfillCommitTask.
@@ -1095,42 +1327,106 @@ func BackfillCommitTask(projectPath, id, taskID, title string, files []string) (
 	defer db.Close()
 	defer refreshCommitSearch(db)
 
-	var existingTask, existingTitle, existingFiles string
-	if err := db.QueryRow("SELECT COALESCE(task_id,''), COALESCE(title,''), COALESCE(files_json,'') FROM commits WHERE id = ?", id).
-		Scan(&existingTask, &existingTitle, &existingFiles); err != nil {
-		return BackfillNoop, err
-	}
-	if existingTask != "" && existingTask != taskID {
-		return BackfillNoop, ErrCommitTaskConflict
-	}
+	return backfillCommitTask(projectPath, db, id, taskID, title, files, false)
+}
 
-	setParts := []string{}
-	args := []any{}
-	if existingTask == "" && taskID != "" {
-		setParts = append(setParts, "task_id = ?")
-		args = append(args, taskID)
-	}
-	if existingTitle == "" && title != "" {
-		setParts = append(setParts, "title = ?")
-		args = append(args, title)
-	}
-	if (existingFiles == "" || existingFiles == "[]" || existingFiles == "null") && len(files) > 0 {
-		setParts = append(setParts, "files_json = ?")
-		args = append(args, u.JsonStr(files))
-	}
-	if len(setParts) == 0 {
-		return BackfillNoop, nil
-	}
-	setParts = append(setParts, "updated_at = ?")
-	args = append(args, u.NowISO(), id)
-	if _, err := execBusy(db, fmt.Sprintf("UPDATE commits SET %s WHERE id = ?", strings.Join(setParts, ", ")), args...); err != nil {
+// AttachCommitTask adds taskID to commit_tasks even when the commit already
+// has another task relation. Explicit record_commit/record_commits calls use
+// this (multi-task references are a legitimate many-to-many association).
+func AttachCommitTask(projectPath, id, taskID, title string, files []string) (int, error) {
+	db, err := pmdb.OpenProject(projectPath)
+	if err != nil {
 		return BackfillNoop, err
 	}
-	if existingTask == "" && taskID != "" {
-		markEventProcessed(db, "commit_orphan", id)
-		return BackfillBound, nil
+	defer db.Close()
+	defer refreshCommitSearch(db)
+	return backfillCommitTask(projectPath, db, id, taskID, title, files, true)
+}
+
+func backfillCommitTask(projectPath string, db *sql.DB, id, taskID, title string, files []string, allowAdd bool) (int, error) {
+	outcome := BackfillNoop
+	err := writeTx(db, func(tx *sql.Tx) error {
+		var existingTitle, existingFiles, legacyTask string
+		if err := tx.QueryRow("SELECT COALESCE(title,''), COALESCE(files_json,''), COALESCE(task_id,'') FROM commits WHERE id = ?", id).
+			Scan(&existingTitle, &existingFiles, &legacyTask); err != nil {
+			return err
+		}
+		rows, err := tx.Query("SELECT task_id FROM commit_tasks WHERE commit_id=? ORDER BY created_at, task_id", id)
+		if err != nil {
+			return err
+		}
+		var relations []string
+		for rows.Next() {
+			var tid string
+			if err := rows.Scan(&tid); err != nil {
+				rows.Close()
+				return err
+			}
+			relations = append(relations, tid)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		rows.Close()
+		hasTask := false
+		hasOther := false
+		for _, tid := range relations {
+			if tid == taskID {
+				hasTask = true
+			} else if tid != "" {
+				hasOther = true
+			}
+		}
+		if len(relations) == 0 && legacyTask != "" && legacyTask != taskID {
+			hasOther = true
+		}
+		if hasOther && !hasTask && !allowAdd {
+			return ErrCommitTaskConflict
+		}
+
+		setParts := []string{}
+		args := []any{}
+		if !hasTask && taskID != "" {
+			if _, err := linkCommitTaskTx(tx, id, taskID, u.NowISO()); err != nil {
+				return err
+			}
+			outcome = BackfillBound
+		}
+		if existingTitle == "" && title != "" {
+			setParts = append(setParts, "title = ?")
+			args = append(args, title)
+		}
+		if (existingFiles == "" || existingFiles == "[]" || existingFiles == "null") && len(files) > 0 {
+			setParts = append(setParts, "files_json = ?")
+			args = append(args, u.JsonStr(files))
+		}
+		if legacyTask == "" && taskID != "" && !hasTask {
+			setParts = append(setParts, "task_id = ?")
+			args = append(args, taskID)
+		}
+		if len(setParts) > 0 {
+			setParts = append(setParts, "updated_at = ?")
+			args = append(args, u.NowISO(), id)
+			if _, err := tx.Exec("UPDATE commits SET "+strings.Join(setParts, ", ")+" WHERE id = ?", args...); err != nil {
+				return err
+			}
+			if outcome == BackfillNoop {
+				outcome = BackfillSynced
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		if errors.Is(err, ErrCommitTaskConflict) {
+			return BackfillNoop, ErrCommitTaskConflict
+		}
+		return BackfillNoop, err
 	}
-	return BackfillSynced, nil
+	if outcome == BackfillBound {
+		markEventProcessed(db, "commit_orphan", id)
+	}
+	return outcome, nil
 }
 
 // ============================================================
@@ -3970,13 +4266,14 @@ func ListTaskFileAssoc(status string) map[string][]string {
 		return map[string][]string{}
 	}
 	defer db.Close()
-	q := `SELECT c.task_id, g.evidence_json
+	q := `SELECT COALESCE(ct.task_id, c.task_id, ''), g.evidence_json
 	      FROM graph_edges g
 	      JOIN commits c ON c.id = g.target_id
-	      WHERE g.edge_type = 'file_touch' AND c.task_id != ''`
+	      LEFT JOIN commit_tasks ct ON ct.commit_id = c.id
+	      WHERE g.edge_type = 'file_touch' AND COALESCE(ct.task_id, c.task_id, '') != ''`
 	var args []any
 	if status != "" {
-		q += ` AND c.task_id IN (SELECT id FROM tasks WHERE status = ?)`
+		q += ` AND COALESCE(ct.task_id, c.task_id) IN (SELECT id FROM tasks WHERE status = ?)`
 		args = append(args, status)
 	}
 	rows, err := db.Query(q, args...)

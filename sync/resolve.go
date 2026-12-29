@@ -296,7 +296,7 @@ func ResolveConflictSelect(db *sql.DB, conflictID string, choices map[string]str
 	if err != nil {
 		return err
 	}
-	mergedJSON, conflicts, err := field3Merge(baseMap, localMap, remoteMap, cols)
+	mergedJSON, conflicts, err := field3MergeTable(c.Table, baseMap, localMap, remoteMap, cols)
 	if err != nil {
 		return err
 	}

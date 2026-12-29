@@ -886,6 +886,130 @@ func TestRealPullLatencyWithForegroundWrites(t *testing.T) {
 	assertCount(t, dbB, "SELECT COUNT(*) FROM discussion_log WHERE source='fixture'", rounds*fgWrites)
 }
 
+// TestRealServerCommitsSyncE2E is the M3 acceptance test: a canonical commit
+// and its commit_tasks relation created on A are bound by B, reviewed on B,
+// and propagated back to A through the real server.
+func TestRealServerCommitsSyncE2E(t *testing.T) {
+	if os.Getenv("AIPMC_REAL_E2E") != "1" {
+		t.Skip("set AIPMC_REAL_E2E=1 to run the real aipmc-server E2E")
+	}
+	if testing.Short() {
+		t.Skip("real E2E skipped in -short mode")
+	}
+	baseURL, _ := startRealServer(t)
+	const (
+		token     = "e2e-token-20261228"
+		projectID = "prj_commits"
+	)
+	ctx := context.Background()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	client := NewClient(baseURL, token)
+	workerOpts := func(db *sql.DB) WorkerOptions {
+		return WorkerOptions{DB: db, ProjectID: projectID, Client: client, Pause: 2 * time.Millisecond}
+	}
+
+	rootA := filepath.Join(home, "projA")
+	t.Setenv("PMAI_HOME", filepath.Join(rootA, ".pmai"))
+	if _, err := pmdb.Bootstrap(); err != nil {
+		t.Fatal(err)
+	}
+	dbPathA, err := pmdb.FindPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dbA, err := pmdb.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tid := range []string{"task-1", "task-2"} {
+		execT(t, dbA, `INSERT INTO tasks (id, title, status, priority, phase, acceptance_json, related_docs_json, related_decisions_json, last_note, updated_at, created_at)
+ VALUES (?, ?, 'in_progress', 'P1', 'p', '[]', '[]', '[]', '', '2026-01-01', '2026-01-01')`, tid, tid)
+	}
+	if _, err := EnableSync(ctx, EnableOptions{
+		DB: dbA, DBPath: dbPathA, ProjectRoot: rootA,
+		ServerURL: baseURL, Token: token,
+		ProjectID: projectID, DeviceID: "dev_a", ProjectName: "Commits",
+	}); err != nil {
+		t.Fatalf("EnableSync: %v", err)
+	}
+	_ = dbA.Close()
+
+	rootB := filepath.Join(home, "projB")
+	t.Setenv("PMAI_HOME", filepath.Join(rootB, ".pmai"))
+	if _, err := Bind(ctx, BindOptions{
+		ProjectRoot: rootB, DBPath: filepath.Join(rootB, ".pmai", "data", "pmai.db"),
+		ServerURL: baseURL, Token: token, ProjectID: projectID, DeviceID: "dev_b",
+	}); err != nil {
+		t.Fatalf("Bind: %v", err)
+	}
+
+	// A records a commit + task relation through the normal store path.
+	hash := strings.Repeat("d", 40)
+	commit, err := store.CreateCommit(rootA, "commit from A", "", "", "", "main", hash,
+		"task-1", "", "committed", "not_run", "pending", []string{"a.go"})
+	if err != nil {
+		t.Fatalf("CreateCommit A: %v", err)
+	}
+	cid := commit["id"].(string)
+	dbA, err = pmdb.OpenProject(rootA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := pmdb.CommitRecordKey(dbA, hash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := pmdb.CanonicalCommitID(key); cid != want {
+		t.Fatalf("commit id = %s, want %s", cid, want)
+	}
+	if st, err := SyncOnce(ctx, workerOpts(dbA)); err != nil || st.Accepted != 2 {
+		t.Fatalf("A commit push: %+v %v", st, err)
+	}
+
+	dbB, err := pmdb.OpenProject(rootB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st, err := SyncOnce(ctx, workerOpts(dbB)); err != nil || st.Applied != 2 {
+		t.Fatalf("B commit pull: %+v %v", st, err)
+	}
+	assertRow(t, dbB, "SELECT title FROM commits WHERE id='"+cid+"'", "commit from A")
+	assertCount(t, dbB, "SELECT COUNT(*) FROM commit_tasks WHERE commit_id='"+cid+"'", 1)
+
+	// A approves/passes, B rejects/fails and attaches a second task. B pushes
+	// first; A's push conflicts and strictest-wins auto-merges review/test
+	// before retrying, so no manual conflict resolution is required.
+	if _, err := store.UpdateCommitFor(rootA, cid, map[string]any{
+		"review_status": "approved", "test_status": "passed",
+	}); err != nil {
+		t.Fatalf("UpdateCommitFor A: %v", err)
+	}
+	if _, err := store.UpdateCommitFor(rootB, cid, map[string]any{
+		"review_status": "rejected", "test_status": "failed",
+	}); err != nil {
+		t.Fatalf("UpdateCommitFor B: %v", err)
+	}
+	if _, err := store.AttachCommitTask(rootB, cid, "task-2", "", nil); err != nil {
+		t.Fatalf("AttachCommitTask B: %v", err)
+	}
+	if st, err := SyncOnce(ctx, workerOpts(dbB)); err != nil || st.Accepted != 2 {
+		t.Fatalf("B review push: %+v %v", st, err)
+	}
+	if st, err := SyncOnce(ctx, workerOpts(dbA)); err != nil || st.Merged != 1 || st.Accepted != 1 {
+		t.Fatalf("A strict merge push: %+v %v", st, err)
+	}
+	assertRow(t, dbA, "SELECT review_status FROM commits WHERE id='"+cid+"'", "approved")
+	assertRow(t, dbA, "SELECT test_status FROM commits WHERE id='"+cid+"'", "passed")
+	assertCount(t, dbA, "SELECT COUNT(*) FROM commit_tasks WHERE commit_id='"+cid+"'", 2)
+	// B pulls A's merged result and converges on the strictest statuses.
+	if st, err := SyncOnce(ctx, workerOpts(dbB)); err != nil || st.Applied != 1 {
+		t.Fatalf("B strict merge pull: %+v %v", st, err)
+	}
+	assertRow(t, dbB, "SELECT review_status FROM commits WHERE id='"+cid+"'", "approved")
+	assertRow(t, dbB, "SELECT test_status FROM commits WHERE id='"+cid+"'", "passed")
+}
+
 func waitForHealth(t *testing.T, baseURL string) {
 	t.Helper()
 	hc := &http.Client{Timeout: 500 * time.Millisecond}

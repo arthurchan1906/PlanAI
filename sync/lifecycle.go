@@ -31,13 +31,17 @@ type EnableOptions struct {
 
 // EnableResult summarizes what EnableSync did.
 type EnableResult struct {
-	Counts        map[string]int `json:"counts,omitempty"`
-	SnapshotID    string         `json:"snapshot_id,omitempty"`
-	SnapshotSHA   string         `json:"snapshot_sha256,omitempty"`
-	BaselineSeq   int64          `json:"baseline_seq"`
-	BaselineEpoch int64          `json:"baseline_epoch"`
-	AlreadyReady  bool           `json:"already_ready,omitempty"`
-	LinksDeduped  int            `json:"links_deduped,omitempty"`
+	Counts             map[string]int `json:"counts,omitempty"`
+	SnapshotID         string         `json:"snapshot_id,omitempty"`
+	SnapshotSHA        string         `json:"snapshot_sha256,omitempty"`
+	BaselineSeq        int64          `json:"baseline_seq"`
+	BaselineEpoch      int64          `json:"baseline_epoch"`
+	AlreadyReady       bool           `json:"already_ready,omitempty"`
+	LinksDeduped       int            `json:"links_deduped,omitempty"`
+	CommitsRenamed     int            `json:"commits_renamed,omitempty"`
+	CommitsMerged      int            `json:"commits_merged,omitempty"`
+	CommitTasksCreated int            `json:"commit_tasks_created,omitempty"`
+	CommitsUnresolved  int            `json:"commits_unresolved,omitempty"`
 }
 
 // EnableSync performs the single-master bootstrap for this device:
@@ -66,9 +70,20 @@ func EnableSync(ctx context.Context, opts EnableOptions) (EnableResult, error) {
 	if local.Outbox > 0 {
 		return res, fmt.Errorf("local outbox is not empty (%d pending ops); push pending changes before enabling sync", local.Outbox)
 	}
-	// Canonicalize links.id before uploading the baseline (idempotent; capture
-	// is suppressed for the rewrite). Covers v10 databases that were migrated
-	// before the canonical-id change and won't re-run EnsureSchema.
+	// Canonicalize commit ids first (the rewrite changes commit ids referenced
+	// by links), then canonicalize links.id. Both are idempotent and suppress
+	// capture for the rewrite.
+	cstats, err := pmdb.MigrateCommitCanonicalIDs(opts.DB, opts.ProjectRoot)
+	if err != nil {
+		return res, fmt.Errorf("migrate canonical commit ids: %w", err)
+	}
+	res.CommitsRenamed = cstats.Renamed
+	res.CommitsMerged = cstats.Merged
+	res.CommitTasksCreated = cstats.Tasks
+	res.CommitsUnresolved = cstats.Unresolved
+	if cstats.Unresolved > 0 {
+		u.LogShared("SYNC", "commit canonical migration left %d rows with unresolved hashes (local-only, not synced)", cstats.Unresolved)
+	}
 	deduped, err := pmdb.MigrateLinkCanonicalIDs(opts.DB)
 	if err != nil {
 		return res, fmt.Errorf("migrate canonical link ids: %w", err)
@@ -311,9 +326,12 @@ func Bind(ctx context.Context, opts BindOptions) (BindResult, error) {
 		bdb.Close()
 		return res, err
 	}
-	if baseVersion != SchemaVersion {
+	// Older M2 baselines (v10/v12) are upgraded in place after install by
+	// EnsureSchema + InitLocal below. Reject only schemas older than M2a or
+	// newer than this binary.
+	if baseVersion < 10 || baseVersion > SchemaVersion {
 		bdb.Close()
-		return res, fmt.Errorf("baseline schema v%d does not match expected v%d", baseVersion, SchemaVersion)
+		return res, fmt.Errorf("baseline schema v%d is not supported by this binary (supported v10–v%d)", baseVersion, SchemaVersion)
 	}
 	var baseCursor int64
 	if err := bdb.QueryRow("SELECT cursor FROM _aipmc_sync_state WHERE id=1").Scan(&baseCursor); err != nil {
@@ -454,6 +472,28 @@ func Bind(ctx context.Context, opts BindOptions) (BindResult, error) {
 	}
 
 	if err := pmdb.SetProjectID(opts.ProjectRoot, opts.ProjectID); err != nil {
+		return res, err
+	}
+	// The installed baseline may be an older schema and its local revisions
+	// may predate newly registered tables (commits/commit_tasks). Upgrade and
+	// rebuild local revisions from the final rows at the server baseline seq.
+	updb, err := pmdb.OpenProject(opts.ProjectRoot)
+	if err != nil {
+		return res, err
+	}
+	if _, err := pmdb.MigrateCommitCanonicalIDs(updb, opts.ProjectRoot); err != nil {
+		updb.Close()
+		return res, fmt.Errorf("bind migrate commit ids: %w", err)
+	}
+	if _, err := pmdb.MigrateLinkCanonicalIDs(updb); err != nil {
+		updb.Close()
+		return res, fmt.Errorf("bind migrate link ids: %w", err)
+	}
+	if err := InitLocal(updb, st.BaselineSeq); err != nil {
+		updb.Close()
+		return res, fmt.Errorf("bind init local revisions: %w", err)
+	}
+	if err := updb.Close(); err != nil {
 		return res, err
 	}
 	cfg, err := LoadConfig(opts.ProjectRoot)

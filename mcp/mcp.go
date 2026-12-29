@@ -1447,8 +1447,14 @@ func (s *mcpServer) handleRecordCommit(args map[string]interface{}) mcpToolResul
 			// Bidirectional prefix match: the hook stores full 40-char hashes
 			// while agents may pass a short hash — exact match would miss and
 			// create a duplicate row. Empty stored hashes never match.
-			db.QueryRow("SELECT id, COALESCE(task_id,'') FROM commits WHERE commit_hash IS NOT NULL AND commit_hash != '' AND (? LIKE commit_hash || '%' OR commit_hash LIKE ? || '%') LIMIT 1",
-				commitHash, commitHash).Scan(&existingID, &existingTask)
+			db.QueryRow("SELECT id FROM commits WHERE commit_hash IS NOT NULL AND commit_hash != '' AND (? LIKE commit_hash || '%' OR commit_hash LIKE ? || '%') LIMIT 1",
+				commitHash, commitHash).Scan(&existingID)
+			if existingID != "" {
+				_ = db.QueryRow("SELECT task_id FROM commit_tasks WHERE commit_id=? ORDER BY created_at, task_id LIMIT 1", existingID).Scan(&existingTask)
+				if existingTask == "" {
+					_ = db.QueryRow("SELECT COALESCE(task_id,'') FROM commits WHERE id=?", existingID).Scan(&existingTask)
+				}
+			}
 			db.Close()
 			if existingID != "" {
 				return s.recordCommitDedup(projectPath, existingID, existingTask, taskID, title, files)
@@ -1553,6 +1559,13 @@ func hasFixKeyword(s string) bool {
 // linked through record_commit).
 func (s *mcpServer) recordCommitDedup(projectPath, existingID, existingTask, taskID, title string, files []string) mcpToolResult {
 	if taskID == "" {
+		if existingTask != "" {
+			return mcpToolResult{
+				Content: []mcpContent{{Type: "text", Text: fmt.Sprintf(
+					"Commit 已存在 (commit_hash 去重): %s [%s]，已关联 task %s。", existingID, title, existingTask)}},
+				RelatedContext: map[string]interface{}{"dedup": true, "existing_id": existingID, "task_id": existingTask},
+			}
+		}
 		return mcpToolResult{
 			Content: []mcpContent{{Type: "text", Text: fmt.Sprintf(
 				"Commit 已存在 (commit_hash 去重): %s [%s]。该 commit 未关联 task（hook 记录）。请用 aipm_update_commit(commit_id=\"%s\", task_id=\"<task_id>\") 绑定，或用 aipm_search_context 查找匹配 task。",
@@ -1560,16 +1573,8 @@ func (s *mcpServer) recordCommitDedup(projectPath, existingID, existingTask, tas
 			RelatedContext: map[string]interface{}{"dedup": true, "existing_id": existingID, "orphan": true},
 		}
 	}
-	if existingTask != "" && existingTask != taskID {
-		return mcpToolResult{
-			Content: []mcpContent{{Type: "text", Text: fmt.Sprintf(
-				"Commit 已存在且已绑定 task %s，与传入 %s 冲突。如需重绑请用 aipm_update_commit(commit_id=\"%s\", task_id=\"<正确task_id>\")。",
-				existingTask, taskID, existingID)}},
-			IsError: true,
-		}
-	}
 
-	outcome, err := store.BackfillCommitTask(projectPath, existingID, taskID, title, files)
+	outcome, err := store.AttachCommitTask(projectPath, existingID, taskID, title, files)
 	if err != nil {
 		return mcpToolResult{Content: []mcpContent{{Type: "text", Text: fmt.Sprintf("回填 task 绑定失败: %v", err)}}, IsError: true}
 	}
@@ -1577,7 +1582,7 @@ func (s *mcpServer) recordCommitDedup(projectPath, existingID, existingTask, tas
 	case store.BackfillBound:
 		return mcpToolResult{
 			Content: []mcpContent{{Type: "text", Text: fmt.Sprintf(
-				"✅ Commit 已存在，已回填 task 绑定: %s → %s（hook 记录的孤儿 commit 已关联）", existingID, taskID)}},
+				"✅ Commit 已存在，已关联 task: %s → %s（含多 task 关系）", existingID, taskID)}},
 			RelatedContext: map[string]interface{}{"dedup": true, "existing_id": existingID, "task_id": taskID, "backfilled": true},
 		}
 	default: // BackfillNoop / BackfillSynced

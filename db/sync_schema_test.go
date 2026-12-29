@@ -123,8 +123,8 @@ func TestUpgradeV9ToV10CreatesSyncSchema(t *testing.T) {
 		}
 	}
 	var n int
-	if err := d.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND name LIKE 'sync_%'").Scan(&n); err != nil || n != 9 {
-		t.Fatalf("sync triggers = %d %v, want 9 (discussion_log 2 + links 3 + tasks 3 + task_notes 1)", n, err)
+	if err := d.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND name LIKE 'sync_%'").Scan(&n); err != nil || n != 15 {
+		t.Fatalf("sync triggers = %d %v, want 15 (discussion_log 2 + links 3 + tasks 3 + task_notes 1 + commits 3 + commit_tasks 3)", n, err)
 	}
 }
 
@@ -216,5 +216,45 @@ func TestMigrateSyncSeedsExistingTasksAtBaseline(t *testing.T) {
 	}
 	if version != 1 || !base.Valid || !strings.Contains(base.String, `"title":"Task 1"`) {
 		t.Fatalf("tasks revision = v%d %v", version, base)
+	}
+}
+
+// TestCommitSyncTriggers covers M3: only normalized full-SHA commits enter
+// sync, commit_tasks captures the many-to-many task relation, and legacy
+// empty/short hashes stay local-only.
+func TestCommitSyncTriggers(t *testing.T) {
+	d := openDBT(t)
+	if err := EnsureSchema(d); err != nil {
+		t.Fatal(err)
+	}
+	mustExecT(t, d, `UPDATE _aipmc_sync_state SET enabled=1 WHERE id=1`)
+	hash := strings.Repeat("a", 40)
+	key, err := CommitRecordKey(d, hash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cid := CanonicalCommitID(key)
+	mustExecT(t, d, `INSERT INTO commits (id, title, summary, evidence_summary, review_notes, branch, commit_hash, task_id, decision_id, status, test_status, review_status, files_json, created_at, updated_at)
+ VALUES (?,'c','','','','main',?,'task-1','','committed','auto','auto','[]','2026-01-01','2026-01-01')`, cid, hash)
+	var tableName, recordKey, payload string
+	if err := d.QueryRow("SELECT table_name, record_key, payload_json FROM _aipmc_sync_outbox WHERE table_name='commits'").Scan(&tableName, &recordKey, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if recordKey != `["`+cid+`"]` || !strings.Contains(payload, `"commit_hash":"`+hash+`"`) {
+		t.Fatalf("commit outbox = %q %q", recordKey, payload)
+	}
+	mustExecT(t, d, `INSERT INTO commit_tasks (commit_id, task_id, created_at) VALUES (?, 'task-1', '2026-01-01')`, cid)
+	if err := d.QueryRow("SELECT record_key, payload_json FROM _aipmc_sync_outbox WHERE table_name='commit_tasks'").Scan(&recordKey, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if recordKey != `["`+cid+`","task-1"]` || !strings.Contains(payload, `"task_id":"task-1"`) {
+		t.Fatalf("commit_tasks outbox = %q %q", recordKey, payload)
+	}
+	// Short/legacy hashes must not enter sync.
+	mustExecT(t, d, `INSERT INTO commits (id, title, branch, commit_hash, status, test_status, review_status, files_json, created_at, updated_at)
+ VALUES ('commit-short','short','main','abc1234','committed','auto','auto','[]','2026-01-01','2026-01-01')`)
+	var n int
+	if err := d.QueryRow("SELECT COUNT(*) FROM _aipmc_sync_outbox WHERE table_name='commits' AND record_key='[\"commit-short\"]'").Scan(&n); err != nil || n != 0 {
+		t.Fatalf("short hash captured %d rows (err=%v)", n, err)
 	}
 }

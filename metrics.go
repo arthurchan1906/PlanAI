@@ -146,16 +146,24 @@ func dispatchMetrics(args *cli.Args) {
 			Scan(&ftClaudeTotal, &ftClaudeHit, &ftCodexTotal, &ftCodexHit,
 				&bsClaudeTotal, &bsClaudeHit, &bsCodexTotal, &bsCodexHit)
 		var cTotal, cOrphan, cHashOk, cHashDupRows, cMultiTaskGroups int
-		// hash_uniqueness 语义：只把「采集 bug 重复」标红——同 task 重复行 / 含空 task 的重复组行。
-		// 多 task 同 hash（同一物理 commit 被多个 task 引用，relates_to 多对多）是合法语义，单独计数不告警。
-		const dupRowsSQL = "SELECT COALESCE(SUM(1),0) FROM commits c WHERE c.commit_hash IS NOT NULL AND c.commit_hash != '' AND c.commit_hash IN (SELECT commit_hash FROM commits WHERE commit_hash IS NOT NULL AND commit_hash != '' %s GROUP BY commit_hash HAVING COUNT(*) > 1 AND (COUNT(DISTINCT task_id) = 1 OR SUM(CASE WHEN task_id IS NULL OR task_id='' THEN 1 ELSE 0 END) > 0))"
-		const multiTaskSQL = "SELECT COUNT(*) FROM (SELECT commit_hash FROM commits WHERE commit_hash IS NOT NULL AND commit_hash != '' %s GROUP BY commit_hash HAVING COUNT(*) > 1 AND COUNT(DISTINCT task_id) > 1 AND SUM(CASE WHEN task_id IS NULL OR task_id='' THEN 1 ELSE 0 END) = 0)"
+		// M3: one commits row per commit_hash, so any duplicate-hash group is a
+		// genuine hash_uniqueness violation (should be 0 after canonical
+		// migration). Multi-task references live in commit_tasks as a legitimate
+		// many-to-many relation and are counted separately without warning.
+		const dupRowsSQL = "SELECT COALESCE(SUM(1),0) FROM commits c WHERE c.commit_hash IS NOT NULL AND c.commit_hash != '' %s AND EXISTS (SELECT 1 FROM commits c2 WHERE c2.commit_hash=c.commit_hash AND c2.id<>c.id)"
+		const multiTaskSQL = "SELECT COUNT(*) FROM (SELECT c.id FROM commits c JOIN commit_tasks ct ON ct.commit_id=c.id WHERE c.commit_hash IS NOT NULL AND c.commit_hash != '' %s GROUP BY c.id HAVING COUNT(*) > 1)"
 		if since != "" && since != "all" {
-			db.QueryRow("SELECT COUNT(*), COALESCE(SUM(CASE WHEN task_id IS NULL OR task_id='' THEN 1 ELSE 0 END),0), COALESCE(SUM(CASE WHEN commit_hash IS NOT NULL AND commit_hash != '' THEN 1 ELSE 0 END),0) FROM commits WHERE created_at >= ?", since).Scan(&cTotal, &cOrphan, &cHashOk)
-			db.QueryRow(fmt.Sprintf(dupRowsSQL, "AND created_at >= ?"), since).Scan(&cHashDupRows)
-			db.QueryRow(fmt.Sprintf(multiTaskSQL, "AND created_at >= ?"), since).Scan(&cMultiTaskGroups)
+			db.QueryRow(`SELECT COUNT(*),
+ COALESCE(SUM(CASE WHEN NOT EXISTS (SELECT 1 FROM commit_tasks ct WHERE ct.commit_id=commits.id) THEN 1 ELSE 0 END),0),
+ COALESCE(SUM(CASE WHEN commit_hash IS NOT NULL AND commit_hash != '' THEN 1 ELSE 0 END),0)
+ FROM commits WHERE created_at >= ?`, since).Scan(&cTotal, &cOrphan, &cHashOk)
+			db.QueryRow(fmt.Sprintf(dupRowsSQL, "AND c.created_at >= ?"), since).Scan(&cHashDupRows)
+			db.QueryRow(fmt.Sprintf(multiTaskSQL, "AND c.created_at >= ?"), since).Scan(&cMultiTaskGroups)
 		} else {
-			db.QueryRow("SELECT COUNT(*), COALESCE(SUM(CASE WHEN task_id IS NULL OR task_id='' THEN 1 ELSE 0 END),0), COALESCE(SUM(CASE WHEN commit_hash IS NOT NULL AND commit_hash != '' THEN 1 ELSE 0 END),0) FROM commits").Scan(&cTotal, &cOrphan, &cHashOk)
+			db.QueryRow(`SELECT COUNT(*),
+ COALESCE(SUM(CASE WHEN NOT EXISTS (SELECT 1 FROM commit_tasks ct WHERE ct.commit_id=commits.id) THEN 1 ELSE 0 END),0),
+ COALESCE(SUM(CASE WHEN commit_hash IS NOT NULL AND commit_hash != '' THEN 1 ELSE 0 END),0)
+ FROM commits`).Scan(&cTotal, &cOrphan, &cHashOk)
 			db.QueryRow(fmt.Sprintf(dupRowsSQL, "")).Scan(&cHashDupRows)
 			db.QueryRow(fmt.Sprintf(multiTaskSQL, "")).Scan(&cMultiTaskGroups)
 		}

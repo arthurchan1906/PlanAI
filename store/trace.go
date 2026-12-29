@@ -133,7 +133,7 @@ func TraceContext(fromType, fromID, direction string, minWeight float64, limit i
 }
 
 // resolveFKEdges returns virtual edges for FK relationships not stored in graph_edges.
-// These include: commit->task (commits.task_id), task->plan (tasks.plan_id),
+// These include: commit->task (commit_tasks), task->plan (tasks.plan_id),
 // and plan->roadmap (plans.roadmap_id).
 //
 // TODO: Add FK edges for bug->commit (bugs.commit_id) and decision FK chains.
@@ -143,15 +143,33 @@ func resolveFKEdges(db *sql.DB, fromType, fromID, direction string) []TraceEdge 
 	if direction == "out" || direction == "both" {
 		switch fromType {
 		case "commit":
-			var taskID string
-			db.QueryRow("SELECT task_id FROM commits WHERE id = ?", fromID).Scan(&taskID)
-			if taskID != "" {
-				edges = append(edges, TraceEdge{
-					SourceType: "commit", SourceID: fromID,
-					EdgeType:   "has_task",
-					TargetType: "task", TargetID: taskID,
-					Weight: 1.0, Direction: "out",
-				})
+			rows, err := db.Query("SELECT task_id FROM commit_tasks WHERE commit_id = ? ORDER BY created_at, task_id", fromID)
+			if err == nil {
+				for rows.Next() {
+					var taskID string
+					if rows.Scan(&taskID) == nil && taskID != "" {
+						edges = append(edges, TraceEdge{
+							SourceType: "commit", SourceID: fromID,
+							EdgeType:   "has_task",
+							TargetType: "task", TargetID: taskID,
+							Weight: 1.0, Direction: "out",
+						})
+					}
+				}
+				rows.Close()
+			}
+			if len(edges) == 0 {
+				// Legacy fallback for direct-SQL tests / pre-v13 rows.
+				var taskID string
+				db.QueryRow("SELECT COALESCE(task_id,'') FROM commits WHERE id = ?", fromID).Scan(&taskID)
+				if taskID != "" {
+					edges = append(edges, TraceEdge{
+						SourceType: "commit", SourceID: fromID,
+						EdgeType:   "has_task",
+						TargetType: "task", TargetID: taskID,
+						Weight: 1.0, Direction: "out",
+					})
+				}
 			}
 		case "task":
 			var planID string
@@ -181,7 +199,8 @@ func resolveFKEdges(db *sql.DB, fromType, fromID, direction string) []TraceEdge 
 	if direction == "in" || direction == "both" {
 		switch fromType {
 		case "task":
-			rows, err := db.Query("SELECT id FROM commits WHERE task_id = ?", fromID)
+			rows, err := db.Query(`SELECT commit_id FROM commit_tasks WHERE task_id = ?
+ UNION SELECT c.id FROM commits c WHERE c.task_id = ? AND NOT EXISTS (SELECT 1 FROM commit_tasks ct WHERE ct.commit_id=c.id)`, fromID, fromID)
 			if err == nil {
 				defer rows.Close()
 				for rows.Next() {
@@ -278,8 +297,12 @@ func traceFileContext(db *sql.DB, relPath, since string, limit int) ([]FileCommi
 	}
 	rows, err := db.Query(`
 		SELECT commits.id, commits.commit_hash, commits.title, commits.status, commits.review_status, commits.test_status, commits.created_at,
-		       COALESCE(commits.task_id,''), COALESCE(t.title,''), COALESCE(t.status,'')
-		FROM commits LEFT JOIN tasks t ON commits.task_id = t.id
+		       COALESCE((SELECT ct.task_id FROM commit_tasks ct WHERE ct.commit_id=commits.id ORDER BY ct.created_at, ct.task_id LIMIT 1), commits.task_id, ''),
+		       COALESCE(t.title,''), COALESCE(t.status,'')
+		FROM commits
+		LEFT JOIN tasks t ON t.id = COALESCE(
+			(SELECT ct.task_id FROM commit_tasks ct WHERE ct.commit_id=commits.id ORDER BY ct.created_at, ct.task_id LIMIT 1),
+			commits.task_id)
 		WHERE json_valid(commits.files_json)
 		  AND `+commitFileMatches+`
 		  AND commits.created_at >= ?

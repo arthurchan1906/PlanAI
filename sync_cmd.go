@@ -93,7 +93,7 @@ func syncCommand(args []string) int {
 			return 1
 		}
 		fmt.Println("Sync preview (this device becomes the single baseline source):")
-		for _, t := range []string{"tasks", "discussion_log", "commits", "links"} {
+		for _, t := range []string{"tasks", "task_notes", "discussion_log", "commits", "commit_tasks", "links"} {
 			fmt.Printf("  %-15s %d\n", t, counts[t])
 		}
 		fmt.Printf("  %-15s %d\n", "all business rows", total)

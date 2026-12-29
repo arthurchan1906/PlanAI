@@ -40,10 +40,10 @@ func l2NestedStats(db *sql.DB) (nested, mdBlock int, err error) {
 // eventStats 是 D2/F1/B6 共享的事件统计。
 type eventStats struct {
 	total, unique int // B6 event_dup_rate 用
-	free, action   int // F1 三口径：免处理 / 可行动
-	actionProc     int // D2 分子：已处理可行动
-	actionRate     float64
-	actionDist     []string // 按类型处理分布（"type processed/total"）
+	free, action  int // F1 三口径：免处理 / 可行动
+	actionProc    int // D2 分子：已处理可行动
+	actionRate    float64
+	actionDist    []string // 按类型处理分布（"type processed/total"）
 }
 
 // collectEventStats 按 D2 可行动口径（8/27 统一）聚合 events：
@@ -141,20 +141,27 @@ func eventStillActionable(db *sql.DB, typ, entityType, entityID, createdAt strin
 		if entityType != "commit" {
 			return false
 		}
-		var taskID sql.NullString
-		// commit 已被删除 → 视为已解决；task_id 为空或指向已不存在的任务
-		// → 仍是孤儿，可行动。
-		if err := db.QueryRow("SELECT task_id FROM commits WHERE id = ?", entityID).Scan(&taskID); err != nil {
+		// commit 已被删除 → 视为已解决。M3：以 commit_tasks 为权威关系，
+		// 至少关联到一个仍存在的 task 才算已解决；没有关系或关系指向已删
+		// 任务时仍是孤儿（可行动）。
+		var exists int
+		if err := db.QueryRow("SELECT 1 FROM commits WHERE id = ?", entityID).Scan(&exists); err != nil {
 			return false
 		}
-		if taskID.String == "" {
-			return true
+		var linked int
+		if err := db.QueryRow(`SELECT 1 FROM commit_tasks ct
+ JOIN tasks t ON t.id = ct.task_id
+ WHERE ct.commit_id = ? LIMIT 1`, entityID).Scan(&linked); err == nil {
+			return false
 		}
-		var exists int
-		if err := db.QueryRow("SELECT 1 FROM tasks WHERE id = ?", taskID.String).Scan(&exists); err != nil {
-			return true
+		// Legacy fallback (pre-v13 row not yet migrated / minimal test DB).
+		var taskID sql.NullString
+		if err := db.QueryRow("SELECT task_id FROM commits WHERE id = ?", entityID).Scan(&taskID); err == nil && taskID.String != "" {
+			if err := db.QueryRow("SELECT 1 FROM tasks WHERE id = ?", taskID.String).Scan(&exists); err == nil {
+				return false
+			}
 		}
-		return false
+		return true
 	case "mcp_error", "hotspot_untracked":
 		t, err := time.ParseInLocation("2006-01-02T15:04:05", createdAt, time.Local)
 		if err != nil {

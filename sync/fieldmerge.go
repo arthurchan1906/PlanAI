@@ -22,10 +22,35 @@ import (
 // It returns the merged full-row JSON object (all columns) and the sorted list
 // of conflicting columns (empty when the merge is automatic).
 func field3Merge(base, local, remote map[string]any, cols []string) (string, []string, error) {
+	return field3MergeTable("", base, local, remote, cols)
+}
+
+func field3MergeTable(table string, base, local, remote map[string]any, cols []string) (string, []string, error) {
 	merged := make(map[string]any, len(cols))
 	var conflicts []string
 	for _, c := range cols {
 		b, l, r := base[c], local[c], remote[c]
+		// M3 commits merge: review/test statuses use "strictest wins" so a
+		// done-gate decision is deterministic and never downgraded by an older
+		// record. task_id is legacy display-only metadata now that commit_tasks
+		// is the authoritative relation; differing values must not block sync.
+		if table == "commits" {
+			switch c {
+			case "review_status":
+				merged[c] = strictestReviewStatus(l, r)
+				continue
+			case "test_status":
+				merged[c] = strictestTestStatus(l, r)
+				continue
+			case "task_id":
+				if asString(l) == "" {
+					merged[c] = r
+				} else {
+					merged[c] = l
+				}
+				continue
+			}
+		}
 		switch {
 		case reflect.DeepEqual(l, r):
 			merged[c] = l
@@ -53,11 +78,29 @@ func field3Merge(base, local, remote map[string]any, cols []string) (string, []s
 // validateMergedRow re-checks lightweight business constraints on an
 // automatically merged row (Claude 17:05 #5). Violations are reported as
 // field conflicts so the user resolves them explicitly instead of silently
-// accepting bad data. Note: the done-gate cannot be re-run during merge
-// because commits are not synced in M2; a merged status=done always comes from
-// one side's own explicit edit.
+// accepting bad data. Note: the done-gate is not re-run during merge (commit
+// links/review state can arrive in a different change); a merged status=done
+// still comes from one side's explicit edit.
 func validateMergedRow(table string, merged map[string]any) []string {
 	var bad []string
+	if table == "commits" {
+		if strings.TrimSpace(asString(merged["id"])) == "" {
+			bad = append(bad, "id")
+		}
+		h := asString(merged["commit_hash"])
+		if len(h) != 40 && len(h) != 64 {
+			bad = append(bad, "commit_hash")
+		} else {
+			for i := 0; i < len(h); i++ {
+				if !((h[i] >= '0' && h[i] <= '9') || (h[i] >= 'a' && h[i] <= 'f')) {
+					bad = append(bad, "commit_hash")
+					break
+				}
+			}
+		}
+		sort.Strings(bad)
+		return bad
+	}
 	if table != "tasks" {
 		return nil
 	}
@@ -74,6 +117,56 @@ func validateMergedRow(table string, merged map[string]any) []string {
 	}
 	sort.Strings(bad)
 	return bad
+}
+
+func strictestReviewStatus(a, b any) any {
+	if commitReviewRank(asString(b)) > commitReviewRank(asString(a)) {
+		return b
+	}
+	return a
+}
+
+func strictestTestStatus(a, b any) any {
+	if commitTestRank(asString(b)) > commitTestRank(asString(a)) {
+		return b
+	}
+	return a
+}
+
+func commitReviewRank(s string) int {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "approved":
+		return 4
+	case "auto":
+		return 3
+	case "pending":
+		return 2
+	case "rejected":
+		return 1
+	default:
+		return 0
+	}
+}
+
+func commitTestRank(s string) int {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "passed":
+		return 3
+	case "auto":
+		return 2
+	case "failed":
+		return 1
+	default:
+		return 0
+	}
+}
+
+func jsonPayloadsEqual(a, b string) bool {
+	var av, bv any
+	if json.Unmarshal([]byte(a), &av) != nil || json.Unmarshal([]byte(b), &bv) != nil {
+		return false
+	}
+	return reflect.DeepEqual(av, bv)
 }
 
 func parseJSONObject(s string) (map[string]any, error) {

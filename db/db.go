@@ -27,7 +27,7 @@ import (
 // SQLite's PRAGMA user_version. Every time the schema or migrations
 // change, bump this — connections with user_version >= this skip the
 // (expensive, write-lock-acquiring) EnsureSchema DDL entirely.
-const SCHEMA_VERSION = 12
+const SCHEMA_VERSION = 13
 
 // schemaUpToDate reports whether the database at d already has the
 // current schema version, so we can skip the DDL pass on hot paths.
@@ -194,7 +194,7 @@ func openAt(dbPath string) (*sql.DB, error) {
 		d.Close()
 		return nil, err
 	}
-	if err := EnsureSchemaIfNeeded(d); err != nil {
+	if err := ensureSchemaIfNeeded(d, ProjectRoot(dbPath)); err != nil {
 		d.Close()
 		return nil, err
 	}
@@ -314,6 +314,10 @@ func (e *SchemaTooNewError) Error() string {
 // (bug-20260826-164859-0643c5). Return a failed version check so callers can
 // retry or spool without writing under an unknown schema.
 func EnsureSchemaIfNeeded(d *sql.DB) error {
+	return ensureSchemaIfNeeded(d, "")
+}
+
+func ensureSchemaIfNeeded(d *sql.DB, repoRoot string) error {
 	v, err := schemaVersion(d)
 	if err != nil {
 		return fmt.Errorf("read database schema version: %w", err)
@@ -338,14 +342,15 @@ func EnsureSchemaIfNeeded(d *sql.DB) error {
 		// A v10 baseline restored from another device may be missing some
 		// sync tables (e.g. _aipmc_fts_queue): repair idempotently instead of
 		// trusting user_version alone.
-		return EnsureSchema(d)
+		return ensureSchema(d, repoRoot)
 	}
-	return EnsureSchema(d)
+	return ensureSchema(d, repoRoot)
 }
 
 var requiredSyncTables = []string{
 	"_aipmc_sync_state", "_aipmc_sync_revisions", "_aipmc_sync_outbox",
 	"_aipmc_sync_shadow", "_aipmc_sync_conflicts", "_aipmc_fts_queue",
+	"commit_tasks",
 }
 
 // syncSchemaNeedsRepair reports whether a v10 database that has a
@@ -356,9 +361,9 @@ func syncSchemaNeedsRepair(d *sql.DB) (bool, error) {
 	var hasDiscussion, syncCount int
 	err := d.QueryRow(`SELECT
   COALESCE(SUM(CASE WHEN name='discussion_log' THEN 1 ELSE 0 END),0),
-  COALESCE(SUM(CASE WHEN name LIKE '_aipmc_%' THEN 1 ELSE 0 END),0)
+  COALESCE(SUM(CASE WHEN name IN ('_aipmc_sync_state','_aipmc_sync_revisions','_aipmc_sync_outbox','_aipmc_sync_shadow','_aipmc_sync_conflicts','_aipmc_fts_queue','commit_tasks') THEN 1 ELSE 0 END),0)
  FROM sqlite_master WHERE type='table' AND name IN
- ('discussion_log','_aipmc_sync_state','_aipmc_sync_revisions','_aipmc_sync_outbox','_aipmc_sync_shadow','_aipmc_sync_conflicts','_aipmc_fts_queue')`).
+ ('discussion_log','_aipmc_sync_state','_aipmc_sync_revisions','_aipmc_sync_outbox','_aipmc_sync_shadow','_aipmc_sync_conflicts','_aipmc_fts_queue','commit_tasks')`).
 		Scan(&hasDiscussion, &syncCount)
 	if err != nil {
 		return false, err
@@ -421,7 +426,7 @@ func Bootstrap() (string, error) {
 	}
 	defer d.Close()
 	// Bootstrap is an explicit init command — always run full DDL.
-	if err := EnsureSchema(d); err != nil {
+	if err := ensureSchema(d, ProjectRoot(dbPath)); err != nil {
 		return "", err
 	}
 	return dbPath, nil
@@ -431,6 +436,10 @@ func Bootstrap() (string, error) {
 
 // EnsureSchema creates tables and runs migrations.
 func EnsureSchema(d *sql.DB) error {
+	return ensureSchema(d, "")
+}
+
+func ensureSchema(d *sql.DB, repoRoot string) error {
 	for _, stmt := range schemaStatements {
 		if _, err := d.Exec(stmt); err != nil {
 			return fmt.Errorf("schema: %w\nSQL: %s", err, stmt)
@@ -444,6 +453,9 @@ func EnsureSchema(d *sql.DB) error {
 	}
 	if err := migrateCommitSearch(d); err != nil {
 		return fmt.Errorf("migration commit search: %w", err)
+	}
+	if _, err := MigrateCommitCanonicalIDs(d, repoRoot); err != nil {
+		return fmt.Errorf("migration commit ids: %w", err)
 	}
 	if err := migrateSync(d); err != nil {
 		return fmt.Errorf("migration sync: %w", err)
@@ -476,6 +488,8 @@ var schemaStatements = []string{
 	`CREATE TABLE IF NOT EXISTS doc_records (path TEXT PRIMARY KEY, type TEXT NOT NULL, status TEXT NOT NULL, layer TEXT NOT NULL, source_of_truth INTEGER NOT NULL DEFAULT 0, last_reviewed TEXT NOT NULL, superseded_by TEXT)`,
 	`CREATE TABLE IF NOT EXISTS daily_notes (note_date TEXT PRIMARY KEY, completed_json TEXT NOT NULL, problems_json TEXT NOT NULL, risks_json TEXT NOT NULL, next_json TEXT NOT NULL, updated_at TEXT NOT NULL)`,
 	`CREATE TABLE IF NOT EXISTS commits (id TEXT PRIMARY KEY, title TEXT NOT NULL, summary TEXT NOT NULL DEFAULT '', evidence_summary TEXT NOT NULL DEFAULT '', review_notes TEXT NOT NULL DEFAULT '', branch TEXT NOT NULL, commit_hash TEXT NOT NULL, task_id TEXT, decision_id TEXT, status TEXT NOT NULL, test_status TEXT NOT NULL, review_status TEXT NOT NULL, files_json TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`,
+	`CREATE TABLE IF NOT EXISTS commit_tasks (commit_id TEXT NOT NULL, task_id TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT '', PRIMARY KEY(commit_id, task_id))`,
+	`CREATE INDEX IF NOT EXISTS idx_commit_tasks_task ON commit_tasks(task_id)`,
 	`CREATE TABLE IF NOT EXISTS bugs (id TEXT PRIMARY KEY, title TEXT NOT NULL, description TEXT NOT NULL, severity TEXT NOT NULL, status TEXT NOT NULL, commit_id TEXT, task_id TEXT, error TEXT NOT NULL DEFAULT '', files TEXT NOT NULL DEFAULT '', root_cause TEXT NOT NULL DEFAULT '', fix TEXT NOT NULL DEFAULT '', tags TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL, FOREIGN KEY(commit_id) REFERENCES commits(id), FOREIGN KEY(task_id) REFERENCES tasks(id))`,
 	`CREATE TABLE IF NOT EXISTS task_notes (id TEXT PRIMARY KEY, task_id TEXT NOT NULL, content TEXT NOT NULL, mode TEXT NOT NULL, created_at TEXT NOT NULL, FOREIGN KEY(task_id) REFERENCES tasks(id))`,
 	`CREATE TABLE IF NOT EXISTS events (id TEXT PRIMARY KEY, type TEXT NOT NULL, entity_type TEXT NOT NULL, entity_id TEXT NOT NULL, summary TEXT NOT NULL, created_at TEXT NOT NULL, consumed_by_agent INTEGER NOT NULL DEFAULT 0, processed_by_agent INTEGER NOT NULL DEFAULT 0)`,
@@ -753,6 +767,87 @@ BEGIN
     COALESCE((SELECT txn_id FROM _aipmc_sync_state WHERE id=1), ''),
     strftime('%Y-%m-%dT%H:%M:%SZ','now'));
 END`,
+		// v13 (M3): commits are semantic-keyed by canonical id
+		// commit-<sha256(json_array(commit_hash))[:16]>. Only rows carrying a
+		// normalized full 40/64-char SHA enter sync; legacy empty/short hashes
+		// stay local-only.
+		`CREATE TRIGGER IF NOT EXISTS sync_commits_insert AFTER INSERT ON commits
+WHEN EXISTS (SELECT 1 FROM _aipmc_sync_state WHERE id=1 AND remote=0 AND enabled=1)
+  AND length(new.commit_hash) IN (40,64) AND new.commit_hash NOT GLOB '*[^0-9a-f]*'
+BEGIN
+  INSERT INTO _aipmc_sync_outbox (op_id, table_name, record_key, op, base_version, payload_json, txn_id, created_at)
+  VALUES (lower(hex(randomblob(16))), 'commits', json_array(new.id), 'insert',
+    COALESCE((SELECT version FROM _aipmc_sync_revisions WHERE table_name='commits' AND record_key=json_array(new.id)), 0),
+    json_object('id', new.id, 'title', new.title, 'summary', new.summary, 'evidence_summary', new.evidence_summary,
+      'review_notes', new.review_notes, 'branch', new.branch, 'commit_hash', new.commit_hash, 'task_id', new.task_id,
+      'decision_id', new.decision_id, 'status', new.status, 'test_status', new.test_status,
+      'review_status', new.review_status, 'files_json', new.files_json,
+      'created_at', new.created_at, 'updated_at', new.updated_at),
+    COALESCE((SELECT txn_id FROM _aipmc_sync_state WHERE id=1), ''),
+    strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`,
+		`CREATE TRIGGER IF NOT EXISTS sync_commits_update AFTER UPDATE ON commits
+WHEN EXISTS (SELECT 1 FROM _aipmc_sync_state WHERE id=1 AND remote=0 AND enabled=1)
+  AND length(new.commit_hash) IN (40,64) AND new.commit_hash NOT GLOB '*[^0-9a-f]*'
+BEGIN
+  INSERT INTO _aipmc_sync_outbox (op_id, table_name, record_key, op, base_version, payload_json, txn_id, created_at)
+  VALUES (lower(hex(randomblob(16))), 'commits', json_array(new.id), 'update',
+    COALESCE((SELECT version FROM _aipmc_sync_revisions WHERE table_name='commits' AND record_key=json_array(new.id)), 0),
+    json_object('id', new.id, 'title', new.title, 'summary', new.summary, 'evidence_summary', new.evidence_summary,
+      'review_notes', new.review_notes, 'branch', new.branch, 'commit_hash', new.commit_hash, 'task_id', new.task_id,
+      'decision_id', new.decision_id, 'status', new.status, 'test_status', new.test_status,
+      'review_status', new.review_status, 'files_json', new.files_json,
+      'created_at', new.created_at, 'updated_at', new.updated_at),
+    COALESCE((SELECT txn_id FROM _aipmc_sync_state WHERE id=1), ''),
+    strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`,
+		`CREATE TRIGGER IF NOT EXISTS sync_commits_delete AFTER DELETE ON commits
+WHEN EXISTS (SELECT 1 FROM _aipmc_sync_state WHERE id=1 AND remote=0 AND enabled=1)
+  AND length(old.commit_hash) IN (40,64) AND old.commit_hash NOT GLOB '*[^0-9a-f]*'
+BEGIN
+  INSERT INTO _aipmc_sync_outbox (op_id, table_name, record_key, op, base_version, payload_json, txn_id, created_at)
+  VALUES (lower(hex(randomblob(16))), 'commits', json_array(old.id), 'delete',
+    COALESCE((SELECT version FROM _aipmc_sync_revisions WHERE table_name='commits' AND record_key=json_array(old.id)), 0),
+    NULL,
+    COALESCE((SELECT txn_id FROM _aipmc_sync_state WHERE id=1), ''),
+    strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`,
+		`CREATE TRIGGER IF NOT EXISTS sync_commit_tasks_insert AFTER INSERT ON commit_tasks
+WHEN EXISTS (SELECT 1 FROM _aipmc_sync_state WHERE id=1 AND remote=0 AND enabled=1)
+  AND EXISTS (SELECT 1 FROM commits c WHERE c.id=new.commit_id
+    AND length(c.commit_hash) IN (40,64) AND c.commit_hash NOT GLOB '*[^0-9a-f]*')
+BEGIN
+  INSERT INTO _aipmc_sync_outbox (op_id, table_name, record_key, op, base_version, payload_json, txn_id, created_at)
+  VALUES (lower(hex(randomblob(16))), 'commit_tasks', json_array(new.commit_id, new.task_id), 'insert',
+    COALESCE((SELECT version FROM _aipmc_sync_revisions WHERE table_name='commit_tasks' AND record_key=json_array(new.commit_id, new.task_id)), 0),
+    json_object('commit_id', new.commit_id, 'task_id', new.task_id, 'created_at', new.created_at),
+    COALESCE((SELECT txn_id FROM _aipmc_sync_state WHERE id=1), ''),
+    strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`,
+		`CREATE TRIGGER IF NOT EXISTS sync_commit_tasks_update AFTER UPDATE ON commit_tasks
+WHEN EXISTS (SELECT 1 FROM _aipmc_sync_state WHERE id=1 AND remote=0 AND enabled=1)
+  AND EXISTS (SELECT 1 FROM commits c WHERE c.id=new.commit_id
+    AND length(c.commit_hash) IN (40,64) AND c.commit_hash NOT GLOB '*[^0-9a-f]*')
+BEGIN
+  INSERT INTO _aipmc_sync_outbox (op_id, table_name, record_key, op, base_version, payload_json, txn_id, created_at)
+  VALUES (lower(hex(randomblob(16))), 'commit_tasks', json_array(new.commit_id, new.task_id), 'update',
+    COALESCE((SELECT version FROM _aipmc_sync_revisions WHERE table_name='commit_tasks' AND record_key=json_array(new.commit_id, new.task_id)), 0),
+    json_object('commit_id', new.commit_id, 'task_id', new.task_id, 'created_at', new.created_at),
+    COALESCE((SELECT txn_id FROM _aipmc_sync_state WHERE id=1), ''),
+    strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`,
+		`CREATE TRIGGER IF NOT EXISTS sync_commit_tasks_delete AFTER DELETE ON commit_tasks
+WHEN EXISTS (SELECT 1 FROM _aipmc_sync_state WHERE id=1 AND remote=0 AND enabled=1)
+  AND EXISTS (SELECT 1 FROM commits c WHERE c.id=old.commit_id
+    AND length(c.commit_hash) IN (40,64) AND c.commit_hash NOT GLOB '*[^0-9a-f]*')
+BEGIN
+  INSERT INTO _aipmc_sync_outbox (op_id, table_name, record_key, op, base_version, payload_json, txn_id, created_at)
+  VALUES (lower(hex(randomblob(16))), 'commit_tasks', json_array(old.commit_id, old.task_id), 'delete',
+    COALESCE((SELECT version FROM _aipmc_sync_revisions WHERE table_name='commit_tasks' AND record_key=json_array(old.commit_id, old.task_id)), 0),
+    NULL,
+    COALESCE((SELECT txn_id FROM _aipmc_sync_state WHERE id=1), ''),
+    strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`,
 	}
 	for _, q := range stmts {
 		if _, err := tx.Exec(q); err != nil {
@@ -787,6 +882,36 @@ END`,
       WHERE r.table_name='task_notes' AND r.record_key=json_array(task_notes.id))
   ON CONFLICT(table_name, record_key) DO NOTHING`); err != nil {
 		return fmt.Errorf("sync task_notes baseline revisions: %w", err)
+	}
+	// v13 (M3): seed commits/commit_tasks for existing synced databases. Rows
+	// without a normalized full SHA are intentionally local-only (their
+	// triggers do not fire and selectRowKeys filters them out).
+	if _, err := tx.Exec(`INSERT INTO _aipmc_sync_revisions (table_name, record_key, version, deleted, base_json)
+  SELECT 'commits', json_array(id), 1, 0,
+         json_object('id', id, 'title', title, 'summary', summary, 'evidence_summary', evidence_summary,
+           'review_notes', review_notes, 'branch', branch, 'commit_hash', commit_hash, 'task_id', task_id,
+           'decision_id', decision_id, 'status', status, 'test_status', test_status,
+           'review_status', review_status, 'files_json', files_json,
+           'created_at', created_at, 'updated_at', updated_at)
+  FROM commits
+  WHERE COALESCE((SELECT cursor FROM _aipmc_sync_state WHERE id=1), 0) > 0
+    AND length(commit_hash) IN (40,64) AND commit_hash NOT GLOB '*[^0-9a-f]*'
+    AND NOT EXISTS (SELECT 1 FROM _aipmc_sync_revisions r
+      WHERE r.table_name='commits' AND r.record_key=json_array(commits.id))
+  ON CONFLICT(table_name, record_key) DO NOTHING`); err != nil {
+		return fmt.Errorf("sync commits baseline revisions: %w", err)
+	}
+	if _, err := tx.Exec(`INSERT INTO _aipmc_sync_revisions (table_name, record_key, version, deleted, base_json)
+  SELECT 'commit_tasks', json_array(ct.commit_id, ct.task_id), 1, 0,
+         json_object('commit_id', ct.commit_id, 'task_id', ct.task_id, 'created_at', ct.created_at)
+  FROM commit_tasks ct
+  JOIN commits c ON c.id = ct.commit_id
+  WHERE COALESCE((SELECT cursor FROM _aipmc_sync_state WHERE id=1), 0) > 0
+    AND length(c.commit_hash) IN (40,64) AND c.commit_hash NOT GLOB '*[^0-9a-f]*'
+    AND NOT EXISTS (SELECT 1 FROM _aipmc_sync_revisions r
+      WHERE r.table_name='commit_tasks' AND r.record_key=json_array(ct.commit_id, ct.task_id))
+  ON CONFLICT(table_name, record_key) DO NOTHING`); err != nil {
+		return fmt.Errorf("sync commit_tasks baseline revisions: %w", err)
 	}
 	return tx.Commit()
 }

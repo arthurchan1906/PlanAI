@@ -1,7 +1,8 @@
-# AIPM 数据库增量同步（M2a / M2b）使用与运维手册
+# AIPM 数据库增量同步（M2a / M2b / M3）使用与运维手册
 
-2026-12-28。设计见 `../aipmc-server/M2-DESIGN.md`（§10.4 M2a / §10.5 M2b）；服务端在
-`../aipmc-server`（`aipmc-server` 二进制）。
+2026-12-29。设计见 `../aipmc-server/M2-DESIGN.md`（§10.4 M2a / §10.5 M2b）与
+`../aipmc-server/M2B-COMMITS-DESIGN.md` §7（M3 commits）；服务端在 `../aipmc-server`
+（`aipmc-server` 二进制）。
 
 ## 1. 范围
 
@@ -11,7 +12,8 @@
 | ✅ | `links` | 语义键（5 元组）归并，canonical id `link-<sha256(json_array(key))[:16]>` |
 | ✅ | `tasks` | 字段级三方合并（`updated_at` 取较新 / `created_at` 取较早；合并后校验 title/priority/status） |
 | ✅ | `task_notes` | append-only（仅 INSERT，删除不传播） |
-| ⏳ | `commits` | M3（`../aipmc-server/M2B-COMMITS-DESIGN.md`），当前设备本地 |
+| ✅ | `commits` | 一 commit_hash 一行；canonical id `commit-<sha256(json_array(commit_hash))[:16]>`；field3 + review/test 严格者胜；仅完整 40/64 位 SHA 进入同步 |
+| ✅ | `commit_tasks` | commit↔task 多对多关系（替代 `commits.task_id` 作为权威关系；`commits.task_id` 仅兼容镜像） |
 
 不同步：`_aipmc_*` 系统表、FTS 派生索引、`vectors`、`inject_log`、`agent_status` 等
 设备本地/派生数据。
@@ -41,8 +43,9 @@ aipmc sync enable --server http://127.0.0.1:8787 --yes
 ```
 
 - `--server` 默认取 `AIPMC_SYNC_SERVER`，`--token` 默认取 `AIPMC_SYNC_TOKEN`（均可显式传参覆盖）。
-- 无 `--yes` 只打印 preview（tasks/discussion_log/commits/links + 全业务行数）后退出。
-- 流程：检查 outbox 为空 → 注册项目 → 快照（`VACUUM INTO`）→ 上传 → bootstrap →
+- 无 `--yes` 只打印 preview（tasks/task_notes/discussion_log/commits/commit_tasks/links
+  + 全业务行数）后退出。
+- 流程：检查 outbox 为空 → commit/link id 迁移 → 注册项目 → 快照（`VACUUM INTO`）→ 上传 → bootstrap →
   本地 InitLocal → 写 `.pmai/sync.json`（0600）。
 - 幂等：若服务器已有 baseline，仅当本设备创建过该 baseline（cfg 匹配或 pending 快照 id
   匹配服务端 `baseline_snapshot_id`）才续跑；其他设备会报错并提示用 `sync bind`。
@@ -55,7 +58,9 @@ aipmc sync bind --server http://127.0.0.1:8787 --project-id <主设备 project_i
 
 - `<主设备 project_id>` 从主设备 `aipmc sync status` 的 `config.project_id` 获取，或查
   `~/.aipmc/projects.json` 中对应路径的 `project_id`。
-- 本机无数据：直接下载并校验 baseline（sha256 + integrity_check + schema v12 + cursor）后安装。
+- 本机无数据：直接下载并校验 baseline（sha256 + integrity_check + schema v10–v13 + cursor）后安装。
+- 安装后自动 `EnsureSchema` 升级到 v13、归并迁移 commits/links，并 `InitLocal` 重建
+  revisions（不依赖下载基线的本地 revisions 是否涵盖新注册表）。
 - 本机有数据：先报 `ConfirmError`（本地 vs 基线计数）且不改任何文件；加 `--yes` 才继续：
   - 默认**软丢弃**：`pmai.db`（含 `-wal/-shm`）改名归档为 `pmai.db.discarded-<ts>`；
   - `--yes --discard-local` 才硬删。
@@ -87,14 +92,22 @@ aipmc sync resolve <id> --discard-local   # 仅 err-* 毒丸
   - 自动合并后校验 `title` 非空 / `priority∈{P0,P1,P2}` / `status` 非空，不合规转字段冲突；
   - `field_select` 必须对**每个冲突字段**显式选 `local` 或 `remote`。
 - `task_notes`：append-only，无冲突。
+- `commits`：field3；`review_status` 严格者胜（approved > auto > pending > rejected），
+  `test_status` 严格者胜（passed > auto > failed > not_run）；`task_id` 兼容镜像差异
+  不阻塞同步（权威关系在 `commit_tasks`）；相同 payload 的 base-version 冲突自动收敛。
+- `commit_tasks`：field3（`created_at` 取较早）；双端独立创建同一关系时先自动
+  合并/收敛，不产生手工冲突。
 
 ## 8. 排障与升级
 
-- schema 版本两端必须一致（当前 **v12**）；不一致时 push 返回 `schema_mismatch`。
-- 升级自旧 baseline（如 M2a 的 v10/v11）：服务端 `EnsureRegistryTables` 自动从
-  `baseline.db` 回填新表 revisions/current；客户端 `EnsureSchema` 补种
-  tasks/task_notes revisions v1。`AIPMC_REAL_E2E=1` 的
-  `TestRealServerUpgradeBackfillE2E` 覆盖该路径。
+- schema 版本两端必须一致（当前 **v13**）；不一致时 push 返回 `schema_mismatch`。
+- 升级自旧 baseline（M2a/M2b 的 v10–v12）：服务端 `EnsureRegistryTables` 自动从
+  `baseline.db` 回填新表 revisions/current；M3 还会原地迁移旧 baseline 的 commits
+  canonical id / `commit_tasks` / 引用与 link id，并重写服务端 links 状态键、刷新
+  `baseline.json` 的 sha256/size。客户端 `EnsureSchema` 补齐 sync 触发器并补种
+  tasks/task_notes/commits/commit_tasks revisions v1。
+  `AIPMC_REAL_E2E=1` 的 `TestRealServerUpgradeBackfillE2E` 与
+  `TestRealServerCommitsSyncE2E` 覆盖新旧路径。
 - `sync enable` 前 outbox 必须为空；`bind` 会拒绝仍在运行的数据库实例（WAL 非空）。
 - 日志：`aipmc serve` / `sync` 的同步事件经 `u.LogShared("SYNC", ...)` 写入
   `<项目>/.pmai/logs/aipmc.log`（`grep '\[SYNC\]'`）。
@@ -103,8 +116,8 @@ aipmc sync resolve <id> --discard-local   # 仅 err-* 毒丸
   GOCACHE=/tmp/gocache-aipmc ./scripts/regression.sh
   AIPMC_REAL_E2E=1 AIPMC_SYNC_DRILL_DB=/tmp/m1a-drill/m2src.db GOCACHE=/tmp/gocache-aipmc ./scripts/regression.sh
   ```
-  （`AIPMC_REAL_E2E=1` 跑真实服务端三库 E2E、升级回填 E2E、2000 条积压、pull 期间前台写
-  延迟复测；`AIPMC_SYNC_DRILL_DB` 另跑 171MiB 真实库全量演练。）
+  （`AIPMC_REAL_E2E=1` 跑真实服务端三库 E2E、升级回填 E2E、commits E2E、2000 条积压、
+  pull 期间前台写延迟复测；`AIPMC_SYNC_DRILL_DB` 另跑 171MiB 真实库全量演练。）
 
 ## 9. 实测口径说明
 
@@ -115,3 +128,6 @@ aipmc sync resolve <id> --discard-local   # 仅 err-* 毒丸
   ~0.5s 的回放前段重叠。结论与 SPIKE-ATTRIBUTION 同量级（p95 ≈ 9.5ms / max ≈ 10–11ms）。
 - 升级回填 E2E（`TestRealServerUpgradeBackfillE2E`）：在 v12 baseline 上删
   registry/revisions/current 做**行级模拟**，并非真实 v10/v11 旧 schema 快照。
+- commits E2E（`TestRealServerCommitsSyncE2E`）：A 创建 commit + `commit_tasks` →
+  B bind/pull → 双端分别改 review/test（approved/passed vs rejected/failed）→
+  严格者胜自动合并并收敛；不覆盖真实 git 短 hash（服务端无仓库，短/空 hash 不同步）。

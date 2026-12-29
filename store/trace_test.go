@@ -17,6 +17,7 @@ func openTraceTestDB(t *testing.T) *sql.DB {
 	stmts := []string{
 		`CREATE TABLE commits (id TEXT PRIMARY KEY, commit_hash TEXT, title TEXT, status TEXT, review_status TEXT, test_status TEXT, created_at TEXT, task_id TEXT, files_json TEXT)`,
 		`CREATE TABLE tasks (id TEXT PRIMARY KEY, title TEXT, status TEXT)`,
+		`CREATE TABLE commit_tasks (commit_id TEXT NOT NULL, task_id TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT '', PRIMARY KEY(commit_id, task_id))`,
 	}
 	for _, s := range stmts {
 		if _, err := d.Exec(s); err != nil {
@@ -42,6 +43,8 @@ func TestTraceFileContext(t *testing.T) {
 	mustExec(t, d, `INSERT INTO tasks (id, title, status) VALUES ('task-2','改别的','todo')`)
 	mustExec(t, d, `INSERT INTO commits (id, commit_hash, title, status, review_status, test_status, created_at, task_id, files_json) VALUES ('c1','aaa','fix trace','committed','approved','passed','2026-09-07T10:00:00','task-1','["store/trace.go"]')`)
 	mustExec(t, d, `INSERT INTO commits (id, commit_hash, title, status, review_status, test_status, created_at, task_id, files_json) VALUES ('c2','bbb','fix other','committed','approved','passed','2026-09-07T09:00:00','task-2','["store/other.go"]')`)
+	mustExec(t, d, `INSERT INTO commit_tasks (commit_id, task_id) VALUES ('c1','task-1')`)
+	mustExec(t, d, `INSERT INTO commit_tasks (commit_id, task_id) VALUES ('c2','task-2')`)
 	// 子串/前缀陷阱: json_each 精确值不应命中 "store/trace.go"
 	mustExec(t, d, `INSERT INTO commits (id, commit_hash, title, status, review_status, test_status, created_at, task_id, files_json) VALUES ('c3','ccc','fix bak','committed','approved','passed','2026-09-07T08:00:00','','["store/trace.go.bak"]')`)
 	// 非法 JSON 应被 json_valid 跳过
