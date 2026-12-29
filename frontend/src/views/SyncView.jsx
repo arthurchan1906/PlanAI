@@ -87,6 +87,7 @@ export default function SyncView() {
   const [bindConfirm, setBindConfirm] = useState(null);     // {confirm, values}
   const [selectModal, setSelectModal] = useState(null);     // {conflict, fields, choices}
   const [rebaselineResult, setRebaselineResult] = useState(null);
+  const [newToken, setNewToken] = useState("");
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -257,6 +258,31 @@ export default function SyncView() {
       });
       setRebaselineResult(d);
       message.success(`rebaseline 完成：baseline_seq=${d.baseline_seq}, epoch=${d.baseline_epoch}`);
+      await load();
+    } catch (e) {
+      message.error(errMsg(e));
+    }
+    setBusy("");
+  }
+
+  async function handleUpdateToken() {
+    const t = newToken.trim();
+    if (!t) {
+      message.warning("请输入新的同步 Token");
+      return;
+    }
+    setBusy("token");
+    try {
+      const d = await api("/pmai/sync/token", {
+        method: "POST",
+        body: JSON.stringify({ token: t }),
+      });
+      message.success(
+        d.storage === "credential"
+          ? "Token 已加密保存到凭据库（aipmc-sync）"
+          : "Token 已保存到 .pmai/sync.json（0600）"
+      );
+      setNewToken("");
       await load();
     } catch (e) {
       message.error(errMsg(e));
@@ -523,6 +549,28 @@ export default function SyncView() {
             pagination={false}
             scroll={{ x: 1000 }}
           />
+        </Card>
+      )}
+
+      {/* ── 更新 Token（轮换） ──────────────────────────────── */}
+      {enabled && (
+        <Card size="small" title="更新同步 Token（轮换）" style={{ marginBottom: 16 }}>
+          <Space wrap>
+            <Input.Password
+              placeholder="粘贴新的同步 Token"
+              value={newToken}
+              onChange={(e) => setNewToken(e.target.value)}
+              style={{ width: 360 }}
+            />
+            <Button type="primary" onClick={handleUpdateToken} loading={busy === "token"}>
+              保存新 Token
+            </Button>
+          </Space>
+          <div style={{ color: "#888", fontSize: 12, marginTop: 8 }}>
+            轮换顺序：先在服务端加入新 token（多个 --token / --tokens-file 热更新，旧 token 仍可用）→ 在所有设备更新为新 token → 再从服务端移除旧 token。
+            本机凭据库已解锁时新 token 加密保存（aipmc-sync），否则写入 .pmai/sync.json（0600）；保存后后台 worker 立即切换，无需重启。
+            也可以用命令行加密保存：<Text code>aipmc sync token set</Text>。
+          </div>
         </Card>
       )}
 

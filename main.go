@@ -883,6 +883,25 @@ func serveCommand() int {
 	u.SetLogProject(projectName)
 	u.LogShared("BOOT", "version=%s pid=%d go=%s", u.BuildVersion, os.Getpid(), runtime.Version())
 
+	// If sync is enabled and the token lives only in the encrypted credential
+	// store (no env / sync.json token), unlock it once at serve startup so the
+	// sync worker and web API can resolve it. Prompts for the master password
+	// (or reads AIPMC_MASTER_PASSWORD). Gateway-spawned workers have no
+	// terminal prompt and rely on the env var instead.
+	if !opts.worker {
+		if cfg, cerr := syncpkg.LoadConfig(projectPath); cerr == nil && cfg.Enabled && cfg.ServerURL != "" && cfg.ProjectID != "" {
+			if strings.TrimSpace(os.Getenv("AIPMC_SYNC_TOKEN")) == "" && strings.TrimSpace(cfg.Token) == "" {
+				profile := os.Getenv("AIPMC_CREDENTIALS_PROFILE")
+				if profile == "" {
+					profile = "default"
+				}
+				if pmdb.CredentialsExistForProfile(profile) && !pmdb.IsUnlocked() {
+					loadCredentialsOnStartup(profile)
+				}
+			}
+		}
+	}
+
 	// Auto-initialize if project has no .pmai/ directory
 	if _, err := os.Stat(filepath.Join(projectPath, ".pmai")); os.IsNotExist(err) {
 		fmt.Printf("→ 项目尚未初始化，正在执行 aipmc init...\n")
@@ -1078,9 +1097,15 @@ func (c *syncWorkerController) start() {
 		return
 	}
 	token := syncpkg.ResolveToken(cfg)
-	if token == "" {
+	if token == "" && !pmdb.CredentialsExist() {
 		u.LogShared("SYNC", "worker skipped: no token (set AIPMC_SYNC_TOKEN or `aipmc key set aipmc-sync <token>`)")
 		return
+	}
+	if token == "" {
+		// Credential store exists but is locked in this process: start anyway
+		// with a dynamic token resolver — once unlocked (web Settings unlock or
+		// AIPMC_MASTER_PASSWORD), the next cycle authenticates.
+		u.LogShared("SYNC", "worker waiting for token unlock (credential store locked)")
 	}
 	db, err := pmdb.Open()
 	if err != nil {
@@ -1090,7 +1115,7 @@ func (c *syncWorkerController) start() {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	c.cancel, c.done = cancel, done
-	client := syncpkg.NewClient(cfg.ServerURL, token)
+	client := syncpkg.NewDynamicClient(cfg.ServerURL, root)
 	go func() {
 		defer close(done)
 		defer db.Close()
@@ -1107,13 +1132,16 @@ func (c *syncWorkerController) start() {
 
 func (c *syncWorkerController) stop() {
 	c.mu.Lock()
-	cancel, done := c.cancel, c.done
-	c.cancel, c.done = nil, nil
-	c.mu.Unlock()
-	if cancel != nil {
-		cancel()
-		<-done
+	defer c.mu.Unlock()
+	if c.cancel == nil {
+		return
 	}
+	// Hold mu while waiting for the worker goroutine to close its DB handle:
+	// a concurrent start() must not spin up a second worker before the old
+	// one has fully stopped (Claude 14:49 #2).
+	c.cancel()
+	<-c.done
+	c.cancel, c.done = nil, nil
 }
 
 func resolveProjectPath(projectFlag, cwd string) string {

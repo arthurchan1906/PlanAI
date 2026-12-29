@@ -25,8 +25,11 @@ import (
 //	POST /pmai/sync/disable    停用同步
 //	POST /pmai/sync/resolve    解决冲突
 //	POST /pmai/sync/now        立即同步一次
+//	POST /pmai/sync/token      保存/轮换本机同步 token（解锁凭据库时加密保存）
 //	POST /pmai/sync/rebaseline 触发服务端 rebaseline（压缩 changes）
 func (s *Server) handleSyncRoutes(w http.ResponseWriter, r *http.Request, method, path string, body map[string]any) bool {
+	s.syncMu.Lock()
+	defer s.syncMu.Unlock()
 	switch {
 	case method == "GET" && path == "sync/status":
 		s.syncAPIStatus(w, r)
@@ -42,6 +45,8 @@ func (s *Server) handleSyncRoutes(w http.ResponseWriter, r *http.Request, method
 		s.syncAPIResolve(w, body)
 	case method == "POST" && path == "sync/now":
 		s.syncAPINow(w, r)
+	case method == "POST" && path == "sync/token":
+		s.syncAPIToken(w, body)
 	case method == "POST" && path == "sync/rebaseline":
 		s.syncAPIRebaseline(w, r, body)
 	default:
@@ -115,6 +120,8 @@ func (s *Server) syncAPIStatus(w http.ResponseWriter, r *http.Request) {
 		"local":           st.State,
 		"rebind_required": st.RebindRequired,
 	}
+	ts := syncpkg.InspectTokenSource(st.Config)
+	out["token_source"] = ts
 	if st.RebindRequired {
 		out["rebind_reason"] = st.RebindReason
 		out["rebind_hint"] = st.RebindHint
@@ -256,9 +263,10 @@ func (s *Server) syncAPIBind(w http.ResponseWriter, r *http.Request, body map[st
 	discardLocal := bodyBool(body, "discard_local")
 
 	// bind replaces pmai.db on disk: stop the background worker and drop
-	// cached/shared DB handles first (owner restart after the swap).
+	// cached/shared DB handles first — for every bind call, including the
+	// no-confirm first-bind path where no local data exists.
 	stopped := false
-	if yes && s.deps.SyncStop != nil {
+	if s.deps.SyncStop != nil {
 		s.deps.SyncStop()
 		stopped = true
 		pmdb.ResetSharedForTest()
@@ -277,9 +285,7 @@ func (s *Server) syncAPIBind(w http.ResponseWriter, r *http.Request, body map[st
 	if err != nil {
 		var ce *syncpkg.ConfirmError
 		if errors.As(err, &ce) {
-			if stopped {
-				restart()
-			}
+			restart()
 			web.SendJSON(w, map[string]any{
 				"ok":               true,
 				"requires_confirm": true,
@@ -293,18 +299,14 @@ func (s *Server) syncAPIBind(w http.ResponseWriter, r *http.Request, body map[st
 			})
 			return
 		}
-		if stopped {
-			restart()
-		}
+		restart()
 		web.SendError(w, 400, err.Error())
 		return
 	}
-	if !stopped && s.deps.SyncStart != nil {
-		// First bind on a device with no local data performs the bind directly
-		// (no confirm); start the worker so sync begins immediately.
+	// Start the worker against the new database (even when no worker was
+	// previously running, so sync begins immediately after bind).
+	if s.deps.SyncStart != nil {
 		s.deps.SyncStart()
-	} else {
-		restart()
 	}
 	web.SendJSON(w, map[string]any{"ok": true, "result": res})
 }
@@ -315,9 +317,19 @@ func (s *Server) syncAPIDisable(w http.ResponseWriter) {
 		web.SendError(w, 500, err.Error())
 		return
 	}
+	stopped := false
 	if s.deps.SyncStop != nil {
 		s.deps.SyncStop()
+		stopped = true
 	}
+	ok := false
+	defer func() {
+		// Disable failed (e.g. DB error): restore the worker so sync isn't
+		// silently dead until the next serve restart.
+		if stopped && !ok && s.deps.SyncStart != nil {
+			s.deps.SyncStart()
+		}
+	}()
 	db, err := pmdb.OpenPath(dbPath)
 	if err != nil {
 		web.SendError(w, 500, err.Error())
@@ -328,6 +340,7 @@ func (s *Server) syncAPIDisable(w http.ResponseWriter) {
 		web.SendError(w, 400, err.Error())
 		return
 	}
+	ok = true
 	web.SendJSON(w, map[string]any{"ok": true})
 }
 
@@ -415,7 +428,7 @@ func (s *Server) syncAPINow(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer db.Close()
-	client := syncpkg.NewClient(cfg.ServerURL, token)
+	client := syncpkg.NewDynamicClient(cfg.ServerURL, root)
 	stats, err := syncpkg.SyncOnce(r.Context(), syncpkg.WorkerOptions{
 		DB: db, ProjectID: cfg.ProjectID, Client: client, BaselineEpoch: cfg.BaselineEpoch,
 	})
@@ -424,6 +437,59 @@ func (s *Server) syncAPINow(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	web.SendJSON(w, map[string]any{"ok": true, "stats": stats})
+}
+
+// syncAPIToken saves (or rotates) the local sync bearer token without
+// re-enabling/re-binding. When the credential store is unlocked in this
+// process the token is stored encrypted (aipmc-sync) and removed from
+// .pmai/sync.json; otherwise it falls back to the 0600 .pmai/sync.json field.
+func (s *Server) syncAPIToken(w http.ResponseWriter, body map[string]any) {
+	_, root, err := s.syncDBInfo()
+	if err != nil {
+		web.SendError(w, 500, err.Error())
+		return
+	}
+	token := strings.TrimSpace(pstr(body, "token", ""))
+	if token == "" {
+		web.SendError(w, 400, "token is required")
+		return
+	}
+	cfg, err := syncpkg.LoadConfig(root)
+	if err != nil {
+		web.SendError(w, 500, err.Error())
+		return
+	}
+	storage := "config"
+	if cs := pmdb.GetCredentialStore(); cs != nil && len(cs.SessionPassword()) > 0 {
+		cs.Set(syncpkg.SyncTokenKey, token)
+		if err := cs.SaveToFile(); err != nil {
+			web.SendError(w, 500, "save credential token: "+err.Error())
+			return
+		}
+		if cfg.Token != "" {
+			cfg.Token = ""
+			if err := syncpkg.SaveConfig(root, cfg); err != nil {
+				web.SendError(w, 500, err.Error())
+				return
+			}
+		}
+		storage = "credential"
+	} else {
+		cfg.Token = token
+		if err := syncpkg.SaveConfig(root, cfg); err != nil {
+			web.SendError(w, 500, err.Error())
+			return
+		}
+	}
+	// Restart the worker so it picks up the new token immediately (the
+	// dynamic client would also pick it up on the next request).
+	if s.deps.SyncStop != nil {
+		s.deps.SyncStop()
+	}
+	if s.deps.SyncStart != nil {
+		s.deps.SyncStart()
+	}
+	web.SendJSON(w, map[string]any{"ok": true, "storage": storage})
 }
 
 func (s *Server) syncAPIRebaseline(w http.ResponseWriter, r *http.Request, body map[string]any) {

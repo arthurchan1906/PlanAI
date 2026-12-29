@@ -90,11 +90,39 @@ type PullResult struct {
 type Client struct {
 	BaseURL string
 	Token   string
+	// TokenFn, when set, supplies the bearer token for each request. Long-lived
+	// workers set this so a rotated token (aipmc sync token set / web update /
+	// credential unlock) takes effect without restarting the worker.
+	TokenFn func() string
 	HTTP    *http.Client
 }
 
 func NewClient(baseURL, token string) *Client {
 	return &Client{BaseURL: strings.TrimRight(baseURL, "/"), Token: token, HTTP: &http.Client{Timeout: 30 * time.Second}}
+}
+
+// NewDynamicClient builds a Client whose bearer token is re-resolved from the
+// project's sync config / AIPMC_SYNC_TOKEN / unlocked credential store on
+// every request, so token rotation needs no worker restart.
+func NewDynamicClient(serverURL, projectRoot string) *Client {
+	c := NewClient(serverURL, "")
+	c.TokenFn = func() string {
+		cfg, err := LoadConfig(projectRoot)
+		if err != nil {
+			return ""
+		}
+		return ResolveToken(cfg)
+	}
+	return c
+}
+
+func (c *Client) bearerToken() string {
+	if c.TokenFn != nil {
+		if t := strings.TrimSpace(c.TokenFn()); t != "" {
+			return t
+		}
+	}
+	return strings.TrimSpace(c.Token)
 }
 
 func (c *Client) httpClient() *http.Client {
@@ -113,7 +141,7 @@ func (c *Client) doContentType(ctx context.Context, method, path string, body io
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Authorization", "Bearer "+c.Token)
+	req.Header.Set("Authorization", "Bearer "+c.bearerToken())
 	if body != nil && contentType != "" {
 		req.Header.Set("Content-Type", contentType)
 	}

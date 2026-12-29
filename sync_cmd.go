@@ -17,8 +17,13 @@ import (
 // syncCommand handles the M2a minimal command set: status | enable | disable | bind.
 func syncCommand(args []string) int {
 	if len(args) == 0 {
-		fmt.Println("Usage: aipmc sync status | enable [--server URL --yes] | disable | bind [--project-id ID] [--yes] [--discard-local] | conflicts | resolve <id> --keep-local|--accept-remote|--discard-local|--select field=local|remote,...")
+		fmt.Println("Usage: aipmc sync status | enable [--server URL --yes] | disable | bind [--project-id ID] [--yes] [--discard-local] | conflicts | resolve <id> --keep-local|--accept-remote|--discard-local|--select field=local|remote,... | token status|set|clear")
 		return 1
+	}
+	if profile := strings.TrimSpace(os.Getenv("AIPMC_CREDENTIALS_PROFILE")); profile != "" {
+		unlockCredentialsFromEnv(profile)
+	} else {
+		unlockCredentialsFromEnv("default")
 	}
 	dbPath, err := pmdb.FindPath()
 	if err != nil {
@@ -28,6 +33,8 @@ func syncCommand(args []string) int {
 	projectRoot := pmdb.ProjectRoot(dbPath) // single source of truth (handles PMAI_HOME too)
 
 	switch args[0] {
+	case "token":
+		return syncTokenCommand(args[1:])
 	case "status":
 		db, err := pmdb.Open()
 		if err != nil {

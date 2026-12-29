@@ -27,14 +27,73 @@ CGO_ENABLED=0 go build -o aipmc-server .
 ```
 
 - 非 loopback 地址必须配 `--tls-cert/--tls-key`（或显式 `--insecure-http`）。
+- 服务端支持**多 token 并存与热轮换**：`--token` 可重复（或逗号分隔，env
+  `AIPMC_SERVER_TOKEN`/`AIPMC_SERVER_TOKENS`），`--tokens-file FILE` 为每行一个 token
+  （`#` 注释），**每次鉴权都重读该文件**——增删 token 无需重启服务端。
 - 数据布局：`<data-dir>/projects/<project_id>/sync/{state.db,baseline.db,baseline.json}`。
 - 健康检查：`GET /healthz`。
 
 ## 3. Token
 
-解析顺序：`AIPMC_SYNC_TOKEN` 环境变量 → `.pmai/sync.json` 的 `token`（interim）→
-aipmc 凭据库 `aipmc-sync`（`aipmc key set aipmc-sync <token>`）。
-来自环境变量 / 凭据库的 token **不会**写入 `sync.json`；只有显式 `--token` 会临时落盘。
+**客户端解析顺序**：`AIPMC_SYNC_TOKEN` 环境变量 → `.pmai/sync.json` 的 `token` →
+aipmc 凭据库 `aipmc-sync`（AES-256-GCM 加密，主密码保护）。
+
+### 3.1 推荐：加密保存（不用每次设环境变量）
+
+```sh
+aipmc sync token set            # 交互输入 token 与主密码（首次会创建 profile）
+aipmc sync token set <token>    # 或直接传参（注意 shell history）
+aipmc sync token status         # 查看来源（不会打印 token 值）
+aipmc sync token clear          # 清除凭据库 + sync.json 里的 token
+```
+
+- `set` 会把 token 写入凭据库 `aipmc-sync`（主密码 → PBKDF2 → AES-256-GCM），并清除
+  `.pmai/sync.json` 中的明文 `token`。
+- `aipmc serve` 启动时，如果同步已启用且没有 env / sync.json token、但凭据库 profile 存在，
+  会**提示输入一次主密码**来解锁（脚本/systemd 可用 `AIPMC_MASTER_PASSWORD` 环境变量）；
+  Web UI 的 Settings 解锁凭据库同样生效（worker 每轮请求动态取 token）。
+- 也可以继续用 Web UI 的启用/绑定表单（token 会写进 `.pmai/sync.json`，0600 明文）；
+  或在 Settings 解锁凭据库后，用 Remote Sync 页面「更新同步 Token」加密保存。
+
+### 3.2 Token 轮换（服务端 + 客户端）
+
+服务端零停机轮换（推荐用 `--tokens-file`）：
+
+1. 在 `tokens.txt` 里**追加**新 token（旧 token 保留）——服务端每请求重读，立即生效；
+2. 每台设备轮换本机 token：
+   ```sh
+   aipmc sync token set <新 token>     # 或 Web UI → Remote Sync → 更新同步 Token
+   ```
+   worker 使用动态 token（每请求重新解析），**无需重启 `aipmc serve`**；也可 `aipmc sync status`
+   确认 `token_set: true`；
+3. 全量切换后，从 `tokens.txt` 删除旧 token（立即失效），或重启服务端仅带新 token。
+
+直接 `--token` 运行的服务端则重启时同时给 `--token OLD --token NEW`（或逗号分隔），
+客户端切完后再去掉旧值重启。
+
+### 3.3 Web 端控制面板（Config → Remote Sync）
+
+`aipmc serve` 的本地 Web UI 左侧 **Config → Remote Sync** 提供可视化控制面板（等价于上述 CLI）：
+
+- **状态卡片**：同步开关、outbox/冲突/cursor、远端 head/changes（超阈值提示）、server_url、
+  project_id、device_id、token 是否配置、基线 seq/epoch、DB 路径；`rebind_required` 与远端不可达提示条。
+- **① 主设备：启用远程同步**（先预览各表行数 → 确认上传基线）。
+- **② 其他设备：绑定**（本机有数据时弹窗确认：归档 `pmai.db.discarded-<ts>` 或 `--discard-local` 硬删）。
+- **冲突表格**：保留本地 / 接受远端 / 逐字段选择（local|remote）/ 丢弃毒丸（`err-*`）。
+- **立即同步一次 / 停用 / 重基（服务端 rebaseline）/ 更新同步 Token**。
+- **使用流程 Steps + 服务端部署命令 + 等价 CLI 速查 + 注意事项**（页面内可直接复制）。
+
+后端 API（`/pmai/sync/*`）：`GET status|conflicts`；`POST enable|bind|disable|resolve|now|token|rebaseline`。
+
+安全约束：
+
+- `/pmai/*` 的全部非 GET 请求校验同源：`Sec-Fetch-Site` 必须为 `same-origin`/`none`；
+  带 `Origin` 时必须与请求 `Host` 同源，否则需 `X-AIPM-CSRF: 1`（跨源页面无法在不被 CORS 预检
+  拦截的情况下加该自定义头）——阻止任意网页/其他源调用 `enable`（整库上传到指定 URL）、
+  `bind`、`rebaseline` 等副作用接口。
+- `/pmai/sync/*` 不向跨源发放 CORS 读取权限（状态含本机路径/配置）。
+- 同步控制 API 之间由服务器内互斥锁串行；绑定/重绑前会自动停掉本进程 sync worker 并重置共享
+  DB 连接，完成后重启 worker（仍应先停掉**其他终端**里的 `aipmc agent`/MCP 进程）。
 
 ## 4. 选主（第一台设备）
 

@@ -16,6 +16,7 @@ type Server struct {
 	sessions     []agentSession
 	sessionsMu   sync.Mutex
 	sessionsInit sync.Once
+	syncMu       sync.Mutex // serializes /pmai/sync/* control operations
 }
 
 // New creates an API server with the given dependencies.
@@ -39,6 +40,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	method := r.Method
+	if !isSafeMethod(method) && !allowMutationOrigin(r) {
+		web.SendError(w, http.StatusForbidden, "cross-origin mutation rejected")
+		return
+	}
 	q := r.URL.Query()
 	rawBody, _ := io.ReadAll(r.Body)
 	r.Body = io.NopCloser(strings.NewReader(string(rawBody))) // rewind for readBody

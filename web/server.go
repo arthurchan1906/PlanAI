@@ -137,12 +137,25 @@ func (s *Server) Listen() error {
 func CORSFor(w http.ResponseWriter, r *http.Request) {
 	if r != nil {
 		if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" && isLoopbackOrigin(origin) {
-			w.Header().Set("Access-Control-Allow-Origin", origin)
-			w.Header().Add("Vary", "Origin")
+			// /pmai/sync/* exposes local DB state and control actions (enable /
+			// bind / rebaseline): never grant cross-origin access via CORS.
+			// Same-origin requests don't need ACAO.
+			if !strings.HasPrefix(r.URL.Path, "/pmai/sync/") || sameOriginForCORS(r, origin) {
+				w.Header().Set("Access-Control-Allow-Origin", origin)
+				w.Header().Add("Vary", "Origin")
+			}
 		}
 	}
 	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
 	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-AIPM-Project")
+}
+
+func sameOriginForCORS(r *http.Request, origin string) bool {
+	u, err := url.Parse(origin)
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(u.Host, r.Host)
 }
 
 func isLoopbackOrigin(origin string) bool {

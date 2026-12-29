@@ -34,9 +34,13 @@ export function setProjectContext(path) {
 }
 
 function projectHeaders() {
-  if (!projectContext) return {};
+  // X-AIPM-CSRF proves the request came from our own UI (cross-origin pages
+  // cannot set custom headers without a CORS preflight, which is not allowed).
+  const headers = { "X-AIPM-CSRF": "1" };
+  if (!projectContext) return headers;
   // HTTP header values must be ByteString; encode non-ASCII paths (e.g. /项目/加密软件).
-  return { "X-AIPM-Project": "enc:" + encodeURIComponent(projectContext) };
+  headers["X-AIPM-Project"] = "enc:" + encodeURIComponent(projectContext);
+  return headers;
 }
 
 export async function api(path, options = {}) {

@@ -659,7 +659,7 @@ func (e *Engine) PushOnce(ctx context.Context, limit int) (pushSummary, error) {
 			// drop above (or by an older binary): a delete the server has no
 			// revision for is already converged — remove it instead of pausing
 			// the key with an err- conflict.
-			if p.op.Op == "delete" && strings.Contains(r.Error, "delete of unknown key") {
+			if p.op.Op == "delete" && (r.Reason == "delete_unknown_key" || strings.Contains(r.Error, "delete of unknown key")) {
 				if _, derr := tx.Exec("DELETE FROM _aipmc_sync_outbox WHERE table_name=? AND record_key=?", p.op.Table, p.op.Key); derr != nil {
 					return sum, derr
 				}
