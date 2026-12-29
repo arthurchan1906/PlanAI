@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -33,6 +34,11 @@ import (
 //   - SQL 只按字符串字面量匹配，不追踪拼接/常量。
 //
 // 更完整的覆盖建议叠加 errcheck / staticcheck；本测试只锁住已复现的缺陷形态。
+var (
+	deleteCommitsRe     = regexp.MustCompile(`(?is)DELETE\s+FROM\s+(?:[\x60"']?main[\x60"']?\s*\.\s*)?[\x60"']?commits\b`)
+	deleteCommitTasksRe = regexp.MustCompile(`(?is)DELETE\s+FROM\s+(?:[\x60"']?main[\x60"']?\s*\.\s*)?[\x60"']?commit_tasks\b`)
+)
+
 func TestWriteInvariants(t *testing.T) {
 	const (
 		replaceAllowed = "fts5_index" // 派生索引，不同步、可本地重建
@@ -67,8 +73,9 @@ func TestWriteInvariants(t *testing.T) {
 			rel = path
 		}
 		if src, rerr := os.ReadFile(path); rerr == nil {
-			upper := strings.ToUpper(string(src))
-			if strings.Contains(upper, "DELETE FROM COMMITS") && !strings.Contains(upper, "DELETE FROM COMMIT_TASKS") {
+			// Match schema-qualified / quoted / whitespace variants, not just
+			// the literal "DELETE FROM COMMITS".
+			if deleteCommitsRe.Match(src) && !deleteCommitTasksRe.Match(src) {
 				violations = append(violations, fmt.Sprintf("%s: 删除 commits 必须同文件级联删除 commit_tasks", rel))
 			}
 		}
@@ -105,7 +112,7 @@ func TestWriteInvariants(t *testing.T) {
 					return true
 				}
 				upper := strings.ToUpper(s)
-				if strings.Contains(upper, "INSERT OR REPLACE") && !strings.Contains(strings.ToLower(s), replaceAllowed) {
+				if (strings.Contains(upper, "INSERT OR REPLACE") || strings.Contains(upper, "REPLACE INTO")) && !strings.Contains(strings.ToLower(s), replaceAllowed) {
 					violations = append(violations, fmt.Sprintf("%s:%d 同步表禁止 INSERT OR REPLACE（仅允许 %s）", rel, fset.Position(x.Pos()).Line, replaceAllowed))
 				}
 			}

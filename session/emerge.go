@@ -62,7 +62,14 @@ func commitOrphans(projectPath string) {
 		// 12/24 SecurityMailQt: 10/96 commit_orphan events were on commits
 		// with a valid task_id and no links row.
 		if !hasTask {
-			if tid := u.Str(c["task_id"]); tid != "" && taskIDs[tid] {
+			if ids, ok := c["task_ids"].([]string); ok && len(ids) > 0 {
+				for _, tid := range ids {
+					if tid != "" && taskIDs[tid] {
+						hasTask = true
+						break
+					}
+				}
+			} else if tid := u.Str(c["task_id"]); tid != "" && taskIDs[tid] {
 				hasTask = true
 			}
 		}

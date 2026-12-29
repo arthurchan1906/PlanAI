@@ -115,6 +115,17 @@ func RuntimeDir() (string, error) {
 	return filepath.Join(cwd, ".pmai"), nil
 }
 
+// OpenPath opens a specific database file using the standard pragmas and
+// schema guard/upgrade. Unlike OpenProject it does not assume the file lives
+// at <project>/.pmai/data/pmai.db (e.g. PMAI_HOME=<dir> env mode, where the
+// file is <PMAI_HOME>/data/pmai.db).
+func OpenPath(dbPath string) (*sql.DB, error) {
+	if _, err := os.Stat(dbPath); err != nil {
+		return nil, fmt.Errorf("PMAI database not found: %s — run aipmc init first", dbPath)
+	}
+	return openAt(dbPath)
+}
+
 // OpenProject opens the database for a specific project path,
 // falling back to cwd-based resolution when projectPath is empty.
 func OpenProject(projectPath string) (*sql.DB, error) {
@@ -358,25 +369,43 @@ var requiredSyncTables = []string{
 	"commit_tasks",
 }
 
+// requiredSyncTriggers are the capture triggers migrateSync installs. A DB
+// that has the tables but lost a trigger silently stops capturing, so the
+// repair check includes them.
+var requiredSyncTriggers = []string{
+	"sync_discussion_log_insert", "sync_discussion_log_update",
+	"sync_links_insert", "sync_links_update", "sync_links_delete",
+	"sync_tasks_insert", "sync_tasks_update", "sync_tasks_delete",
+	"sync_task_notes_insert",
+	"sync_commits_insert", "sync_commits_update", "sync_commits_delete",
+	"sync_commit_tasks_insert", "sync_commit_tasks_update", "sync_commit_tasks_delete",
+}
+
 // syncSchemaNeedsRepair reports whether a v10 database that has a
 // discussion_log table is missing some of the M2a sync tables. Databases
 // without discussion_log (e.g. an empty DB stamped with the current version)
 // are left alone so the hot-path DDL skip stays intact.
 func syncSchemaNeedsRepair(d *sql.DB) (bool, error) {
-	var hasDiscussion, syncCount int
+	var hasDiscussion, syncCount, triggerCount int
+	triggerList := make([]string, len(requiredSyncTriggers))
+	for i, t := range requiredSyncTriggers {
+		triggerList[i] = "'" + t + "'"
+	}
+	inClause := "'discussion_log'," +
+		"'_aipmc_sync_state','_aipmc_sync_revisions','_aipmc_sync_outbox','_aipmc_sync_shadow','_aipmc_sync_conflicts','_aipmc_fts_queue','commit_tasks'," +
+		strings.Join(triggerList, ",")
 	err := d.QueryRow(`SELECT
-  COALESCE(SUM(CASE WHEN name='discussion_log' THEN 1 ELSE 0 END),0),
-  COALESCE(SUM(CASE WHEN name IN ('_aipmc_sync_state','_aipmc_sync_revisions','_aipmc_sync_outbox','_aipmc_sync_shadow','_aipmc_sync_conflicts','_aipmc_fts_queue','commit_tasks') THEN 1 ELSE 0 END),0)
- FROM sqlite_master WHERE type='table' AND name IN
- ('discussion_log','_aipmc_sync_state','_aipmc_sync_revisions','_aipmc_sync_outbox','_aipmc_sync_shadow','_aipmc_sync_conflicts','_aipmc_fts_queue','commit_tasks')`).
-		Scan(&hasDiscussion, &syncCount)
+  COALESCE(SUM(CASE WHEN type='table' AND name='discussion_log' THEN 1 ELSE 0 END),0),
+  COALESCE(SUM(CASE WHEN type='table' AND name IN ('_aipmc_sync_state','_aipmc_sync_revisions','_aipmc_sync_outbox','_aipmc_sync_shadow','_aipmc_sync_conflicts','_aipmc_fts_queue','commit_tasks') THEN 1 ELSE 0 END),0),
+  COALESCE(SUM(CASE WHEN type='trigger' AND name IN (`+strings.Join(triggerList, ",")+`) THEN 1 ELSE 0 END),0)
+ FROM sqlite_master WHERE name IN (`+inClause+`)`).Scan(&hasDiscussion, &syncCount, &triggerCount)
 	if err != nil {
 		return false, err
 	}
 	if hasDiscussion == 0 {
 		return false, nil
 	}
-	return syncCount < len(requiredSyncTables), nil
+	return syncCount < len(requiredSyncTables) || triggerCount < len(requiredSyncTriggers), nil
 }
 
 // OpenVectors opens the separate embeddings database.
@@ -445,6 +474,13 @@ func EnsureSchema(d *sql.DB) error {
 }
 
 func ensureSchema(d *sql.DB, repoRoot string) error {
+	// Never downgrade a database created by a newer binary (Bootstrap calls
+	// ensureSchema directly, bypassing ensureSchemaIfNeeded's guard).
+	if v, verr := schemaVersion(d); verr != nil {
+		return fmt.Errorf("read schema version: %w", verr)
+	} else if v > SCHEMA_VERSION {
+		return &SchemaTooNewError{DBVersion: v, BinaryVersion: SCHEMA_VERSION}
+	}
 	// 2026-12-29 事故回顾：替换 dist/aipmc 后，一个仍在运行的 hook 用新二进制
 	// 打开旧库，触发了 v9→v13 一次性迁移。当时靠人工提前备份才安全；现在把
 	// 「迁移前自动 VACUUM INTO 备份」做进打开路径，任何一次 schema 变更前都先

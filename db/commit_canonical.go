@@ -1358,57 +1358,16 @@ func RekeyCommitID(d *sql.DB, oldID, newHash string) error {
 	// If this commit/link is already part of sync state, changing its hash
 	// would orphan the old server key and cannot be auto-converged safely.
 	// Refuse before any writes; the caller can create a fresh commit record.
-	if captureEnabled {
-		oldCommitKey, kerr := txJSONArray(tx, oldID)
-		if kerr != nil {
-			return kerr
-		}
-		if synced, serr := syncStateHasRecord(tx, "commits", oldCommitKey); serr != nil {
+	// Refuse hash changes for any commit already represented in sync state,
+	// regardless of whether capture is currently enabled (e.g. after
+	// `sync disable`, where outbox/revisions are preserved). Gating this on
+	// enabled==1 let a disabled device rekey K1→K2 locally while the server
+	// and peers stayed on K1.
+	if hadSyncState {
+		if msg, serr := commitSyncStateRefusal(tx, oldID, taskIDs); serr != nil {
 			return serr
-		} else if synced {
-			return fmt.Errorf("commit %s is already part of sync state; changing commit_hash is not supported (create a new commit record instead)", oldID)
-		}
-		for _, tid := range taskIDs {
-			oldTKey, kerr := txJSONArray(tx, oldID, tid)
-			if kerr != nil {
-				return kerr
-			}
-			if synced, serr := syncStateHasRecord(tx, "commit_tasks", oldTKey); serr != nil {
-				return serr
-			} else if synced {
-				return fmt.Errorf("commit %s task relation is already part of sync state; changing commit_hash is not supported", oldID)
-			}
-		}
-		if ok, lerr := txTableExists(tx, "links"); lerr != nil {
-			return lerr
-		} else if ok {
-			lrows, lqerr := tx.Query(`SELECT source_type, source_id, relation, target_type, target_id FROM links
- WHERE (source_type='commit' AND source_id=?) OR (target_type='commit' AND target_id=?)`, oldID, oldID)
-			if lqerr != nil {
-				return lqerr
-			}
-			var lkeys []string
-			for lrows.Next() {
-				var st, sid, rel, tt, tid string
-				if err := lrows.Scan(&st, &sid, &rel, &tt, &tid); err != nil {
-					lrows.Close()
-					return err
-				}
-				k, kerr := linkSemanticKey(tx, st, sid, rel, tt, tid)
-				if kerr != nil {
-					lrows.Close()
-					return kerr
-				}
-				lkeys = append(lkeys, k)
-			}
-			lrows.Close()
-			for _, k := range lkeys {
-				if synced, serr := syncStateHasRecord(tx, "links", k); serr != nil {
-					return serr
-				} else if synced {
-					return fmt.Errorf("a link referencing commit %s is already part of sync state; changing commit_hash is not supported", oldID)
-				}
-			}
+		} else if msg != "" {
+			return errors.New(msg)
 		}
 	}
 	merged := mergeCommitRows([]commitMigrationRow{*oldRow}, cid, newHash, taskIDs)
@@ -1479,4 +1438,113 @@ func RekeyCommitID(d *sql.DB, oldID, newHash string) error {
 		return err
 	}
 	return nil
+}
+
+// commitSyncStateRefusal reports why changing the commit's hash is unsafe
+// (commit key, any task relation, or a referencing link is recorded in sync
+// state). Returns "" when the commit is not part of sync state.
+func commitSyncStateRefusal(tx *sql.Tx, oldID string, taskIDs []string) (string, error) {
+	oldCommitKey, kerr := txJSONArray(tx, oldID)
+	if kerr != nil {
+		return "", kerr
+	}
+	if synced, serr := syncStateHasRecord(tx, "commits", oldCommitKey); serr != nil {
+		return "", serr
+	} else if synced {
+		return fmt.Sprintf("commit %s is already part of sync state; changing commit_hash is not supported (create a new commit record instead)", oldID), nil
+	}
+	for _, tid := range taskIDs {
+		oldTKey, kerr := txJSONArray(tx, oldID, tid)
+		if kerr != nil {
+			return "", kerr
+		}
+		if synced, serr := syncStateHasRecord(tx, "commit_tasks", oldTKey); serr != nil {
+			return "", serr
+		} else if synced {
+			return fmt.Sprintf("commit %s task relation is already part of sync state; changing commit_hash is not supported", oldID), nil
+		}
+	}
+	if ok, lerr := txTableExists(tx, "links"); lerr != nil {
+		return "", lerr
+	} else if ok {
+		lrows, lqerr := tx.Query(`SELECT source_type, source_id, relation, target_type, target_id FROM links
+ WHERE (source_type='commit' AND source_id=?) OR (target_type='commit' AND target_id=?)`, oldID, oldID)
+		if lqerr != nil {
+			return "", lqerr
+		}
+		var lkeys []string
+		for lrows.Next() {
+			var st, sid, rel, tt, tid string
+			if err := lrows.Scan(&st, &sid, &rel, &tt, &tid); err != nil {
+				lrows.Close()
+				return "", err
+			}
+			k, kerr := linkSemanticKey(tx, st, sid, rel, tt, tid)
+			if kerr != nil {
+				lrows.Close()
+				return "", kerr
+			}
+			lkeys = append(lkeys, k)
+		}
+		lrows.Close()
+		for _, k := range lkeys {
+			if synced, serr := syncStateHasRecord(tx, "links", k); serr != nil {
+				return "", serr
+			} else if synced {
+				return fmt.Sprintf("a link referencing commit %s is already part of sync state; changing commit_hash is not supported", oldID), nil
+			}
+		}
+	}
+	return "", nil
+}
+
+// CommitHasSyncState reports whether the commit (or one of its task relations
+// or links referencing it) is recorded in local sync state — independent of
+// whether capture is currently enabled. Used to refuse clearing commit_hash on
+// a synced commit (which would silently stop sync capture for the row).
+func CommitHasSyncState(d *sql.DB, id string) (bool, error) {
+	tx, err := d.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	var n int
+	if err := tx.QueryRow("SELECT COUNT(*) FROM _aipmc_sync_state WHERE id=1").Scan(&n); err != nil {
+		return false, err
+	}
+	if n == 0 {
+		return false, nil
+	}
+	seen := map[string]bool{}
+	var taskIDs []string
+	rows, qerr := tx.Query(`SELECT task_id FROM commit_tasks WHERE commit_id=?`, id)
+	if qerr != nil {
+		return false, qerr
+	}
+	for rows.Next() {
+		var tid string
+		if err := rows.Scan(&tid); err != nil {
+			rows.Close()
+			return false, err
+		}
+		if tid != "" && !seen[tid] {
+			seen[tid] = true
+			taskIDs = append(taskIDs, tid)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return false, err
+	}
+	rows.Close()
+	var legacy sql.NullString
+	if err := tx.QueryRow(`SELECT task_id FROM commits WHERE id=?`, id).Scan(&legacy); err != nil {
+		if !errors.Is(err, sql.ErrNoRows) {
+			return false, err
+		}
+	} else if legacy.Valid && legacy.String != "" && !seen[legacy.String] {
+		taskIDs = append(taskIDs, legacy.String)
+	}
+	msg, rerr := commitSyncStateRefusal(tx, id, taskIDs)
+	return msg != "", rerr
 }

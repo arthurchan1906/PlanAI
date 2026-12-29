@@ -365,12 +365,7 @@ func AppendTaskNote(projectPath string, taskID, content string) (map[string]any,
 	}
 	defer db.Close()
 	noteID := u.Slug("task-note")
-	if err := retryOnBusy(func() error {
-		tx, err := db.Begin()
-		if err != nil {
-			return err
-		}
-		defer tx.Rollback()
+	if err := writeTx(db, func(tx *sql.Tx) error {
 		result, err := tx.Exec(`UPDATE tasks SET last_note = CASE WHEN last_note = '' THEN ?
 			ELSE rtrim(last_note, char(10)) || char(10) || char(10) || ? END, updated_at = ? WHERE id = ?`,
 			content, content, u.Today(), taskID)
@@ -385,7 +380,7 @@ func AppendTaskNote(projectPath string, taskID, content string) (map[string]any,
 		if _, err := tx.Exec("INSERT INTO task_notes (id, task_id, content, mode, created_at) VALUES (?, ?, ?, ?, ?)", noteID, taskID, content, "append", u.NowISO()); err != nil {
 			return err
 		}
-		return tx.Commit()
+		return nil
 	}); err != nil {
 		return nil, err
 	}
@@ -1059,7 +1054,10 @@ func BatchCreateCommits(projectPath, taskID, branch, status, testStatus, reviewS
 		}
 	}
 
+	preFailed := result.Failed
+	attemptSuccess, attemptFailed := 0, 0
 	err = writeTx(db, func(tx *sql.Tx) error {
+		attemptSuccess, attemptFailed = 0, 0
 		now := u.NowISO()
 		for i, item := range items {
 			commitHash := canonicalHashes[i]
@@ -1089,24 +1087,24 @@ func BatchCreateCommits(projectPath, taskID, branch, status, testStatus, reviewS
 				if len(upd) > 0 {
 					args = append(args, now, existingID)
 					if _, uerr := tx.Exec("UPDATE commits SET "+strings.Join(upd, ", ")+", updated_at = ? WHERE id = ?", args...); uerr != nil {
-						result.Failed++
+						attemptFailed++
 						result.Details[i] = BatchRecordItem{Index: i, Success: false, Error: uerr.Error()}
 						continue
 					}
 				}
 				if _, lerr := linkCommitTaskTx(tx, existingID, taskID, now); lerr != nil {
-					result.Failed++
+					attemptFailed++
 					result.Details[i] = BatchRecordItem{Index: i, Success: false, Error: lerr.Error()}
 					continue
 				}
 				u.LogShared("MCP", "tool=aipm_record_commits status=dedup id=%s task=%s", existingID, taskID)
-				result.Success++
+				attemptSuccess++
 				result.Details[i] = BatchRecordItem{Index: i, Success: true, ID: existingID}
 				continue
 			}
 			id, ierr := canonicalCommitIDForHash(tx, commitHash)
 			if ierr != nil {
-				result.Failed++
+				attemptFailed++
 				result.Details[i] = BatchRecordItem{Index: i, Success: false, Error: ierr.Error()}
 				continue
 			}
@@ -1116,20 +1114,24 @@ func BatchCreateCommits(projectPath, taskID, branch, status, testStatus, reviewS
 			}
 			if _, ierr := tx.Exec("INSERT INTO commits (id, title, summary, evidence_summary, review_notes, branch, commit_hash, task_id, decision_id, status, test_status, review_status, files_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
 				id, item.Title, item.Summary, "", "", branch, commitHash, taskID, "", status, testStatus, reviewStatus, filesJSON, now, now); ierr != nil {
-				result.Failed++
+				attemptFailed++
 				result.Details[i] = BatchRecordItem{Index: i, Success: false, Error: ierr.Error()}
 				continue
 			}
 			if _, lerr := linkCommitTaskTx(tx, id, taskID, now); lerr != nil {
-				result.Failed++
+				attemptFailed++
 				result.Details[i] = BatchRecordItem{Index: i, Success: false, Error: lerr.Error()}
 				continue
 			}
-			result.Success++
+			attemptSuccess++
 			result.Details[i] = BatchRecordItem{Index: i, Success: true, ID: id}
 		}
 		return nil
 	})
+	if err == nil {
+		result.Success += attemptSuccess
+		result.Failed = preFailed + attemptFailed
+	}
 	if err != nil {
 		return nil, fmt.Errorf("commit tx: %w", err)
 	}
@@ -1265,8 +1267,6 @@ func UpdateCommitFor(projectPath, id string, payload map[string]any) (map[string
 		// 完整性收口：UpdateCommitFor 通用写路径也接受 commit_hash，
 		// 非空则校验格式，封死把脏 hash 写回。
 		if col == "commit_hash" {
-			// 空串 = 清空允许：历史脏数据/修正操作会刻意把 hash 清成空，
-			// 只对「非空」字段校验格式，不影响清空语义。
 			if s, ok := v.(string); ok && s != "" {
 				if !validCommitHash(s) {
 					return nil, fmt.Errorf("invalid commit_hash %q: must be 4-64 lowercase hex (git object hash)", s)
@@ -1290,6 +1290,17 @@ func UpdateCommitFor(projectPath, id string, payload map[string]any) (map[string
 						existingID = want
 						existing["id"] = want
 					}
+				}
+			} else {
+				// Clearing commit_hash (empty string / null) on a commit that is
+				// already part of sync state would silently stop capture (the
+				// commit triggers filter on new.commit_hash) and leave the
+				// server/peers on the old hash. Refuse for synced rows; keep
+				// allowing it for purely local dirty rows.
+				if synced, serr := pmdb.CommitHasSyncState(db, existingID); serr != nil {
+					return nil, serr
+				} else if synced {
+					return nil, fmt.Errorf("commit %s is already part of sync state; clearing commit_hash is not supported (create a new commit record instead)", existingID)
 				}
 			}
 		}
@@ -3799,18 +3810,18 @@ func getTask(projectPath, id string) (map[string]any, error) {
 		return nil, err
 	}
 	commits, _ := ListCommitsFor(projectPath, "", id, "", "", 0)
-	approved, verified := 0, 0
+	approved := 0
 	for _, c := range commits {
 		s, _ := c["status"].(string)
 		rs, _ := c["review_status"].(string)
-		ts, _ := c["test_status"].(string)
 		if (s == "committed" || s == "merged") && rs == "approved" {
 			approved++
-			if ts == "passed" {
-				verified++
-			}
 		}
 	}
+	// can_mark_done must match the actual write-side done-gate predicate
+	// (db.VerifiedCommitWhere via verifiedCountSQL): approved/auto, passed/auto
+	// and a full syncable hash — not the old inline approved+passed check.
+	verified := countVerifiedCommits(db, id)
 	task["linked_commits"] = commits
 	task["closure"] = map[string]any{"linked_commit_count": len(commits), "approved_commit_count": approved, "verified_approved_commit_count": verified, "can_mark_done": verified > 0}
 	notes, _ := listTaskNotes(db, id, 20)

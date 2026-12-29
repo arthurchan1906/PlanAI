@@ -12,19 +12,19 @@ import (
 
 // Bundle holds raw store data for one HTTP request; load methods are lazy.
 type Bundle struct {
-	tasks     []store.Task
-	commits   []map[string]any
-	bugs      []map[string]any
-	ideas     []map[string]any
-	docs      []map[string]any
-	decisions []map[string]any
-	visions   []map[string]any
-	roadmaps  []map[string]any
-	plans     []map[string]any
+	tasks      []store.Task
+	commits    []map[string]any
+	bugs       []map[string]any
+	ideas      []map[string]any
+	docs       []map[string]any
+	decisions  []map[string]any
+	visions    []map[string]any
+	roadmaps   []map[string]any
+	plans      []map[string]any
 	principles []map[string]any
-	canon     map[string]any
-	daily     map[string]any
-	taskNotes []map[string]any
+	canon      map[string]any
+	daily      map[string]any
+	taskNotes  []map[string]any
 
 	taskTitles     map[string]string
 	decisionTitles map[string]string
@@ -68,7 +68,15 @@ func (b *Bundle) loadCommits() {
 	u.LogIgnore("WEB", err)
 	for _, c := range b.commits {
 		b.commitTitles[u.Str(c["id"])] = u.Str(c["title"])
-		if tid := u.Str(c["task_id"]); tid != "" {
+		// commit_tasks is authoritative (multi-task); fall back to the legacy
+		// single task_id mirror only when no task_ids list is present.
+		if ids, ok := c["task_ids"].([]string); ok && len(ids) > 0 {
+			for _, tid := range ids {
+				if tid != "" {
+					b.commitsByTask[tid] = append(b.commitsByTask[tid], c)
+				}
+			}
+		} else if tid := u.Str(c["task_id"]); tid != "" {
 			b.commitsByTask[tid] = append(b.commitsByTask[tid], c)
 		}
 	}
