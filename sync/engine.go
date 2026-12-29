@@ -1,8 +1,10 @@
 package sync
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -469,25 +471,88 @@ func (e *Engine) PushOnce(ctx context.Context, limit int) (pushSummary, error) {
 	if len(pending) == 0 {
 		return sum, nil
 	}
-	pending = trimPendingToPushLimits(pending)
-	ops := make([]Op, len(pending))
-	for i, p := range pending {
-		ops[i] = p.op
-	}
-	sum.Sent = len(ops)
-	res, err := e.Client.Push(ctx, e.ProjectID, SchemaVersion, e.BaselineEpoch, ops)
-	if err != nil {
-		if seq, ep, ok := epochMismatchFromErr(err); ok {
-			return sum, rebindErr(e.ProjectID, NormalizeEpoch(e.BaselineEpoch), NormalizeEpoch(ep), seq)
+	var normal, large []pendingOp
+	for _, p := range pending {
+		// Chunked uploads are applied as an isolated op; keep txn-group ops in
+		// the normal batch so txn atomicity is preserved (real records are far
+		// below the 7MiB batch cap, so this only affects pathological txn ops).
+		if p.op.Payload != nil && len(*p.op.Payload) > pushChunkThreshold && p.op.TxnID == "" {
+			large = append(large, p)
+		} else {
+			normal = append(normal, p)
 		}
-		return sum, err
 	}
-	if res.BaselineEpoch != 0 && NormalizeEpoch(res.BaselineEpoch) != NormalizeEpoch(e.BaselineEpoch) {
-		return sum, rebindErr(e.ProjectID, NormalizeEpoch(e.BaselineEpoch), NormalizeEpoch(res.BaselineEpoch), res.BaselineSeq)
+	var applyPending []pendingOp
+	var results []OpResult
+	var lastRes PushResult
+	if len(normal) > 0 {
+		normal = trimPendingToPushLimits(normal)
+		ops := make([]Op, len(normal))
+		for i, p := range normal {
+			ops[i] = p.op
+		}
+		sum.Sent += len(ops)
+		res, err := e.Client.Push(ctx, e.ProjectID, SchemaVersion, e.BaselineEpoch, ops)
+		if err != nil {
+			if seq, ep, ok := epochMismatchFromErr(err); ok {
+				return sum, rebindErr(e.ProjectID, NormalizeEpoch(e.BaselineEpoch), NormalizeEpoch(ep), seq)
+			}
+			return sum, err
+		}
+		if res.BaselineEpoch != 0 && NormalizeEpoch(res.BaselineEpoch) != NormalizeEpoch(e.BaselineEpoch) {
+			return sum, rebindErr(e.ProjectID, NormalizeEpoch(e.BaselineEpoch), NormalizeEpoch(res.BaselineEpoch), res.BaselineSeq)
+		}
+		if len(res.Results) != len(ops) {
+			return sum, fmt.Errorf("push response has %d results for %d ops", len(res.Results), len(ops))
+		}
+		applyPending = append(applyPending, normal...)
+		results = append(results, res.Results...)
+		lastRes = res
 	}
-	if len(res.Results) != len(ops) {
-		return sum, fmt.Errorf("push response has %d results for %d ops", len(res.Results), len(ops))
+	// Large payloads: upload in transport chunks; the final chunk applies the
+	// op and returns its normal PushResult.
+	for _, p := range large {
+		payload := *p.op.Payload
+		total := (len(payload) + pushChunkSize - 1) / pushChunkSize
+		var final PushResult
+		for idx := 0; idx < total; idx++ {
+			lo := idx * pushChunkSize
+			hi := lo + pushChunkSize
+			if hi > len(payload) {
+				hi = len(payload)
+			}
+			pr, err := e.Client.PushChunk(ctx, e.ProjectID, SchemaVersion, e.BaselineEpoch, PushChunkRequest{
+				ChunkID: p.op.OpID, Index: idx, Total: total,
+				Table: p.op.Table, Key: p.op.Key, Op: p.op.Op, BaseVersion: p.op.BaseVersion, TxnID: p.op.TxnID,
+				Data: base64.StdEncoding.EncodeToString([]byte(payload[lo:hi])),
+			})
+			if err != nil {
+				if seq, ep, ok := epochMismatchFromErr(err); ok {
+					return sum, rebindErr(e.ProjectID, NormalizeEpoch(e.BaselineEpoch), NormalizeEpoch(ep), seq)
+				}
+				return sum, err
+			}
+			if pr.BaselineEpoch != 0 && NormalizeEpoch(pr.BaselineEpoch) != NormalizeEpoch(e.BaselineEpoch) {
+				return sum, rebindErr(e.ProjectID, NormalizeEpoch(e.BaselineEpoch), NormalizeEpoch(pr.BaselineEpoch), pr.BaselineSeq)
+			}
+			final = pr
+		}
+		if len(final.Results) != 1 {
+			return sum, fmt.Errorf("chunked push response has %d results for 1 op", len(final.Results))
+		}
+		if final.Results[0].Status == "chunk_pending" {
+			return sum, fmt.Errorf("chunked push did not complete")
+		}
+		sum.Sent++
+		applyPending = append(applyPending, p)
+		results = append(results, final.Results[0])
+		lastRes = final
 	}
+	if len(applyPending) == 0 {
+		return sum, nil
+	}
+	pending = applyPending
+	res := PushResult{Results: results, HeadSeq: lastRes.HeadSeq, BaselineSeq: lastRes.BaselineSeq, BaselineEpoch: lastRes.BaselineEpoch}
 	tx, err := e.DB.Begin()
 	if err != nil {
 		return sum, err
@@ -903,6 +968,29 @@ func (e *Engine) PullOnce(ctx context.Context, limit int) (pullSummary, error) {
 	}
 	if res.BaselineEpoch != 0 && NormalizeEpoch(res.BaselineEpoch) != NormalizeEpoch(e.BaselineEpoch) {
 		return sum, rebindErr(e.ProjectID, NormalizeEpoch(e.BaselineEpoch), NormalizeEpoch(res.BaselineEpoch), res.BaselineSeq)
+	}
+	// Reassemble large payloads delivered as chunked placeholders.
+	for i := range res.Changes {
+		ch := &res.Changes[i]
+		if ch.ChunkTotal <= 0 {
+			continue
+		}
+		var buf bytes.Buffer
+		for idx := 0; idx < ch.ChunkTotal; idx++ {
+			part, total, err := e.Client.PullChunk(ctx, e.ProjectID, ch.Seq, idx, e.BaselineEpoch)
+			if err != nil {
+				if seq, ep, ok := epochMismatchFromErr(err); ok {
+					return sum, rebindErr(e.ProjectID, NormalizeEpoch(e.BaselineEpoch), NormalizeEpoch(ep), seq)
+				}
+				return sum, err
+			}
+			if total != ch.ChunkTotal {
+				return sum, fmt.Errorf("pull chunk total changed for seq %d: %d != %d", ch.Seq, total, ch.ChunkTotal)
+			}
+			buf.Write(part)
+		}
+		payload := buf.String()
+		ch.Payload = &payload
 	}
 	sum.Fetched = len(res.Changes)
 	sum.HasMore = res.HasMore

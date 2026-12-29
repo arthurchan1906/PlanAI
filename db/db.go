@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -2302,7 +2303,14 @@ func LoadProjects() map[string]ProjectEntry {
 // OS-level advisory file lock (flock on Unix, LockFileEx on Windows). The lock
 // is released automatically if a process crashes, and waiting blocks instead
 // of timing out on a leftover lock file.
+var projectsFileMu sync.Mutex
+
 func withProjectsLock(fn func() error) error {
+	// Windows LockFileEx locks are process-scoped for same-process handles on
+	// some path combinations; serialize goroutines in-process too so
+	// concurrent SaveProject calls cannot race the temp-file rename.
+	projectsFileMu.Lock()
+	defer projectsFileMu.Unlock()
 	path := projectsPath()
 	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
 		return err
@@ -2341,11 +2349,35 @@ func writeProjectsFile(projects map[string]ProjectEntry) error {
 		os.Remove(tmpName)
 		return err
 	}
-	if err := os.Rename(tmpName, path); err != nil {
+	if err := replaceRegistryFile(tmpName, path); err != nil {
 		os.Remove(tmpName)
 		return err
 	}
 	return nil
+}
+
+// replaceRegistryFile replaces projects.json with tmpName. On Windows a
+// rename over an existing file can transiently fail (Access denied while a
+// reader/AV has the destination open); retry briefly, then fall back to
+// remove+rename under the registry lock.
+func replaceRegistryFile(tmpName, path string) error {
+	var lastErr error
+	for i := 0; i < 5; i++ {
+		if err := os.Rename(tmpName, path); err == nil {
+			return nil
+		} else {
+			lastErr = err
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if runtime.GOOS == "windows" {
+		if _, err := os.Stat(path); err == nil {
+			if rmErr := os.Remove(path); rmErr == nil {
+				return os.Rename(tmpName, path)
+			}
+		}
+	}
+	return lastErr
 }
 
 func sortedProjects(raw map[string]ProjectEntry, dropMissing bool) []ProjectEntry {
