@@ -115,12 +115,15 @@ aipmc sync resolve <id> --discard-local   # 仅 err-* 毒丸
   `baseline.db` 回填新表 revisions/current；M3 还会原地迁移旧 baseline 的 commits
   canonical id / `commit_tasks` / 引用与 link id，并重写服务端 links 状态键、刷新
   `baseline.json` 的 sha256/size。客户端 `EnsureSchema` 补齐 sync 触发器并补种
-  tasks/task_notes/commits/commit_tasks revisions v1。
-  `AIPMC_REAL_E2E=1` 的 `TestRealServerUpgradeBackfillE2E` 与
-  `TestRealServerV12BaselineMigrationE2E` / `TestRealServerCommitsSyncE2E`
-  覆盖新旧路径（前者在真实 server 的 v12 baseline 文件上触发 commit canonical 化、
-  commit_tasks/links 迁移、sidecar digest 刷新，并验证新设备 Bind 成功）。
-- `sync enable` 前 outbox 必须为空；`bind` 会拒绝仍在运行的数据库实例（WAL 非空）。
+  tasks/task_notes/commits/commit_tasks revisions（版本取本地 `.pmai/sync.json` 的
+  `baseline_seq`，缺省 1）。
+  `AIPMC_REAL_E2E=1` 的 `TestRealServerUpgradeBackfillE2E` / `TestRealServerV12BaselineMigrationE2E` /
+  `TestRealServerCommitsSyncE2E` / `TestRealServerRebaselineE2E` 覆盖新旧路径（v12 baseline 上触发
+  commit canonical 化、commit_tasks/links 迁移、sidecar digest 刷新，并验证新设备 Bind 成功）。
+- `sync enable` 前 outbox 必须为空。`bind` 只做尽力检测（`pmai.db-wal` 非空或 `BEGIN IMMEDIATE`
+  冲突才拒绝）：**空闲但持有连接的 serve / agent / MCP 进程可能检测不到**，随后 rename 换
+  inode 会让旧进程继续写已归档的库（编辑从活动库“消失”）。因此 `sync bind`（含 rebind）前
+  **务必先停掉 `aipmc serve` 与各 `aipmc agent ...`/MCP 进程**。
 - 日志：`aipmc serve` / `sync` 的同步事件经 `u.LogShared("SYNC", ...)` 写入
   `<项目>/.pmai/logs/aipmc.log`（`grep '\[SYNC\]'`）。
 - 回归：
@@ -211,8 +214,9 @@ aipmc-server sync rebaseline --server http://127.0.0.1:8787 --token "$AIPMC_SYNC
 1. 各设备先 `aipmc sync status` 确认本地 `outbox` 为 0（未推变更会在 rebind 时重放，
    但先同步更省事）。
 2. 服务端执行 rebaseline（先预览：`baseline_seq/head_seq/baseline_epoch/changes_count`）。
-3. 各设备更新二进制后执行 `aipmc sync bind --yes`（`--project-id/--server/--token` 缺省
-   取本机 `.pmai/sync.json` 与 `ResolveToken`，无需重复传参）：旧库归档为
+3. **先停掉该设备上的 `aipmc serve` 与各 `aipmc agent ...`/MCP 进程**（见 §8 说明），
+   再执行 `aipmc sync bind --yes`（`--project-id/--server/--token` 缺省取本机
+   `.pmai/sync.json` 与 `ResolveToken`，无需重复传参）：旧库归档为
    `pmai.db.discarded-<ts>`，新基线装入，同时保留/重放本地数据（见 11.3）。
 4. 重启 `aipmc serve` 后 `aipmc sync status` 应无 `rebind_required`，`sync` 恢复。
 
@@ -271,6 +275,17 @@ rebaseline 崩溃恢复：staging + `rebaseline.pending.json` 标记 + `Store.Op
   epoch）。此时不要直接重复 `sync bind`（会以新库为 old 再归档一次，不能自动找回首次归档里
   的本地数据）：先停进程，从 `.discarded-<ts>` 取回本地数据，或把它放回
   `.pmai/data/pmai.db`（连同旧的 `sync.json`）后再重试。
+- 大 txn 组：客户端 `PushOnce` 会把超过服务端上限（>1000 ops / >8MiB body）的
+  `txn_id` 组按 rowid 顺序拆成 `<txn>~1`、`<txn>~2` … 子组分别推送（每组仍原子），
+  单次请求再按整组前缀裁剪到上限内；否则整组会永久 413 把 outbox 卡死。
+- 服务端 push 校验（2026-12-29 审核补强）：`capture=full` payload 的列集合必须与注册表
+  完全一致（缺列/多列 → 该 op `error`，M2-DESIGN §8）；`record_key` 分量必须全是字符串且与
+  payload PK 字符串一致（`capture=key` 同样校验 PK）；`delete` 要求该 key 在服务端有
+  revision（不存在 → `error: delete of unknown key`）；`commits` 的 record_key 必须是
+  canonical id。冲突响应 `current_version=0`（服务端没有该 key，例如旧库补种 revision 的
+  行）时，客户端不再落不可解的 version-0 冲突，而是把 outbox 重定到 base 0 自动重推
+  （delete 则直接完成）；`commit_tasks` 因父 commit 不存在被拒时，客户端会自动把本地
+  commit 插入（base 0）排在关系之前重试。
 - 服务端 changes 保留期：**不自动删除**；`aipmc-server serve --changes-warn-rows N`（默认
   50000，0 关）超阈值记日志（限频）并在 status 报 `changes_warn=true`；
   `changes_count = head_seq - baseline_seq`；`changes_bytes` 仅 status 现算。
@@ -295,7 +310,9 @@ rebaseline 崩溃恢复：staging + `rebaseline.pending.json` 标记 + `Store.Op
 
 ### 12.1 done-gate 跨端语义（2026-12-29 补强，task-20261229-111925-aca634）
 
-- **本地写入口径收紧**：`store.verifiedCountSQL` 与同步过滤器同源（`db.VerifiedCommitWhere`）：
+- **本地写入口径收紧**：`store.verifiedCountSQL` 使用 `db.VerifiedCommitWhere` 谓词（与同步
+  过滤条件相同，但哈希过滤文本目前在 `db/commit_gate.go`、`sync/engine.go`、`syncsvc/registry.go`
+  三处各自维护，修改时需三处同步）：
   只有 `committed/merged` + `approved/auto` + `passed/auto` 且 `commit_hash` 为**完整 40/64
   位小写 hex** 的 commit 才算 verified。空 hash 无法溯源；短/非 hex hash 永不同步——它们
   以前能让本地任务变 done 并把 `status=done` 同步到对端（对端没有任何 commit 证据）。
@@ -303,9 +320,12 @@ rebaseline 崩溃恢复：staging + `rebaseline.pending.json` 标记 + `Store.Op
   行、`commit_tasks` 行、`commits` 行关联的 task_id）重跑 done-gate；仍是 `status=done`
   但无 verified 同步 commit 的任务计入 `WorkerStats.DoneGateViolations` 并写
   `[DONE-GATE] cross-device violation` 日志（只标记，不阻断同步、不改写任务行）。
-- **字段合并回落冲突**：push 自动三方合并时，若合并结果把非 done 的本地任务变成 `done`
-  且本地没有 verified 同步 commit，则把 `status` 当作字段冲突交人工 `sync resolve` 处理，
-  不再静默接受。
+- **字段合并回落冲突**：push 自动三方合并、`resolve --select`（field_select）与 rebind 的
+  field3 重放合并都会检查：若合并结果把非 done 的本地任务变成 `done` 且本地没有 verified
+  同步 commit，则把 `status` 当作（合成）字段冲突——`--select` 必须对 `status` 显式选
+  `local`（保持 todo）或 `remote`（明确人工接受 done），不再静默接受。
+- **可观测口径**：`store.getTask` 的 `closure.can_mark_done` 与 `verified_approved_commit_count`
+  已改用同一 `verifiedCountSQL` 谓词（approved/auto、passed/auto、完整 40/64 小写 hex）。
 - 说明：合法的多设备流程下（A 用 full-hash commit 过 gate → 推 commit/commit_tasks →
   标 done），对端追平后一定满足 gate；重跑捕获的是遗留/异常数据（历史 done 无证据、旧版
   短 hash 产生的 done、异常客户端）。
@@ -318,5 +338,8 @@ rebaseline 崩溃恢复：staging + `rebaseline.pending.json` 标记 + `Store.Op
   在关系行全删后会回退到旧镜像，把已删关系“复活”。
 - **commit 删除级联（写入口硬前置）**：当前没有对外 commit 删除入口；将来任何新增的删除
   入口必须在同一事务里先删 `commit_tasks` 再删 `commits`（静态不变量
-  `store.TestWriteInvariants` 已锁：含 `DELETE FROM commits` 的非测试文件必须同时含
-  `DELETE FROM commit_tasks`），并重新计算引用。
+  `store.TestWriteInvariants` 已锁：含 `DELETE FROM commits`——正则匹配带 `main.` 前缀/引号/
+  空白变体的写法——的非测试文件必须同时含 `DELETE FROM commit_tasks`；该静态检查不校验
+  语句顺序/同事务，新增入口仍需人工复核），并重新计算引用。
+- **update vs 远端删除冲突**：`current_version>0` 且 `remote_json=nil` 视为远端已删除；
+  `sync resolve <id> --accept-remote` 会删除本地行并把 revision 标为 deleted。
