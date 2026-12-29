@@ -1045,7 +1045,11 @@ func serveCommand() int {
 	syncCtl := &syncWorkerController{}
 	apiHandler := gateway.NewHandler(projectPath, newAPIHandler(projectPath, syncCtl), gwManager)
 	srv := web.NewServer(staticFS, apiHandler, "127.0.0.1", webPort, proxyHandler, projectName, projectPath)
-	if opts.diagnosticWS || os.Getenv("AIPMC_RETIRE_LOCAL_WEB") == "1" {
+	// R6: the legacy full local Web is retired by default; only the
+	// diagnostic page + /pmai APIs + /__proxy debug routes remain. Set
+	// AIPMC_LEGACY_LOCAL_WEB=1 to temporarily re-enable the old full UI.
+	legacyLocalWeb := os.Getenv("AIPMC_LEGACY_LOCAL_WEB") == "1"
+	if opts.diagnosticWS || !legacyLocalWeb {
 		srv.SetDiagnosticOnly(true)
 	}
 	defer gwManager.Close()
