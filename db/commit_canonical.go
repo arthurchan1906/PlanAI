@@ -1437,7 +1437,10 @@ func RekeyCommitID(d *sql.DB, oldID, newHash string) error {
 	// the rewrite itself, and `INSERT ... ON CONFLICT DO NOTHING` on an existing
 	// commit_tasks row would not fire the trigger, so relying on the triggers
 	// here would silently lose the sync op.
-	if captureEnabled {
+	// Only full 40/64-char SHAs enter the sync registry. A rekey to a short
+	// hash must stay local-only; otherwise the explicit insert below would
+	// poison the outbox and be rejected by the server validator.
+	if captureEnabled && isFullCommitHash(newHash) {
 		newKey, kerr := txJSONArray(tx, cid)
 		if kerr != nil {
 			return kerr

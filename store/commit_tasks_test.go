@@ -254,3 +254,31 @@ func TestUpdateCommitHashRejectsAlreadySyncedCommit(t *testing.T) {
 		t.Fatalf("row changed after rejected rekey: (%s,%s)", gotID, gotHash)
 	}
 }
+
+func TestRekeyShortHashStaysLocalWhenSyncEnabled(t *testing.T) {
+	setupProjectDB(t)
+	insertLegacyCommit(t, "commit-legacy", "abc1234", "task-1")
+	d, err := pmdb.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`UPDATE _aipmc_sync_state SET enabled=1 WHERE id=1`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := UpdateCommitFor("", "commit-legacy", map[string]any{"commit_hash": "abc1234"}); err != nil {
+		t.Fatalf("UpdateCommitFor short hash: %v", err)
+	}
+	var outbox int
+	if err := d.QueryRow("SELECT COUNT(*) FROM _aipmc_sync_outbox").Scan(&outbox); err != nil || outbox != 0 {
+		t.Fatalf("short-hash rekey produced %d outbox rows (err=%v), want 0", outbox, err)
+	}
+	key, err := pmdb.CommitRecordKey(d, "abc1234")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := pmdb.CanonicalCommitID(key)
+	var gotID string
+	if err := d.QueryRow("SELECT id FROM commits").Scan(&gotID); err != nil || gotID != want {
+		t.Fatalf("id = %q %v, want %q", gotID, err, want)
+	}
+}
