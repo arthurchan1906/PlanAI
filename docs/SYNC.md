@@ -49,6 +49,8 @@ aipmc sync enable --server http://127.0.0.1:8787 --yes
   本地 InitLocal → 写 `.pmai/sync.json`（0600）。
 - 幂等：若服务器已有 baseline，仅当本设备创建过该 baseline（cfg 匹配或 pending 快照 id
   匹配服务端 `baseline_snapshot_id`）才续跑；其他设备会报错并提示用 `sync bind`。
+- schema preflight：`sync enable` / `sync bind` 在注册后的 `GET /sync/status` 先校验
+  `server_schema == client v13`；不匹配直接报错，不上传快照、不下载/替换本地库。
 
 ## 5. 其他设备接入
 
