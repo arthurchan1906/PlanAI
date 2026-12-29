@@ -29,10 +29,42 @@ import (
 	"aipmc/u"
 )
 
-// proxyToken guards state-changing /__proxy/* management endpoints. The proxy
-// binds 127.0.0.1, but any local process or cross-origin page could otherwise
-// POST /__proxy/reload or /__proxy/capture/clear without credentials.
-var proxyToken = newProxyToken()
+// proxyToken can be overridden in tests. Production code resolves the shared
+// local management token via LocalToken(): AIPMC_PROXY_TOKEN env or the 0600
+// file ~/.aipmc/proxy.token (created on first use), so that `aipmc serve`,
+// `aipmc proxy` and CLI/API forwarders in other processes agree on one token.
+var proxyToken = ""
+
+// LocalToken returns the shared local management token guarding /__proxy/*
+// endpoints.
+func LocalToken() string {
+	if proxyToken != "" {
+		return proxyToken
+	}
+	if v := strings.TrimSpace(os.Getenv("AIPMC_PROXY_TOKEN")); v != "" {
+		return v
+	}
+	home, _ := os.UserHomeDir()
+	path := filepath.Join(home, ".aipmc", "proxy.token")
+	if b, err := os.ReadFile(path); err == nil {
+		if v := strings.TrimSpace(string(b)); v != "" {
+			return v
+		}
+	}
+	tok := newProxyToken()
+	_ = os.MkdirAll(filepath.Dir(path), 0o700)
+	if f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600); err == nil {
+		_, _ = f.WriteString(tok + "\n")
+		f.Close()
+		return tok
+	} else if b, rerr := os.ReadFile(path); rerr == nil {
+		if v := strings.TrimSpace(string(b)); v != "" {
+			return v
+		}
+	}
+	_ = os.WriteFile(path, []byte(tok+"\n"), 0o600)
+	return tok
+}
 
 // upstreamHTTPClient is used for all model-upstream requests. Its transport
 // falls back from loopback to the WSL host gateway when the local port is
@@ -49,7 +81,7 @@ func newProxyToken() string {
 
 // requireProxyToken rejects requests without a matching token (query ?token=
 // or Authorization: Bearer). The embedded inspect page receives the token at
-// render time so its clear button keeps working.
+// render time so its fetches keep working.
 func requireProxyToken(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		tok := r.URL.Query().Get("token")
@@ -58,7 +90,8 @@ func requireProxyToken(next http.HandlerFunc) http.HandlerFunc {
 				tok = strings.TrimPrefix(auth, "Bearer ")
 			}
 		}
-		if tok == "" || len(tok) != len(proxyToken) || subtle.ConstantTimeCompare([]byte(tok), []byte(proxyToken)) != 1 {
+		want := LocalToken()
+		if tok == "" || len(tok) != len(want) || subtle.ConstantTimeCompare([]byte(tok), []byte(want)) != 1 {
 			http.Error(w, "unauthorized: missing or invalid proxy token", http.StatusUnauthorized)
 			return
 		}
@@ -136,14 +169,14 @@ func NewHandler(opts Options) http.Handler {
 	})
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("/__proxy/status", handleProxyStatus)
-	mux.HandleFunc("/__proxy/traffic", handleProxyTraffic)
-	mux.HandleFunc("/__proxy/capture", handleCaptureList)
+	mux.HandleFunc("/__proxy/status", requireProxyToken(handleProxyStatus))
+	mux.HandleFunc("/__proxy/traffic", requireProxyToken(handleProxyTraffic))
+	mux.HandleFunc("/__proxy/capture", requireProxyToken(handleCaptureList))
 	mux.HandleFunc("/__proxy/capture/clear", requireProxyToken(handleCaptureClear))
-	mux.HandleFunc("/__proxy/inspect", handleInspectPage)
+	mux.HandleFunc("/__proxy/inspect", requireProxyToken(handleInspectPage))
 	mux.HandleFunc("/__proxy/reload", requireProxyToken(handleProxyReload))
 	mux.HandleFunc("/__proxy/models/reload", requireProxyToken(handleModelsReload))
-	mux.HandleFunc("/__proxy/tokens", handleTokenUsage)
+	mux.HandleFunc("/__proxy/tokens", requireProxyToken(handleTokenUsage))
 	mux.HandleFunc("/", handler)
 	return mux
 }
@@ -155,7 +188,7 @@ func Run(opts Options) error {
 
 	bindAddr := opts.BindAddr
 	if bindAddr == "" {
-		bindAddr = "0.0.0.0"
+		bindAddr = "127.0.0.1"
 	}
 	addr := fmt.Sprintf("%s:%d", bindAddr, opts.Port)
 	ln, err := net.Listen("tcp", addr)

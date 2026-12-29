@@ -3,6 +3,7 @@ package api
 import (
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,6 +13,8 @@ import (
 	"time"
 
 	pmdb "aipmc/db"
+	"aipmc/proxy"
+	"aipmc/u"
 	"aipmc/web"
 )
 
@@ -68,11 +71,35 @@ func (s *Server) handleProxyRestart(w http.ResponseWriter, body map[string]any) 
 	cmd := exec.Command(exe, "proxy")
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
+	// Never inherit secret env vars (master password, sync/server tokens, …).
+	cmd.Env = u.StripSensitiveEnv(os.Environ())
 	// If credentials are unlocked in this session, pass the master password
-	// so the proxy subprocess can decrypt without interactive prompt.
+	// over an inherited pipe fd (fd 3) instead of an environment variable so it
+	// is not visible in `ps e` / /proc/<pid>/environ.
 	if store := pmdb.GetCredentialStore(); store != nil {
 		if pw := store.SessionPassword(); len(pw) > 0 {
-			cmd.Env = append(os.Environ(), "AIPMC_MASTER_PASSWORD="+string(pw))
+			if runtime.GOOS == "windows" {
+				// ExtraFiles is not supported on Windows; fall back to env.
+				cmd.Env = append(cmd.Env, "AIPMC_MASTER_PASSWORD="+string(pw))
+				for i := range pw {
+					pw[i] = 0
+				}
+			} else if r, w, perr := os.Pipe(); perr == nil {
+				cmd.ExtraFiles = []*os.File{r} // child sees read end as fd 3
+				cmd.Env = append(cmd.Env, "AIPMC_MASTER_PASSWORD_FD=3")
+				go func(pass []byte, w *os.File) {
+					_, _ = w.Write(pass)
+					for i := range pass {
+						pass[i] = 0
+					}
+					w.Close()
+				}(pw, w)
+				defer r.Close()
+			} else {
+				for i := range pw {
+					pw[i] = 0
+				}
+			}
 		}
 	}
 	if err := cmd.Start(); err != nil {
@@ -96,7 +123,7 @@ func (s *Server) handleProxyRestart(w http.ResponseWriter, body map[string]any) 
 	proxyAddr := fmt.Sprintf("127.0.0.1:%d", gcfg.ProxyPort)
 	for i := 0; i < 30; i++ {
 		time.Sleep(200 * time.Millisecond)
-		resp, err := http.Get(fmt.Sprintf("http://%s/__proxy/status", proxyAddr))
+		resp, err := http.Get(fmt.Sprintf("http://%s/__proxy/status?token=%s", proxyAddr, url.QueryEscape(proxy.LocalToken())))
 		if err == nil && resp.StatusCode == 200 {
 			resp.Body.Close()
 			web.SendJSON(w, map[string]any{"ok": true, "port": gcfg.ProxyPort})

@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"aipmc/u"
 )
 
 // SpawnServe starts a worker `aipmc serve` process for projectPath bound to
@@ -116,8 +118,9 @@ func workerEnv(env []string) []string {
 		"PLANAI_HOME":     true,
 		"PROJECT_OS_HOME": true,
 	}
-	out := make([]string, 0, len(env))
-	for _, kv := range env {
+	filtered := u.StripSensitiveEnv(env)
+	out := make([]string, 0, len(filtered))
+	for _, kv := range filtered {
 		key := kv
 		if i := strings.IndexByte(kv, '='); i >= 0 {
 			key = kv[:i]

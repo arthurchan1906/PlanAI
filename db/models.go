@@ -32,12 +32,12 @@ type ModelRoute struct {
 
 // VirtualModel maps a user-facing model name to one or more provider routes.
 type VirtualModel struct {
-	ID          string       `json:"id"`                    // virtual name agent sees, e.g. "deepseek-v4-pro"
+	ID          string       `json:"id"`                     // virtual name agent sees, e.g. "deepseek-v4-pro"
 	DisplayName string       `json:"display_name,omitempty"` // human-readable label
-	Routes      []ModelRoute `json:"routes"`                // priority-ordered provider routes
-	Tags        []string     `json:"tags,omitempty"`        // e.g. ["reasoning", "fast"]
-	VisibleTo   string       `json:"visible_to,omitempty"`  // "*" or "project-A,project-B"
-	Priority    int          `json:"priority,omitempty"`    // sort order (lower = higher priority)
+	Routes      []ModelRoute `json:"routes"`                 // priority-ordered provider routes
+	Tags        []string     `json:"tags,omitempty"`         // e.g. ["reasoning", "fast"]
+	VisibleTo   string       `json:"visible_to,omitempty"`   // "*" or "project-A,project-B"
+	Priority    int          `json:"priority,omitempty"`     // sort order (lower = higher priority)
 
 	// Legacy fields kept for migration only (json:"-" = not serialized to disk).
 	// When loading old models.json, these are populated and then converted to Routes.
@@ -162,7 +162,7 @@ func migrateLegacyToRoutes(reg *ModelRegistry, legacy *legacyModelRegistry) Mode
 func SaveModelRegistry(reg *ModelRegistry) error {
 	path := modelsPath()
 	os.MkdirAll(filepath.Dir(path), 0755)
-	return os.WriteFile(path, u.MustMarshal(reg), 0644)
+	return writePrivateFile(path, u.MustMarshal(reg))
 }
 
 // FindModel looks up a virtual model by ID.
@@ -257,10 +257,11 @@ func (r *ModelRegistry) ResolveAPIKey(providerName string) string {
 
 // ModelForAgentProto picks the best real model name for a given agent's native protocol.
 // Agent native protocol mapping:
-//   claude  → anthropic
-//   codex   → responses (falls back to openai — no provider supports responses natively)
-//   gemini  → openai (fallback; gemini native not used by proxy)
-//   other   → openai
+//
+//	claude  → anthropic
+//	codex   → responses (falls back to openai — no provider supports responses natively)
+//	gemini  → openai (fallback; gemini native not used by proxy)
+//	other   → openai
 func (r *ModelRegistry) ModelForAgentProto(virtualModelID, agentType string) string {
 	vm := r.FindModel(virtualModelID)
 	if vm == nil {

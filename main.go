@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -980,7 +981,7 @@ func serveCommand() int {
 	proxyRunning := false
 	if conn, err := net.DialTimeout("tcp", proxyAddr, 500*time.Millisecond); err == nil {
 		conn.Close()
-		resp, err := http.Get(fmt.Sprintf("http://%s/__proxy/status", proxyAddr))
+		resp, err := http.Get(fmt.Sprintf("http://%s/__proxy/status?token=%s", proxyAddr, url.QueryEscape(proxy.LocalToken())))
 		if err == nil && resp.StatusCode == 200 {
 			resp.Body.Close()
 			proxyRunning = true
@@ -1502,11 +1503,58 @@ func runAgent(name string) {
 	}
 }
 
+// readPasswordFrom reads the master password sent over a pipe/file.
+func readPasswordFrom(f *os.File) (string, error) {
+	b, err := io.ReadAll(io.LimitReader(f, 4096))
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimRight(string(b), "\r\n"), nil
+}
+
+// readPasswordFromFD reads the master password from an inherited pipe fd
+// (extra file fd 3) passed by the parent process; never via env/argv.
+func readPasswordFromFD(fdStr string) (string, error) {
+	fd, err := strconv.Atoi(strings.TrimSpace(fdStr))
+	if err != nil || fd < 3 {
+		return "", fmt.Errorf("invalid AIPMC_MASTER_PASSWORD_FD %q", fdStr)
+	}
+	f := os.NewFile(uintptr(fd), "master-password-fd")
+	if f == nil {
+		return "", fmt.Errorf("invalid master password fd %d", fd)
+	}
+	defer f.Close()
+	_ = os.Unsetenv("AIPMC_MASTER_PASSWORD_FD")
+	return readPasswordFrom(f)
+}
+
 func loadCredentialsOnStartup(profile string) {
 	if !pmdb.CredentialsExist() {
 		return
 	}
-	// Check env var first — set by web UI when spawning proxy subprocess
+	// Preferred: password passed over an inherited pipe fd by the parent
+	// (web UI spawning the proxy subprocess) so it never appears in env/argv.
+	if fdStr := os.Getenv("AIPMC_MASTER_PASSWORD_FD"); fdStr != "" {
+		pass, err := readPasswordFromFD(fdStr)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "credentials: %v\n", err)
+			os.Exit(1)
+		}
+		store, err := pmdb.LoadCredentialsProfile([]byte(pass), profile)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "credentials: %v\n", err)
+			os.Exit(1)
+		}
+		if store != nil {
+			pmdb.SetCredentialStore(store)
+			if pmdb.MigrateSensitiveExtraEnv() {
+				fmt.Println("✓ migrated sensitive extra_env into encrypted credential store")
+			}
+			fmt.Println("✓ credentials unlocked")
+		}
+		return
+	}
+	// Legacy/scripting: AIPMC_MASTER_PASSWORD env (documented, non-default).
 	if pass := os.Getenv("AIPMC_MASTER_PASSWORD"); pass != "" {
 		store, err := pmdb.LoadCredentialsProfile([]byte(pass), profile)
 		if err != nil {
@@ -1515,6 +1563,9 @@ func loadCredentialsOnStartup(profile string) {
 		}
 		if store != nil {
 			pmdb.SetCredentialStore(store)
+			if pmdb.MigrateSensitiveExtraEnv() {
+				fmt.Println("✓ migrated sensitive extra_env into encrypted credential store")
+			}
 			fmt.Println("✓ credentials unlocked")
 		}
 		return
@@ -1717,7 +1768,7 @@ func dispatchKey(argv []string) {
 	case "status":
 		if pmdb.CredentialsExistForProfile(profile) {
 			if s := pmdb.GetCredentialStore(); s != nil && s.Profile == profile {
-				fmt.Printf("? profile %s unlocked ? %d provider(s)\n", profile, len(s.Keys))
+				fmt.Printf("? profile %s unlocked ? %d provider(s)\n", profile, len(s.List()))
 				for _, n := range s.List() {
 					fmt.Printf("  %s\n", n)
 				}

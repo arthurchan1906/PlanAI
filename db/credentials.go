@@ -1,4 +1,4 @@
-﻿package db
+package db
 
 import (
 	"errors"
@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -37,9 +38,11 @@ func credentialsPath(profile string) string {
 
 // CredentialStore holds decrypted provider→API-key mappings in memory.
 type CredentialStore struct {
-	Keys       map[string]string `json:"keys"`       // provider name → api key
+	mu         sync.RWMutex
+	Keys       map[string]string `json:"keys"` // provider name → api key
 	sessionKey []byte            // master password for session (zeroed on lock)
 	Profile    string            // which profile this store was loaded from
+	locked     bool              // set by Lock(); old handles become unusable
 }
 
 // credentialsFile is the on-disk JSON format (encrypted).
@@ -52,7 +55,11 @@ type credentialsFile struct {
 
 // clearBytes zeroes a byte slice in place. Used to wipe password buffers
 // after use; implementations must only ever wipe private copies.
-func clearBytes(b []byte) { for i := range b { b[i] = 0 } }
+func clearBytes(b []byte) {
+	for i := range b {
+		b[i] = 0
+	}
+}
 
 // session state
 var (
@@ -70,7 +77,9 @@ func SetCredentialStore(cs *CredentialStore) {
 // GetCredentialStore returns the global store. Never expires – used by proxy routing.
 func GetCredentialStore() *CredentialStore {
 	v := globalStore.Load()
-	if v == nil { return nil }
+	if v == nil {
+		return nil
+	}
 	return v.(*CredentialStore)
 }
 
@@ -84,7 +93,9 @@ func CurrentProfile() string {
 
 // IsUnlocked returns true if store is set AND within session timeout. Used by Web UI.
 func IsUnlocked() bool {
-	if time.Since(unlockedAt) > sessionTimeout { return false }
+	if time.Since(unlockedAt) > sessionTimeout {
+		return false
+	}
 	return GetCredentialStore() != nil
 }
 
@@ -97,15 +108,32 @@ func Lock() {
 	unlockedAt = time.Time{}
 }
 
-// Lock zeroes the session key and clears keys.
+// Lock zeroes the session key and clears keys, so previously handed-out
+// *CredentialStore references can no longer read secrets.
 func (c *CredentialStore) Lock() {
-	for i := range c.sessionKey { c.sessionKey[i] = 0 }
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for i := range c.sessionKey {
+		c.sessionKey[i] = 0
+	}
 	c.sessionKey = nil
+	c.Keys = nil
+	c.locked = true
 }
 
 // SessionPassword returns a copy of the session key for spawning subprocesses.
 func (c *CredentialStore) SessionPassword() []byte {
-	if len(c.sessionKey) == 0 { return nil }
+	if c == nil {
+		return nil
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.locked || len(c.sessionKey) == 0 {
+		return nil
+	}
 	p := make([]byte, len(c.sessionKey))
 	copy(p, c.sessionKey)
 	return p
@@ -113,14 +141,45 @@ func (c *CredentialStore) SessionPassword() []byte {
 
 // UnlockSession sets the session password so SaveToFile works without re-prompting.
 func (c *CredentialStore) UnlockSession(password []byte) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.sessionKey = make([]byte, len(password))
 	copy(c.sessionKey, password)
+	c.locked = false
 }
 
 // SaveToFile encrypts and writes the current keys to disk using the session key.
 func (c *CredentialStore) SaveToFile() error {
-	if len(c.sessionKey) == 0 { return errors.New("session locked – no password available") }
-	return SaveCredentialsToProfile(c, c.sessionKey, c.Profile)
+	if c == nil {
+		return errors.New("session locked – no password available")
+	}
+	pw := c.SessionPassword()
+	if len(pw) == 0 {
+		return errors.New("session locked – no password available")
+	}
+	defer clearBytes(pw)
+	return SaveCredentialsToProfile(c, pw, c.Profile)
+}
+
+// snapshot returns a copy of the store for encryption/serialization, or nil
+// when the store is locked.
+func (c *CredentialStore) snapshot() *CredentialStore {
+	if c == nil {
+		return nil
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.locked {
+		return nil
+	}
+	keys := make(map[string]string, len(c.Keys))
+	for k, v := range c.Keys {
+		keys[k] = v
+	}
+	return &CredentialStore{Keys: keys, Profile: c.Profile}
 }
 
 // Get returns the API key for a provider, or empty string.
@@ -128,11 +187,24 @@ func (c *CredentialStore) Get(provider string) string {
 	if c == nil {
 		return ""
 	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.locked {
+		return ""
+	}
 	return c.Keys[provider]
 }
 
 // Set adds or updates an API key.
 func (c *CredentialStore) Set(provider, key string) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.locked {
+		return
+	}
 	if c.Keys == nil {
 		c.Keys = map[string]string{}
 	}
@@ -141,7 +213,12 @@ func (c *CredentialStore) Set(provider, key string) {
 
 // Remove deletes an API key. Returns false if not found.
 func (c *CredentialStore) Remove(provider string) bool {
-	if c.Keys == nil {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.locked || c.Keys == nil {
 		return false
 	}
 	if _, ok := c.Keys[provider]; !ok {
@@ -153,10 +230,19 @@ func (c *CredentialStore) Remove(provider string) bool {
 
 // List returns all provider names.
 func (c *CredentialStore) List() []string {
-	var names []string
+	if c == nil {
+		return nil
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.locked {
+		return nil
+	}
+	names := make([]string, 0, len(c.Keys))
 	for k := range c.Keys {
 		names = append(names, k)
 	}
+	sort.Strings(names)
 	return names
 }
 

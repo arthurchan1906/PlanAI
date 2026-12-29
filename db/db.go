@@ -1426,9 +1426,11 @@ func LoadConfigFor(projectPath string) Config {
 	if v := os.Getenv("AI_CHAT_MODEL"); v != "" {
 		cfg.AIChatModel = v
 	}
-	if v := os.Getenv("AI_API_KEY"); v != "" {
-		cfg.AIApiKey = v
-	}
+	// NOTE: AI_API_KEY from the environment is intentionally NOT merged into
+	// Config.AIApiKey: Config is persisted wholesale by SaveConfig, so merging
+	// env secrets here would write them into .pmai/config.json in plaintext.
+	// Runtime consumers (app.ReloadAI / SummarizerFor) read the env var
+	// themselves as a non-persisted override.
 	var configPath string
 	if projectPath == "" {
 		if dir, err := RuntimeDir(); err == nil {
@@ -1481,6 +1483,15 @@ func LoadConfigFor(projectPath string) Config {
 	return cfg
 }
 
+// writePrivateFile writes a config/credential-adjacent file with 0600
+// permissions (also tightening pre-existing files created with 0644).
+func writePrivateFile(path string, data []byte) error {
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		return err
+	}
+	return os.Chmod(path, 0o600)
+}
+
 // SaveConfig writes config to config.json.
 func SaveConfig(cfg Config) error {
 	dir, err := RuntimeDir()
@@ -1488,7 +1499,7 @@ func SaveConfig(cfg Config) error {
 		os.MkdirAll(dir, 0755)
 		dir, _ = RuntimeDir()
 	}
-	return os.WriteFile(filepath.Join(dir, "config.json"), u.MustMarshal(cfg), 0644)
+	return writePrivateFile(filepath.Join(dir, "config.json"), u.MustMarshal(cfg))
 }
 
 // ClaudeProfile stores Claude Code–specific launch configuration.
@@ -1684,11 +1695,120 @@ func (g GlobalConfig) EffectiveEnv(agent string) map[string]string {
 	return out
 }
 
-// SaveGlobalConfig writes ~/.aipmc/config.json.
+// SensitiveEnvRefPrefix marks an ExtraEnv value that lives in the encrypted
+// credential store instead of plaintext ~/.aipmc/config.json.
+const SensitiveEnvRefPrefix = "cred://"
+
+// IsSensitiveEnvKey reports whether an ExtraEnv key name looks like it holds a
+// secret (API key / token / password / …).
+func IsSensitiveEnvKey(k string) bool {
+	u := strings.ToUpper(strings.TrimSpace(k))
+	if u == "" {
+		return false
+	}
+	for _, needle := range []string{"KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "AUTH"} {
+		if strings.Contains(u, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func sensitiveEnvEntry(scope, key string) string { return "env:" + scope + ":" + key }
+
+// ResolveEnvValue resolves an ExtraEnv value for launching an agent:
+// "cred://env:<scope>:<key>" references are looked up in the unlocked
+// credential store (empty when locked); plain values pass through unchanged.
+func ResolveEnvValue(v string) string {
+	if !strings.HasPrefix(v, SensitiveEnvRefPrefix) {
+		return v
+	}
+	name := strings.TrimPrefix(v, SensitiveEnvRefPrefix)
+	if cs := GetCredentialStore(); cs != nil {
+		return cs.Get(name)
+	}
+	return ""
+}
+
+// protectSensitiveExtraEnv moves plaintext sensitive ExtraEnv values into the
+// unlocked credential store and rewrites them to "cred://env:<scope>:<key>"
+// references. Returns an error when a plaintext secret is present but the
+// credential store is locked.
+func protectSensitiveExtraEnv(cfg *GlobalConfig) (bool, error) {
+	type scopeEnv struct {
+		scope string
+		env   *map[string]string
+	}
+	scopes := []scopeEnv{
+		{"global", &cfg.ExtraEnv},
+		{"claude", &cfg.Claude.ExtraEnv},
+		{"codex", &cfg.Codex.ExtraEnv},
+		{"gemini", &cfg.Gemini.ExtraEnv},
+		{"opencode", &cfg.OpenCode.ExtraEnv},
+	}
+	var cs *CredentialStore
+	changed := false
+	for _, se := range scopes {
+		if se.env == nil || *se.env == nil {
+			continue
+		}
+		for k, v := range *se.env {
+			if !IsSensitiveEnvKey(k) || v == "" || strings.HasPrefix(v, SensitiveEnvRefPrefix) {
+				continue
+			}
+			if cs == nil {
+				cs = GetCredentialStore()
+				if cs == nil || len(cs.SessionPassword()) == 0 {
+					return false, fmt.Errorf("extra_env %s 含敏感值：请先解锁凭据库（Settings / AIPMC_MASTER_PASSWORD）后再保存，敏感值会加密存入凭据库", k)
+				}
+			}
+			name := sensitiveEnvEntry(se.scope, k)
+			cs.Set(name, v)
+			(*se.env)[k] = SensitiveEnvRefPrefix + name
+			changed = true
+		}
+	}
+	if changed && cs != nil {
+		if err := cs.SaveToFile(); err != nil {
+			return false, fmt.Errorf("save credential store: %w", err)
+		}
+	}
+	return changed, nil
+}
+
+// MigrateSensitiveExtraEnv migrates plaintext sensitive ExtraEnv values from
+// ~/.aipmc/config.json into the unlocked credential store. Best-effort: no-op
+// when the store is locked or nothing needs migration.
+func MigrateSensitiveExtraEnv() bool {
+	cs := GetCredentialStore()
+	if cs == nil || len(cs.SessionPassword()) == 0 {
+		return false
+	}
+	data, err := os.ReadFile(globalConfigPath())
+	if err != nil {
+		return false
+	}
+	var gcfg GlobalConfig
+	if err := json.Unmarshal(data, &gcfg); err != nil {
+		return false
+	}
+	changed, err := protectSensitiveExtraEnv(&gcfg)
+	if err != nil || !changed {
+		return false
+	}
+	return writePrivateFile(globalConfigPath(), u.MustMarshal(gcfg)) == nil
+}
+
+// SaveGlobalConfig writes ~/.aipmc/config.json (0600). Sensitive ExtraEnv
+// values are moved into the unlocked credential store first; saving fails when
+// such a value would otherwise be written in plaintext.
 func SaveGlobalConfig(cfg GlobalConfig) error {
+	if _, err := protectSensitiveExtraEnv(&cfg); err != nil {
+		return err
+	}
 	path := globalConfigPath()
 	os.MkdirAll(filepath.Dir(path), 0755)
-	return os.WriteFile(path, u.MustMarshal(cfg), 0644)
+	return writePrivateFile(path, u.MustMarshal(cfg))
 }
 
 // ResolveAgentConfig merges the global agent profile with per-project overrides.

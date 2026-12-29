@@ -507,14 +507,20 @@ func TestWorkerEnvDropsProjectHomeOverrides(t *testing.T) {
 		"PROJECT_OS_HOME=/y",
 		"HOME=/h",
 		"AIPMC_MASTER_PASSWORD=secret",
+		"AIPMC_SYNC_TOKEN=sync-secret",
+		"AI_API_KEY=ai-secret",
+		"ANTHROPIC_API_KEY=prov-secret",
 	})
 	joined := strings.Join(env, "\n")
-	for _, dropped := range []string{"PMAI_HOME=", "PLANAI_HOME=", "PROJECT_OS_HOME="} {
+	for _, dropped := range []string{
+		"PMAI_HOME=", "PLANAI_HOME=", "PROJECT_OS_HOME=",
+		"AIPMC_MASTER_PASSWORD=", "AIPMC_SYNC_TOKEN=", "AI_API_KEY=", "ANTHROPIC_API_KEY=",
+	} {
 		if strings.Contains(joined, dropped) {
 			t.Fatalf("%s should be dropped from worker env: %v", dropped, env)
 		}
 	}
-	for _, kept := range []string{"PATH=/bin", "HOME=/h", "AIPMC_MASTER_PASSWORD=secret"} {
+	for _, kept := range []string{"PATH=/bin", "HOME=/h"} {
 		if !strings.Contains(joined, kept) {
 			t.Fatalf("%s should be inherited by worker env: %v", kept, env)
 		}

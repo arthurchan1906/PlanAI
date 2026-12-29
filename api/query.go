@@ -8,6 +8,7 @@ import (
 
 	pmdb "aipmc/db"
 	"aipmc/mcp"
+	"aipmc/proxy"
 	"aipmc/store"
 	"aipmc/u"
 	"aipmc/web"
@@ -96,18 +97,24 @@ func (s *Server) handleQueryRoutes(w http.ResponseWriter, method, path string, q
 		s.handleGetConfig(w)
 	case "credentials":
 		profile := q.Get("profile")
-		if profile == "" { profile = "default" }
+		if profile == "" {
+			profile = "default"
+		}
 		web.SendJSON(w, map[string]any{
-			"keys":           credentialKeyList(),
-			"exists":         pmdb.CredentialsExistForProfile(profile),
-			"unlocked":       pmdb.IsUnlocked(),
-			"profile":        profile,
-			"all_profiles":   pmdb.ListProfiles(),
+			"keys":         credentialKeyList(),
+			"exists":       pmdb.CredentialsExistForProfile(profile),
+			"unlocked":     pmdb.IsUnlocked(),
+			"profile":      profile,
+			"all_profiles": pmdb.ListProfiles(),
 		})
 	case "proxy-status":
 		proxyForward(w, "status")
 	case "proxy-traffic":
 		proxyForward(w, "traffic")
+	case "proxy-inspect":
+		gcfg := pmdb.LoadGlobalConfig()
+		url := fmt.Sprintf("http://127.0.0.1:%d/__proxy/inspect?token=%s", gcfg.ProxyPort, url.QueryEscape(proxy.LocalToken()))
+		web.SendJSON(w, map[string]any{"url": url})
 	case "model":
 		reg := pmdb.LoadModelRegistry()
 		models := make([]map[string]string, 0, len(reg.Models))
@@ -226,7 +233,7 @@ func (s *Server) handleAITest(w http.ResponseWriter) {
 
 func proxyForward(w http.ResponseWriter, endpoint string) {
 	gcfg := pmdb.LoadGlobalConfig()
-	url := fmt.Sprintf("http://127.0.0.1:%d/__proxy/%s", gcfg.ProxyPort, endpoint)
+	url := fmt.Sprintf("http://127.0.0.1:%d/__proxy/%s?token=%s", gcfg.ProxyPort, endpoint, url.QueryEscape(proxy.LocalToken()))
 	resp, err := http.Get(url)
 	if err != nil {
 		web.SendJSON(w, map[string]any{"running": false, "error": err.Error()})
@@ -241,7 +248,7 @@ func proxyForward(w http.ResponseWriter, endpoint string) {
 
 func proxyForwardDelete(w http.ResponseWriter, endpoint string) {
 	gcfg := pmdb.LoadGlobalConfig()
-	url := fmt.Sprintf("http://127.0.0.1:%d/__proxy/%s", gcfg.ProxyPort, endpoint)
+	url := fmt.Sprintf("http://127.0.0.1:%d/__proxy/%s?token=%s", gcfg.ProxyPort, endpoint, url.QueryEscape(proxy.LocalToken()))
 	req, _ := http.NewRequest("DELETE", url, nil)
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {

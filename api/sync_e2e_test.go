@@ -367,3 +367,37 @@ func TestSyncPanelResolveSuccessPaths(t *testing.T) {
 		t.Fatalf("conflicts after resolve = %v", cb["conflicts"])
 	}
 }
+
+// A failed bind must not overwrite the existing encrypted sync token: the
+// token is persisted only after the remote bind succeeds.
+func TestSyncBindFailureKeepsExistingCredential(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	pmdb.Lock()
+	t.Cleanup(pmdb.Lock)
+	if err := pmdb.CreateProfile("default", "master-pw"); err != nil {
+		t.Fatal(err)
+	}
+	st, err := pmdb.LoadCredentialsProfile([]byte("master-pw"), "default")
+	if err != nil || st == nil {
+		t.Fatalf("load profile: %v", err)
+	}
+	st.Set(syncpkg.SyncTokenKey, "old-token")
+	st.UnlockSession([]byte("master-pw"))
+	if err := st.SaveToFile(); err != nil {
+		t.Fatal(err)
+	}
+	pmdb.SetCredentialStore(st)
+
+	bad := httptest.NewServer(http.NotFoundHandler())
+	defer bad.Close()
+	_, _ = newSyncProjectEnv(t)
+	s := New(Deps{SyncStart: func() { t.Error("SyncStart must not run on failed bind") }})
+	rec := syncAPICall(t, s, "POST", "/pmai/sync/bind",
+		fmt.Sprintf(`{"server_url":%q,"project_id":"prj_missing","token":"new-token","master_password":"master-pw","yes":true}`, bad.URL))
+	if rec.Code == http.StatusOK {
+		t.Fatalf("bind against 404 server unexpectedly succeeded: %s", rec.Body.String())
+	}
+	if got := pmdb.GetCredentialStore().Get(syncpkg.SyncTokenKey); got != "old-token" {
+		t.Fatalf("credential token after failed bind = %q, want old-token", got)
+	}
+}

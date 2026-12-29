@@ -3,6 +3,7 @@ package api
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -78,36 +79,62 @@ func resolveSyncTokenForAPI(bodyToken string, cfg syncpkg.Config) string {
 	return strings.TrimSpace(syncpkg.ResolveToken(cfg))
 }
 
-// ensureEncryptedToken makes the sync token available to the background
-// worker WITHOUT ever writing it to .pmai/sync.json in plaintext:
-//   - already-unlocked credential store → save there (encrypted);
-//   - master_password supplied → create/load profile, save encrypted;
-//   - AIPMC_SYNC_TOKEN env already provides the token → nothing to store.
-//
-// Returns (stored, ready, err). ready=false means plaintext storage would be
-// required, so the caller must reject the request with guidance.
-func (s *Server) ensureEncryptedToken(root, token, masterPassword string) (stored, ready bool, err error) {
+// tokenStoragePlan says how the sync token will be persisted without ever
+// writing it to .pmai/sync.json in plaintext.
+type tokenStoragePlan struct {
+	source   string // "credential" (unlocked store) | "credential_master" | "env"
+	password string
+	profile  string
+}
+
+// planEncryptedToken validates — without saving anything — that the token can
+// be stored encrypted once the remote operation succeeds:
+//   - already-unlocked credential store → save there;
+//   - master_password supplied → validate existing profile (or create later);
+//   - AIPMC_SYNC_TOKEN env provides the token → nothing to store.
+func (s *Server) planEncryptedToken(masterPassword string) (tokenStoragePlan, error) {
 	if cs := pmdb.GetCredentialStore(); cs != nil && len(cs.SessionPassword()) > 0 {
-		cs.Set(syncpkg.SyncTokenKey, token)
-		if err := cs.SaveToFile(); err != nil {
-			return false, false, err
-		}
-		return true, true, nil
+		return tokenStoragePlan{source: "credential"}, nil
 	}
-	if strings.TrimSpace(masterPassword) != "" {
+	if mp := strings.TrimSpace(masterPassword); mp != "" {
 		profile := strings.TrimSpace(os.Getenv("AIPMC_CREDENTIALS_PROFILE"))
 		if profile == "" {
 			profile = "default"
 		}
-		if err := syncpkg.SetCredentialToken(root, profile, masterPassword, token); err != nil {
-			return false, false, err
+		if pmdb.CredentialsExistForProfile(profile) {
+			st, err := pmdb.LoadCredentialsProfile([]byte(mp), profile)
+			if err != nil || st == nil {
+				return tokenStoragePlan{}, errors.New("凭据库主密码不正确（profile " + profile + "）")
+			}
 		}
-		return true, true, nil
+		return tokenStoragePlan{source: "credential_master", password: mp, profile: profile}, nil
 	}
 	if strings.TrimSpace(os.Getenv("AIPMC_SYNC_TOKEN")) != "" {
-		return false, true, nil
+		return tokenStoragePlan{source: "env"}, nil
 	}
-	return false, false, nil
+	return tokenStoragePlan{}, errors.New("token 不允许明文保存：请在表单填写主密码（master_password）以加密存入凭据库，或先解锁凭据库（Settings）/ 设置 AIPMC_SYNC_TOKEN")
+}
+
+// apply persists the token according to the plan. Call it only AFTER the
+// remote enable/bind succeeded (or directly for token rotation), so a failed
+// or rejected operation never overwrites the existing credential.
+func (p tokenStoragePlan) apply(root, token string) (stored bool, err error) {
+	switch p.source {
+	case "credential":
+		cs := pmdb.GetCredentialStore()
+		cs.Set(syncpkg.SyncTokenKey, token)
+		if err := cs.SaveToFile(); err != nil {
+			return false, fmt.Errorf("保存加密 token 失败: %w", err)
+		}
+		return true, nil
+	case "credential_master":
+		if err := syncpkg.SetCredentialToken(root, p.profile, p.password, token); err != nil {
+			return false, fmt.Errorf("保存加密 token 失败: %w", err)
+		}
+		return true, nil
+	default:
+		return false, nil
+	}
 }
 
 func bodyBool(body map[string]any, key string) bool {
@@ -258,13 +285,10 @@ func (s *Server) syncAPIEnable(w http.ResponseWriter, r *http.Request, body map[
 	}
 	// Plaintext tokens are never persisted: require encrypted storage (or an
 	// env-provided token) before enabling so the background worker can auth.
-	storedToken, ready, terr := s.ensureEncryptedToken(root, token, pstr(body, "master_password", ""))
+	// Validate now, but only persist the token AFTER EnableSync succeeds.
+	plan, terr := s.planEncryptedToken(pstr(body, "master_password", ""))
 	if terr != nil {
-		web.SendError(w, 400, "保存加密 token 失败: "+terr.Error())
-		return
-	}
-	if !ready {
-		web.SendError(w, 400, "token 不允许明文保存：请在表单填写主密码（master_password）以加密存入凭据库，或先解锁凭据库（Settings）/ 设置 AIPMC_SYNC_TOKEN")
+		web.SendError(w, 400, terr.Error())
 		return
 	}
 	name := pstr(body, "name", filepath.Base(root))
@@ -275,6 +299,11 @@ func (s *Server) syncAPIEnable(w http.ResponseWriter, r *http.Request, body map[
 	})
 	if err != nil {
 		web.SendError(w, 400, err.Error())
+		return
+	}
+	storedToken, perr := plan.apply(root, token)
+	if perr != nil {
+		web.SendError(w, 500, perr.Error()+"（同步已启用，但 token 未能保存；请重新保存 token）")
 		return
 	}
 	if s.deps.SyncStart != nil {
@@ -310,14 +339,12 @@ func (s *Server) syncAPIBind(w http.ResponseWriter, r *http.Request, body map[st
 	yes := bodyBool(body, "yes")
 	discardLocal := bodyBool(body, "discard_local")
 
-	// Plaintext tokens are never persisted (same rule as enable).
-	storedToken, ready, terr := s.ensureEncryptedToken(root, token, pstr(body, "master_password", ""))
+	// Plaintext tokens are never persisted (same rule as enable). Validate the
+	// storage plan up front, but only persist the token after Bind succeeds so
+	// a failed bind never overwrites an existing credential.
+	plan, terr := s.planEncryptedToken(pstr(body, "master_password", ""))
 	if terr != nil {
-		web.SendError(w, 400, "保存加密 token 失败: "+terr.Error())
-		return
-	}
-	if !ready {
-		web.SendError(w, 400, "token 不允许明文保存：请提供主密码（master_password）以加密存入凭据库，或先解锁凭据库（Settings）/ 设置 AIPMC_SYNC_TOKEN")
+		web.SendError(w, 400, terr.Error())
 		return
 	}
 
@@ -362,10 +389,15 @@ func (s *Server) syncAPIBind(w http.ResponseWriter, r *http.Request, body map[st
 		web.SendError(w, 400, err.Error())
 		return
 	}
-	// Start the worker against the new database (even when no worker was
-	// previously running, so sync begins immediately after bind).
+	// Persist the token only after Bind succeeded; then start the worker
+	// against the new database (even when no worker was previously running).
+	storedToken, perr := plan.apply(root, token)
 	if s.deps.SyncStart != nil {
 		s.deps.SyncStart()
+	}
+	if perr != nil {
+		web.SendError(w, 500, perr.Error()+"（已绑定，但 token 未能保存；请重新保存 token）")
+		return
 	}
 	web.SendJSON(w, map[string]any{"ok": true, "result": res, "token_stored": storedToken})
 }
@@ -513,13 +545,14 @@ func (s *Server) syncAPIToken(w http.ResponseWriter, body map[string]any) {
 		web.SendError(w, 400, "token is required")
 		return
 	}
-	stored, ready, terr := s.ensureEncryptedToken(root, token, pstr(body, "master_password", ""))
+	plan, terr := s.planEncryptedToken(pstr(body, "master_password", ""))
 	if terr != nil {
-		web.SendError(w, 400, "保存加密 token 失败: "+terr.Error())
+		web.SendError(w, 400, terr.Error())
 		return
 	}
-	if !ready {
-		web.SendError(w, 400, "token 不允许明文保存：请提供主密码（master_password）以加密存入凭据库，或先解锁凭据库（Settings）/ 设置 AIPMC_SYNC_TOKEN")
+	stored, perr := plan.apply(root, token)
+	if perr != nil {
+		web.SendError(w, 500, perr.Error())
 		return
 	}
 	// Clear any legacy plaintext token left in sync.json from older versions.

@@ -157,7 +157,11 @@ func loadPure(password []byte) (*CredentialStore, error) {
 // savePureProfile 用 AES-256-GCM 加密写回指定 profile。
 func savePureProfile(store *CredentialStore, password []byte, profile string) error {
 	defer clearBytes(password)
-	plaintext, err := json.Marshal(store)
+	snap := store.snapshot()
+	if snap == nil {
+		return fmt.Errorf("credential store is locked")
+	}
+	plaintext, err := json.Marshal(snap)
 	if err != nil {
 		return err
 	}

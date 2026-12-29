@@ -14,6 +14,7 @@ import (
 
 	pmdb "aipmc/db"
 	"aipmc/proxy"
+	"aipmc/u"
 	"aipmc/web"
 )
 
@@ -90,9 +91,15 @@ func (s *Server) handleAgentLaunch(w http.ResponseWriter, body map[string]any) {
 	}
 
 	essential := essentialSystemEnv()
-	// Apply resolved extra env vars (merged global + profile + project overrides)
+	// Apply resolved extra env vars (merged global + profile + project overrides).
+	// Sensitive values are stored as credential-store refs (cred://…).
 	for k, v := range rt.ExtraEnv {
-		envOverrides = append(envOverrides, k+"="+v)
+		val := pmdb.ResolveEnvValue(v)
+		if strings.HasPrefix(v, pmdb.SensitiveEnvRefPrefix) && val == "" {
+			u.LogShared("AGENT", "skip extra_env %s: credential store locked", k)
+			continue
+		}
+		envOverrides = append(envOverrides, k+"="+val)
 	}
 	cmd.Env = append(essential, envOverrides...)
 

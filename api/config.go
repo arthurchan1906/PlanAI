@@ -5,10 +5,12 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 
 	pmdb "aipmc/db"
+	"aipmc/proxy"
 	"aipmc/u"
 	"aipmc/web"
 )
@@ -43,7 +45,7 @@ func (s *Server) handleGetConfig(w http.ResponseWriter) {
 		"agent_overrides":       cfg.AgentOverrides,
 		"api_keys":              credentialKeyList(),
 		"current_profile":       pmdb.CurrentProfile(),
-		"all_profiles":           pmdb.ListProfiles(),
+		"all_profiles":          pmdb.ListProfiles(),
 	})
 }
 
@@ -234,7 +236,6 @@ func (s *Server) handlePostConfig(w http.ResponseWriter, body map[string]any) {
 		pmdb.SaveModelRegistry(reg)
 	}
 
-
 	if err := pmdb.SaveConfig(cfg); err != nil {
 		web.SendError(w, 500, err.Error())
 		return
@@ -262,7 +263,7 @@ func (s *Server) handlePostConfig(w http.ResponseWriter, body map[string]any) {
 	// Reload proxy config if proxy is running (best-effort, ignore errors)
 	go func() {
 		http.Post(
-			fmt.Sprintf("http://127.0.0.1:%d/__proxy/reload", gcfg.ProxyPort),
+			fmt.Sprintf("http://127.0.0.1:%d/__proxy/reload?token=%s", gcfg.ProxyPort, url.QueryEscape(proxy.LocalToken())),
 			"application/json", nil,
 		)
 	}()
@@ -272,19 +273,17 @@ func (s *Server) handlePostConfig(w http.ResponseWriter, body map[string]any) {
 
 // ── Credentials API ────────────────────────────────────────────────────
 
-// credentialKeyList returns the list of keys from the in-memory store (masked).
-func credentialKeyList() map[string]string {
+// credentialKeyList reports which providers have a credential configured
+// (provider → true). It never returns key material or fragments of it.
+func credentialKeyList() map[string]bool {
 	store := pmdb.GetCredentialStore()
 	if store == nil {
 		return nil
 	}
-	out := map[string]string{}
+	out := map[string]bool{}
 	for _, name := range store.List() {
-		key := store.Get(name)
-		if len(key) > 10 {
-			out[name] = key[:6] + "..." + key[len(key)-4:]
-		} else {
-			out[name] = key
+		if store.Get(name) != "" {
+			out[name] = true
 		}
 	}
 	return out
@@ -295,17 +294,26 @@ func credentialKeyList() map[string]string {
 func (s *Server) handleCredentials(w http.ResponseWriter, body map[string]any) {
 	action, _ := body["action"].(string)
 	profile, _ := body["profile"].(string)
-	if profile == "" { profile = "default" }
+	if profile == "" {
+		profile = "default"
+	}
 
 	switch action {
 	case "unlock":
 		password, _ := body["password"].(string)
-		if password == "" { web.SendError(w, 400, "password required"); return }
+		if password == "" {
+			web.SendError(w, 400, "password required")
+			return
+		}
 		store, err := pmdb.LoadCredentialsProfile([]byte(password), profile)
-		if err != nil || store == nil { web.SendError(w, 401, "wrong password"); return }
+		if err != nil || store == nil {
+			web.SendError(w, 401, "wrong password")
+			return
+		}
 		store.UnlockSession([]byte(password))
 		pmdb.SetCredentialStore(store)
-		web.SendJSON(w, map[string]any{"ok": true, "unlocked": len(store.Keys), "timeout": 1800, "profile": profile})
+		pmdb.MigrateSensitiveExtraEnv()
+		web.SendJSON(w, map[string]any{"ok": true, "unlocked": len(store.List()), "timeout": 1800, "profile": profile})
 
 	case "lock":
 		pmdb.Lock()
@@ -313,70 +321,109 @@ func (s *Server) handleCredentials(w http.ResponseWriter, body map[string]any) {
 
 	case "init":
 		password, _ := body["password"].(string)
-		if password == "" { web.SendError(w, 400, "password required"); return }
-		if pmdb.CredentialsExistForProfile(profile) { web.SendError(w, 409, "credentials already exist for profile "+profile); return }
+		if password == "" {
+			web.SendError(w, 400, "password required")
+			return
+		}
+		if pmdb.CredentialsExistForProfile(profile) {
+			web.SendError(w, 409, "credentials already exist for profile "+profile)
+			return
+		}
 		store := &pmdb.CredentialStore{Keys: map[string]string{}, Profile: profile}
-		if err := pmdb.SaveCredentialsToProfile(store, []byte(password), profile); err != nil { web.SendError(w, 500, err.Error()); return }
+		if err := pmdb.SaveCredentialsToProfile(store, []byte(password), profile); err != nil {
+			web.SendError(w, 500, err.Error())
+			return
+		}
 		web.SendJSON(w, map[string]any{"ok": true, "profile": profile})
 
 	case "set":
 		provider, _ := body["provider"].(string)
 		key, _ := body["key"].(string)
-		if provider == "" || key == "" { web.SendError(w, 400, "provider and key required"); return }
+		if provider == "" || key == "" {
+			web.SendError(w, 400, "provider and key required")
+			return
+		}
 		// password 为空时允许使用已解锁会话的会话密钥保存（UI 在解锁状态下不提示密码）
 		password, _ := body["password"].(string)
 		if password == "" {
 			if !pmdb.IsUnlocked() || pmdb.GetCredentialStore() == nil {
-				web.SendError(w, 401, "credential session locked or expired — unlock first or provide password"); return
+				web.SendError(w, 401, "credential session locked or expired — unlock first or provide password")
+				return
 			}
 			cs := pmdb.GetCredentialStore()
 			cs.Set(provider, key)
 			cs.Profile = profile
-			if err := cs.SaveToFile(); err != nil { web.SendError(w, 500, err.Error()); return }
+			if err := cs.SaveToFile(); err != nil {
+				web.SendError(w, 500, err.Error())
+				return
+			}
 			log.Printf("[CRED] set key provider=%q keyPrefix=%s profile=%s (session)", provider, key[:min(8, len(key))], profile)
 			web.SendJSON(w, map[string]any{"ok": true})
 			return
 		}
 		store, err := pmdb.LoadCredentialsProfile([]byte(password), profile)
-		if err != nil || store == nil { web.SendError(w, 401, "wrong password"); return }
+		if err != nil || store == nil {
+			web.SendError(w, 401, "wrong password")
+			return
+		}
 		store.Set(provider, key)
 		store.Profile = profile
 		pmdb.SaveCredentialsToProfile(store, []byte(password), profile)
-		if old := pmdb.GetCredentialStore(); old != nil && old != store { old.Lock() }
+		if old := pmdb.GetCredentialStore(); old != nil && old != store {
+			old.Lock()
+		}
 		pmdb.SetCredentialStore(store)
 		log.Printf("[CRED] set key provider=%q keyPrefix=%s profile=%s", provider, key[:min(8, len(key))], profile)
 		web.SendJSON(w, map[string]any{"ok": true})
 
 	case "delete":
 		provider, _ := body["provider"].(string)
-		if provider == "" { web.SendError(w, 400, "provider required"); return }
+		if provider == "" {
+			web.SendError(w, 400, "provider required")
+			return
+		}
 		// password 为空时允许使用已解锁会话的会话密钥保存（UI 在解锁状态下不提示密码）
 		password, _ := body["password"].(string)
 		if password == "" {
 			if !pmdb.IsUnlocked() || pmdb.GetCredentialStore() == nil {
-				web.SendError(w, 401, "credential session locked or expired — unlock first or provide password"); return
+				web.SendError(w, 401, "credential session locked or expired — unlock first or provide password")
+				return
 			}
 			cs := pmdb.GetCredentialStore()
 			cs.Remove(provider)
 			cs.Profile = profile
-			if err := cs.SaveToFile(); err != nil { web.SendError(w, 500, err.Error()); return }
+			if err := cs.SaveToFile(); err != nil {
+				web.SendError(w, 500, err.Error())
+				return
+			}
 			web.SendJSON(w, map[string]any{"ok": true})
 			return
 		}
 		store, err := pmdb.LoadCredentialsProfile([]byte(password), profile)
-		if err != nil || store == nil { web.SendError(w, 401, "wrong password"); return }
+		if err != nil || store == nil {
+			web.SendError(w, 401, "wrong password")
+			return
+		}
 		store.Remove(provider)
 		store.Profile = profile
 		pmdb.SaveCredentialsToProfile(store, []byte(password), profile)
-		if old := pmdb.GetCredentialStore(); old != nil && old != store { old.Lock() }
+		if old := pmdb.GetCredentialStore(); old != nil && old != store {
+			old.Lock()
+		}
 		pmdb.SetCredentialStore(store)
 		web.SendJSON(w, map[string]any{"ok": true})
 
 	case "passwd":
 		oldPass, _ := body["old_password"].(string)
 		newPass, _ := body["new_password"].(string)
-		if oldPass == "" || newPass == "" { web.SendError(w, 400, "old_password and new_password required"); return }
-		if err := pmdb.ChangePasswordForProfile([]byte(oldPass), []byte(newPass), profile); err != nil { web.SendError(w, 401, err.Error()); return }
+		if oldPass == "" || newPass == "" {
+			web.SendError(w, 400, "old_password and new_password required")
+			return
+		}
+		if err := pmdb.ChangePasswordForProfile([]byte(oldPass), []byte(newPass), profile); err != nil {
+			web.SendError(w, 401, err.Error())
+			return
+		}
 		web.SendJSON(w, map[string]any{"ok": true})
 
 	case "list-profiles":
@@ -387,14 +434,26 @@ func (s *Server) handleCredentials(w http.ResponseWriter, body map[string]any) {
 	case "create-profile":
 		name, _ := body["profile"].(string)
 		password, _ := body["password"].(string)
-		if name == "" || password == "" { web.SendError(w, 400, "profile name and password required"); return }
-		if err := pmdb.CreateProfile(name, password); err != nil { web.SendError(w, 409, err.Error()); return }
+		if name == "" || password == "" {
+			web.SendError(w, 400, "profile name and password required")
+			return
+		}
+		if err := pmdb.CreateProfile(name, password); err != nil {
+			web.SendError(w, 409, err.Error())
+			return
+		}
 		web.SendJSON(w, map[string]any{"ok": true, "profile": name})
 
 	case "delete-profile":
 		name, _ := body["profile"].(string)
-		if name == "" { web.SendError(w, 400, "profile name required"); return }
-		if err := pmdb.DeleteProfile(name); err != nil { web.SendError(w, 400, err.Error()); return }
+		if name == "" {
+			web.SendError(w, 400, "profile name required")
+			return
+		}
+		if err := pmdb.DeleteProfile(name); err != nil {
+			web.SendError(w, 400, err.Error())
+			return
+		}
 		web.SendJSON(w, map[string]any{"ok": true})
 
 	default:

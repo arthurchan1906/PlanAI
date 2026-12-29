@@ -386,7 +386,13 @@ function ConsoleApp() {
               icon: ({ chat: <MessageOutlined />, dashboard: <DashboardOutlined />, planning: <AppstoreOutlined />, commits: <BranchesOutlined />, bugs: <BugOutlined />, threads: <NodeIndexOutlined />, decisions: <FundProjectionScreenOutlined />, visions: <CompassOutlined />, discussions: <TeamOutlined />, ideas: <BulbOutlined />, docs: <FileTextOutlined />, daily: <ProjectOutlined />, code: <CodeOutlined />, agents: <RobotOutlined />, audit: <SafetyCertificateOutlined />, settings: <SettingOutlined />, proxy: <ApiOutlined />, sync: <CloudServerOutlined /> })[item.key] || null,
             }))
           }))}
-          onClick={({ key }) => { if (key === "proxy") { window.open("http://localhost:19530/__proxy/inspect", "_blank"); } else { setView(key); } }}
+          onClick={({ key }) => {
+            if (key === "proxy") {
+              api("/pmai/proxy-inspect")
+                .then(d => { if (d?.url) window.open(d.url, "_blank"); })
+                .catch(() => window.open("http://127.0.0.1:19530/__proxy/inspect", "_blank"));
+            } else { setView(key); }
+          }}
         />
         <ProjectFooter projectPath={selectedProject?.path || selectedProjectPath} />
       </Sider>

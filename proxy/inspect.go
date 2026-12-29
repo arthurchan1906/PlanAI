@@ -280,7 +280,7 @@ func handleCaptureClear(w http.ResponseWriter, r *http.Request) {
 func handleInspectPage(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Write([]byte(strings.ReplaceAll(inspectHTML, "__AIPMC_PROXY_TOKEN__", proxyToken)))
+	w.Write([]byte(strings.ReplaceAll(inspectHTML, "__AIPMC_PROXY_TOKEN__", LocalToken())))
 }
 
 // =============================================================================
@@ -476,7 +476,7 @@ function renderCache(rows,enabled){
 }
 function tf(s){if(!s)return '(empty)';try{return JSON.stringify(JSON.parse(s),null,2)}catch(e){return s}}
 async function loadList(){
-  const r=await fetch('/__proxy/capture?per_page=200',{cache:'no-store'});
+  const r=await fetch('/__proxy/capture?per_page=200&token='+AIPMC_TOKEN,{cache:'no-store'});
   const d=await r.json();
   const rows=d.captures||[];
   renderCache(rows,d.dedup_enabled);
@@ -485,7 +485,7 @@ async function loadList(){
   ).join('');
 }
 async function loadDetail(id){
-  const r=await fetch('/__proxy/capture?id='+id);
+  const r=await fetch('/__proxy/capture?id='+id+'&token='+AIPMC_TOKEN);
   const c=await r.json();
   document.getElementById('dtitle').textContent=c.method+' '+c.path;
   document.getElementById('dmeta').innerHTML='<span>'+c.agent+'</span><span>'+c.time+'</span><span>Model: '+c.model+'</span><span>'+c.duration+'</span><span>Status: '+c.status+'</span>';

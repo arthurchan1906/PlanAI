@@ -3,6 +3,9 @@ package proxy
 import (
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -69,5 +72,70 @@ func TestCopyHeadersSanitizesCredentials(t *testing.T) {
 	}
 	if v := h["X-Custom"]; v != "visible" {
 		t.Fatalf("X-Custom: got %q, want visible", v)
+	}
+}
+
+// Every /__proxy/* endpoint (reads include captured prompts) must require the
+// local proxy token, not just the state-changing ones.
+func TestAllProxyEndpointsRequireToken(t *testing.T) {
+	old := proxyToken
+	proxyToken = "aipmc-test-token"
+	defer func() { proxyToken = old }()
+
+	h := NewHandler(Options{})
+	paths := []string{
+		"/__proxy/status", "/__proxy/traffic", "/__proxy/capture",
+		"/__proxy/inspect", "/__proxy/tokens", "/__proxy/models/reload",
+	}
+	for _, p := range paths {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, p, nil))
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("%s without token: got %d, want 401", p, rec.Code)
+		}
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, p+"?token="+proxyToken, nil))
+		if rec.Code == http.StatusUnauthorized {
+			t.Fatalf("%s with token: got 401", p)
+		}
+	}
+}
+
+// The management token is shared across processes via ~/.aipmc/proxy.token
+// (0600), so serve / standalone proxy / API forwarders agree on one value.
+func TestLocalTokenSharedFile(t *testing.T) {
+	old := proxyToken
+	proxyToken = ""
+	defer func() { proxyToken = old }()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("AIPMC_PROXY_TOKEN", "")
+
+	tok := LocalToken()
+	if !strings.HasPrefix(tok, "aipmc-") || len(tok) < 12 {
+		t.Fatalf("LocalToken = %q", tok)
+	}
+	path := filepath.Join(home, ".aipmc", "proxy.token")
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("token file: %v", err)
+	}
+	if strings.TrimSpace(string(b)) != tok {
+		t.Fatalf("file token %q != %q", strings.TrimSpace(string(b)), tok)
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := fi.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("token file perm = %o, want 600", perm)
+	}
+	if again := LocalToken(); again != tok {
+		t.Fatalf("LocalToken not stable: %q vs %q", again, tok)
+	}
+	// Environment override wins.
+	t.Setenv("AIPMC_PROXY_TOKEN", "env-token-override")
+	if got := LocalToken(); got != "env-token-override" {
+		t.Fatalf("env override = %q", got)
 	}
 }

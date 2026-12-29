@@ -52,9 +52,9 @@ func (a *App) ReloadAI() {
 		a.mu.Unlock()
 		return
 	}
-	apiKey := cfg.AIApiKey
+	apiKey := os.Getenv("AI_API_KEY")
 	if apiKey == "" {
-		apiKey = os.Getenv("AI_API_KEY")
+		apiKey = cfg.AIApiKey
 	}
 	embEndpoint := cfg.AIEmbeddingEndpoint
 	if embEndpoint == "" {
@@ -75,8 +75,12 @@ func (a *App) SummarizerFor(projectPath string) ai.Summarizer {
 		u.LogShared("PIPELINE", "summarizer project=%s none (no ai_endpoint)", projectPath)
 		return nil
 	}
-	apiKey := cfg.AIApiKey
-	keySrc := "config"
+	apiKey := os.Getenv("AI_API_KEY")
+	keySrc := "env"
+	if apiKey == "" {
+		apiKey = cfg.AIApiKey
+		keySrc = "config"
+	}
 	if apiKey == "" {
 		apiKey = summarizerKeyFromCredentialStore(cfg.AIChatModel)
 		if apiKey != "" {
