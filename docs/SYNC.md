@@ -159,10 +159,12 @@ aipmc sync resolve <id> --discard-local   # 仅 err-* 毒丸
 升级顺序固定为 **先停进程 → 再换二进制 → 最后启动并核验**：
 
 1. 记录现状：`aipmc doctor`（看 `schema_version` / `binary_schema_version` /
-   `binary_mtime` / `backup_dir`）。
+   `build_version` / `binary_mtime` / `backup_dir`）。
 2. 停掉全部 aipmc 进程：主终端的 `aipmc serve`（其 proxy 子进程随之退出）、各终端的
    `aipmc agent claude` / `aipmc agent codex`（退出会话时 MCP server 也会退出）。
-   `aipmc doctor` 会在「当前运行的二进制早于 `dist/aipmc`」时给出 warning。
+   注意：`aipmc doctor` 只能比较「当前进程自己的二进制」与 `dist/aipmc`，会在从旧拷贝
+   启动 doctor 时告警；它**无法识别**内存里仍映射旧 inode 的长期进程（serve/MCP），
+   所以这一步必须手动确认全部停掉。
 3. 构建：`./build.sh -f`（或 `go build -o dist/aipmc .`；Windows 为 `dist/aipmc.exe`）。
    替换前若仍想手动留一份：
    `sqlite3 .pmai/data/pmai.db "VACUUM INTO '.pmai/backups/pmai-manual-$(date +%Y%m%d-%H%M%S).db'"`。
@@ -173,8 +175,14 @@ aipmc sync resolve <id> --discard-local   # 仅 err-* 毒丸
 **迁移前自动备份（2026-12-29 起）**：`db.EnsureSchema` 在库非空且
 `user_version < SCHEMA_VERSION`（或触发同步表修复）时，先用 `VACUUM INTO` 备份到
 `<项目>/.pmai/backups/pmai-pre-migrate-v<旧>-to-v<新>-<YYYYMMDD-HHMMSS>.db`
-（`PMAI_HOME` 模式为 `<PMAI_HOME>/backups/`）。同一 from→to 版本只保留第一份，
-迁移重试不会覆盖原始快照；**备份失败会中止迁移**（fail-closed），不会在无备份时动库。
+（`PMAI_HOME` 模式为 `<PMAI_HOME>/backups/`；文件权限 0600）。
+先写 `*.tmp`，只读校验 `quick_check=ok` 且 `user_version == 旧版本` 后才 rename 为正式文件；
+复用时同样先校验——0 字节/损坏/版本不符的同名残留不会被复用，会重新备份。
+同一 from→to 版本只保留第一份有效备份，迁移重试不会覆盖原始快照；
+**备份失败会中止迁移**（fail-closed），不会在无备份时动库。
+
+注意：若手动把另一份同版本旧库恢复到项目路径，请先移走 `.pmai/backups/pmai-pre-migrate-*`
+（否则可能复用与当前库不匹配的旧备份）。
 
 **回滚**：
 

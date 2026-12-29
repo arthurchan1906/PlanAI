@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -529,11 +530,49 @@ func mainDBFilePath(d *sql.DB) string {
 	return mainPath
 }
 
+// validPreMigrationBackup reports whether path is a healthy SQLite snapshot
+// taken from schema version `from`. Reuse decisions must never trust a file
+// purely by name: a 0-byte or corrupt leftover would otherwise bypass the
+// fail-closed guarantee (Claude 11:31 review).
+func validPreMigrationBackup(path string, from int) bool {
+	info, err := os.Stat(path)
+	if err != nil || info.IsDir() || info.Size() <= 0 {
+		return false
+	}
+	bd, err := sql.Open("sqlite", path+"?mode=ro")
+	if err != nil {
+		return false
+	}
+	defer bd.Close()
+	var check string
+	if err := bd.QueryRow("PRAGMA quick_check").Scan(&check); err != nil || check != "ok" {
+		return false
+	}
+	var v int
+	if err := bd.QueryRow("PRAGMA user_version").Scan(&v); err != nil || v != from {
+		return false
+	}
+	return true
+}
+
+// findValidPreMigrationBackup returns the first healthy backup matching the
+// glob pattern whose user_version equals `from`, or "".
+func findValidPreMigrationBackup(pattern string, from int) string {
+	matches, _ := filepath.Glob(pattern)
+	sort.Strings(matches)
+	for _, m := range matches {
+		if validPreMigrationBackup(m, from) {
+			return m
+		}
+	}
+	return ""
+}
+
 // backupBeforeSchemaChange writes a consistent VACUUM INTO snapshot of the
 // main database before EnsureSchema mutates it. No-op for fresh (no user
-// tables) and in-memory databases. Reuses an existing backup for the same
-// from→to version pair so a retried migration never overwrites the original
-// pre-migration snapshot with a half-migrated state.
+// tables) and in-memory databases. Reuses a *validated* existing backup for
+// the same from→to version pair so a retried migration never overwrites the
+// original pre-migration snapshot with a half-migrated state.
 func backupBeforeSchemaChange(d *sql.DB) error {
 	from, err := schemaVersion(d)
 	if err != nil {
@@ -544,7 +583,10 @@ func backupBeforeSchemaChange(d *sql.DB) error {
 		// repair path is actually about to run (missing tables), not on every
 		// EnsureSchema call against an already-current DB.
 		repair, rerr := syncSchemaNeedsRepair(d)
-		if rerr != nil || !repair {
+		if rerr != nil {
+			return fmt.Errorf("check sync schema state before backup: %w", rerr)
+		}
+		if !repair {
 			return nil
 		}
 	}
@@ -562,25 +604,50 @@ func backupBeforeSchemaChange(d *sql.DB) error {
 	dir := MigrationBackupDir(dbPath)
 	pattern := filepath.Join(dir, fmt.Sprintf("%sv%d-to-v%d-*.db", preMigrationBackupPrefix, from, SCHEMA_VERSION))
 	if matches, _ := filepath.Glob(pattern); len(matches) > 0 {
-		u.LogShared("SCHEMA", "reuse pre-migration backup %s (v%d→v%d)", matches[0], from, SCHEMA_VERSION)
-		return nil
+		if valid := findValidPreMigrationBackup(pattern, from); valid != "" {
+			u.LogShared("SCHEMA", "reuse pre-migration backup %s (v%d→v%d)", valid, from, SCHEMA_VERSION)
+			return nil
+		}
+		// Name-matched but unusable leftovers (0-byte, corrupt, wrong version)
+		// must never satisfy the backup requirement: fall through and make a
+		// fresh validated backup.
+		u.LogShared("SCHEMA", "ignore invalid pre-migration backup(s) matching %s", pattern)
+		fmt.Fprintf(os.Stderr, "⚠️  发现损坏或版本不符的迁移前备份（%s），将重新备份\n", pattern)
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("create backup dir %s: %w", dir, err)
 	}
-	out := filepath.Join(dir, fmt.Sprintf("%sv%d-to-v%d-%s.db",
+	final := filepath.Join(dir, fmt.Sprintf("%sv%d-to-v%d-%s.db",
 		preMigrationBackupPrefix, from, SCHEMA_VERSION, time.Now().Format("20060102-150405")))
-	if _, err := d.Exec("VACUUM INTO ?", out); err != nil {
+	tmp := final + "." + strconv.Itoa(os.Getpid()) + ".tmp"
+	if _, err := d.Exec("VACUUM INTO ?", tmp); err != nil {
+		_ = os.Remove(tmp)
 		// 并发进程（如 serve + hook 同时首次打开旧库）可能已创建同版本备份；
-		// 若此时已存在备份则复用之，否则 fail-closed 中止迁移。
-		if matches, _ := filepath.Glob(pattern); len(matches) > 0 {
-			u.LogShared("SCHEMA", "reuse concurrent pre-migration backup %s (v%d→v%d)", matches[0], from, SCHEMA_VERSION)
+		// 只有校验通过才复用，否则 fail-closed 中止迁移。
+		if valid := findValidPreMigrationBackup(pattern, from); valid != "" {
+			u.LogShared("SCHEMA", "reuse concurrent pre-migration backup %s (v%d→v%d)", valid, from, SCHEMA_VERSION)
 			return nil
 		}
-		return fmt.Errorf("backup failed (%s): %w — aborting schema migration to protect data", out, err)
+		return fmt.Errorf("backup failed (%s): %w — aborting schema migration to protect data", final, err)
 	}
-	u.LogShared("SCHEMA", "pre-migration backup written %s (schema v%d→v%d)", out, from, SCHEMA_VERSION)
-	fmt.Fprintf(os.Stderr, "⚠️  schema v%d→v%d 迁移前已自动备份数据库到 %s\n", from, SCHEMA_VERSION, out)
+	if !validPreMigrationBackup(tmp, from) {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("backup validation failed (%s): not a healthy v%d snapshot — aborting schema migration", tmp, from)
+	}
+	if err := os.Chmod(tmp, 0o600); err != nil {
+		// Not fatal: the snapshot content is what matters for rollback.
+		u.LogShared("SCHEMA", "chmod pre-migration backup %s: %v", tmp, err)
+	}
+	if err := os.Rename(tmp, final); err != nil {
+		_ = os.Remove(tmp)
+		if valid := findValidPreMigrationBackup(pattern, from); valid != "" {
+			u.LogShared("SCHEMA", "reuse concurrent pre-migration backup %s (v%d→v%d)", valid, from, SCHEMA_VERSION)
+			return nil
+		}
+		return fmt.Errorf("finalize backup %s: %w", final, err)
+	}
+	u.LogShared("SCHEMA", "pre-migration backup written %s (schema v%d→v%d)", final, from, SCHEMA_VERSION)
+	fmt.Fprintf(os.Stderr, "⚠️  schema v%d→v%d 迁移前已自动备份数据库到 %s\n", from, SCHEMA_VERSION, final)
 	return nil
 }
 

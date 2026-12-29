@@ -1305,6 +1305,7 @@ func runDoctor(dbPath string) map[string]any {
 		"problems":              problems,
 		"db_path":               dbPath,
 		"binary":                os.Args[0],
+		"build_version":         u.BuildVersion,
 		"project_path":          projectPath,
 		"proxy":                 proxyDoctorStatus(),
 		"upstreams":             checks,
@@ -1333,10 +1334,11 @@ func runDoctor(dbPath string) map[string]any {
 }
 
 // distBinaryWarning warns when the project's dist/aipmc was rebuilt more
-// recently than the running aipmc binary. That is the exact 2026-12-29
-// incident shape: dist/aipmc was replaced while old serve/MCP processes (and
-// hooks configured with the portable name "aipmc") kept running. Any schema
-// migration is irreversible for older binaries, so surface it loudly.
+// recently than the binary running `aipmc doctor` — i.e. doctor was started
+// from a stale copy (e.g. an old /usr/local/bin/aipmc) instead of dist/aipmc.
+// Limitation (Claude 11:31): os.Stat(os.Executable()) only sees the current
+// file at that path, so it cannot detect long-lived serve/MCP processes that
+// still map a replaced inode. Those must be stopped manually per SYNC.md §10.
 func distBinaryWarning(projectPath, executable string) string {
 	if projectPath == "" || executable == "" {
 		return ""
@@ -1364,9 +1366,9 @@ func distBinaryWarning(projectPath, executable string) string {
 		}
 		if cfi.ModTime().After(efi.ModTime()) {
 			return fmt.Sprintf(
-				"当前运行的二进制 (%s, 构建于 %s) 早于项目内 dist/aipmc (%s, 构建于 %s)；如有 serve/proxy/MCP 进程或 hook 仍在使用旧二进制，请全部重启（schema 变更会触发数据库迁移，旧二进制无法再打开新库）",
+				"当前运行的二进制 (%s, 构建于 %s, 版本 %s) 早于项目内 dist/aipmc (%s, 构建于 %s)——doctor 是从旧拷贝启动的；已运行的旧 serve/MCP 进程无法被本检查识别，升级前请按 SYNC.md §10 停掉全部 aipmc 进程",
 				executable, efi.ModTime().Format("2006-01-02 15:04"),
-				cand, cfi.ModTime().Format("2006-01-02 15:04"))
+				u.BuildVersion, cand, cfi.ModTime().Format("2006-01-02 15:04"))
 		}
 	}
 	return ""

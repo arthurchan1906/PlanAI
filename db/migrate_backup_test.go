@@ -37,6 +37,11 @@ func TestPreMigrationBackupCreatedAndReused(t *testing.T) {
 	if len(backups) != 1 {
 		t.Fatalf("want 1 pre-migration backup, got %d: %v", len(backups), backups)
 	}
+	if fi, err := os.Stat(backups[0]); err != nil {
+		t.Fatal(err)
+	} else if fi.Mode().Perm() != 0o600 {
+		t.Errorf("backup mode = %o, want 600", fi.Mode().Perm())
+	}
 
 	// 备份内容：仍是 v9，且数据完好。
 	bd, err := sql.Open("sqlite", backups[0])
@@ -64,6 +69,56 @@ func TestPreMigrationBackupCreatedAndReused(t *testing.T) {
 	}
 	if again, _ := filepath.Glob(filepath.Join(dir, "backups", "pmai-pre-migrate-v9-to-v*.db")); len(again) != 1 {
 		t.Fatalf("second run created duplicate backups: %v", again)
+	}
+}
+
+// 名字匹配但内容损坏/空文件/版本不符的备份不得被复用（否则会绕过 fail-closed）。
+func TestInvalidPreMigrationBackupIsNotReused(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "pmai.db")
+	d, err := sql.Open("sqlite", p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	if err := EnsureSchema(d); err != nil {
+		t.Fatalf("EnsureSchema fresh: %v", err)
+	}
+	mustExecT(t, d, `INSERT INTO links (id, source_type, source_id, relation, target_type, target_id, note, created_at)
+		VALUES ('l1','task','t1','relates_to','bug','b1','keep-me','2026-12-29')`)
+
+	backupDir := filepath.Join(dir, "backups")
+	if err := os.MkdirAll(backupDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// 1) 0 字节同名文件；2) 内容合法但版本不符（user_version=13 却命名为 v9-to-v13）。
+	zero := filepath.Join(backupDir, "pmai-pre-migrate-v9-to-v13-20200101-000000.db")
+	if err := os.WriteFile(zero, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// 此时 d 仍是 v13；拷出的 wrong 备份 user_version=13，但文件名声称是 v9→v13。
+	wrong := filepath.Join(backupDir, "pmai-pre-migrate-v9-to-v13-20200102-000000.db")
+	if _, err := d.Exec("VACUUM INTO ?", wrong); err != nil {
+		t.Fatal(err)
+	}
+	mustExecT(t, d, `PRAGMA user_version = 9`)
+
+	if err := EnsureSchemaIfNeeded(d); err != nil {
+		t.Fatalf("upgrade with invalid leftovers: %v", err)
+	}
+	all, _ := filepath.Glob(filepath.Join(backupDir, "pmai-pre-migrate-v9-to-v13-*.db"))
+	valid := 0
+	for _, f := range all {
+		if validPreMigrationBackup(f, 9) {
+			valid++
+		}
+	}
+	if valid != 1 {
+		t.Fatalf("want exactly 1 valid v9 backup after upgrade, got %d (files=%v)", valid, all)
+	}
+	var v int
+	if err := d.QueryRow("PRAGMA user_version").Scan(&v); err != nil || v != SCHEMA_VERSION {
+		t.Fatalf("main db user_version = %d (%v), want %d", v, err, SCHEMA_VERSION)
 	}
 }
 
