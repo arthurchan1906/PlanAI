@@ -191,3 +191,97 @@ aipmc sync resolve <id> --discard-local   # 仅 err-* 毒丸
 3. 把旧二进制放回 `dist/aipmc`，再按步骤 4 启动。
 
 注意：回滚会丢掉备份时间点之后的写入；旧二进制无法打开已被迁移过的新库。
+
+## 11. rebaseline / epoch / rebind 与 changes 保留期
+
+### 11.1 何时用、做什么
+
+`_aipmc_server_changes` 只增不减；安全的清理方式是把当前状态压成新一代 clean
+baseline（**rebaseline**）：`baseline_seq = 旧 head_seq`、`baseline_epoch + 1`、
+清空旧 `changes`、全部存活行 revisions/current 重置到新 `baseline_seq`、新 `baseline.db`
+重写（含 `_aipmc_sync_revisions`/cursor/`_aipmc_snapshot_meta`）并刷新 sidecar digest。
+**rebaseline 会强制所有旧 epoch 设备（含已追平设备）rebind**。
+
+```sh
+# 主设备/管理员执行（无 --yes 只打印预览）
+aipmc-server sync rebaseline --server http://127.0.0.1:8787 --token "$AIPMC_SYNC_TOKEN" --project-id prj_... --yes
+```
+
+推荐流程：
+1. 各设备先 `aipmc sync status` 确认本地 `outbox` 为 0（未推变更会在 rebind 时重放，
+   但先同步更省事）。
+2. 服务端执行 rebaseline（先预览：`baseline_seq/head_seq/baseline_epoch/changes_count`）。
+3. 各设备更新二进制后执行 `aipmc sync bind --yes`（`--project-id/--server/--token` 缺省
+   取本机 `.pmai/sync.json` 与 `ResolveToken`，无需重复传参）：旧库归档为
+   `pmai.db.discarded-<ts>`，新基线装入，同时保留/重放本地数据（见 11.3）。
+4. 重启 `aipmc serve` 后 `aipmc sync status` 应无 `rebind_required`，`sync` 恢复。
+
+rebaseline 崩溃恢复：staging + `rebaseline.pending.json` 标记 + `Store.Open → RecoverRebaseline`
+自动收敛（提交前崩=清理回滚；提交后崩=完成换文件/写 sidecar）；`GET /sync/baseline`
+也会先触发恢复。仅支持单进程 `aipmc-server serve`（多进程共享 data-dir 不在支持面）。
+
+### 11.2 协议（schema 仍为 v13）
+
+- `POST /sync/push` body 增 `baseline_epoch`；`GET /sync/pull` query 增 `epoch`。
+- 服务端校验：`effective = 传入值（0 视为 1）`；`effective != server.baseline_epoch` →
+  **409** `{"error":"baseline_epoch_mismatch","baseline_seq":N,"baseline_epoch":E,"client_epoch":C}`
+  （在任何 op/change 生效前拒绝）。响应 `PushResult`/`PullResult` 回传 `baseline_epoch`。
+- 0→1 归一化两端对称：新客户端连旧 v13 服务端（响应无 `baseline_epoch`→0→视为 1）不会
+  误报。旧的未升级客户端在 rebaseline 后收到 409（需升级并 rebind）。
+- `POST /api/v1/projects/{pid}/sync/rebaseline` body `{"confirm":true}` → 200
+  `{baseline_seq, head_seq, baseline_epoch, changes_cleared, counts, sha256, size_bytes}`；
+  缺 `confirm` → 400 `confirm_required`；无 baseline → 409 `baseline_required`。
+- `GET /sync/baseline` 增响应头 `X-Baseline-Epoch`；客户端 `Bind` 校验下载 epoch 与
+  status 一致（不一致返回可重试错误，不会装错代基线）。
+
+### 11.3 客户端行为
+
+- worker 收到 epoch 失配 → 返回 `ErrRebindRequired`（文案含
+  `stop AIPMC and run: aipmc sync bind --project-id <pid> --yes`），**停止重试**（阻塞至
+  进程退出）；本地捕获不关，编辑继续进 outbox。
+- `aipmc sync status` 增顶层字段：`rebind_required`；为 true 时附 `rebind_reason`
+  （`server baseline_epoch X != local Y` 或 `local cursor N behind server baseline_seq M`）
+  与 `rebind_hint`；`remote` 块含 `changes_count/changes_bytes/changes_warn/changes_warn_rows`。
+- `aipmc sync enable` 的 ownBaseline/AlreadyReady 判定也要求 epoch 一致（失配报错指向 bind）。
+- **rebind 本地数据保留**（仅 `cfg` 匹配同 server/project、`BaselineEpoch>0` 且 epoch
+  失配时启用；首次 bind 仍按 §5 确认丢弃；`--discard-local` 显式硬删、不保留）：
+  - 非同步表本机权威整体保留：`canon, canon_items, visions, roadmap, plans, principles,
+    decisions, ideas, idea_comments, doc_records, daily_notes, bugs, events, threads,
+    thread_items, inject_log, verification_log, agent_profiles, agent_status, audit_log,
+    graph_edges, session_summaries`。
+  - 同步表 local-only 行保留：短/空/非法 hash 的 `commits` 及引用它们的 `commit_tasks`。
+  - 未推 outbox 重放（按新基线 `N = baseline_seq`）：
+    - `discussion_log`/`task_notes`（append-only）：按远端是否存在——远端无行 → 拷本地行 +
+      outbox `insert base=0`（离线新行后改 metadata 合并成 update 也走这）；远端有行：
+      `task_notes` 丢弃；`discussion_log` 本地≠远端 → 拷本地行 + `update base=N`。
+    - `tasks`/`commits`/`commit_tasks`（field3）：远端无行 → 拷行 + `insert base=0`；
+      远端有行：本地 delete 且远端未变 → 应用删除 + `delete base=N`；本地=远端 → 丢弃；
+      远端=祖先（远端未变）→ 本地胜 `update base=N`；否则三方合并（`field3MergeTable` +
+      `validateMergedRow`）→ 干净则应用 merged + `update base=N`，有冲突 → 冲突记录。
+    - `links`（lww）：两端都改不同 → 冲突记录。
+  - 冲突记录复用现有形状：`id=conf-<op_id>`、outbox `base_version=N`、revision base_json=旧祖先
+    （`field3` 供 `resolve --select` 重算）；`aipmc sync conflicts` / `sync resolve
+    --keep-local|--accept-remote|--select ...` 原样可用。
+  - `txn_id`：整组无冲突则保留原 `txn_id` 与组内顺序；组内任一 key 冲突 → 该组其余 op
+    拆平 `txn_id=''`。
+  - 结束后重建 FTS 索引；`aipmc sync bind` 输出的 `rebind` 块给出
+    `non_synced_tables/local_only_rows/replayed_ops/inserted/updated/deleted/merged/local_wins/conflicts/dropped`。
+- 服务端 changes 保留期：**不自动删除**；`aipmc-server serve --changes-warn-rows N`（默认
+  50000，0 关）超阈值记日志（限频）并在 status 报 `changes_warn=true`；
+  `changes_count = head_seq - baseline_seq`；`changes_bytes` 仅 status 现算。
+  真正 GC 只走显式 rebaseline。
+
+### 11.4 测试
+
+- `syncsvc`：`TestPushPullEpochGuard` / `TestPullWithEpochLocks` /
+  `TestChangesStatsAndWarn` / `TestRebaselineBuildsCleanBaseline` /
+  `TestRebaselineKeepsLocalOnlyRows` / `TestRebaselineRecoverCrashes` /
+  `TestOpenRecoversPendingRebaseline`。
+- `server`：`TestSyncRebaselineEndpoint` / `TestSyncEpochGuardHTTP` /
+  `TestSyncBaselineRecoversPendingMarker`。
+- `sync`：`TestPushPullSendEpoch` / `TestWorkerStopsOnRebindRequired` /
+  `TestOldServerOmittedEpochNoFalseRebind` / `TestSyncStatusRebindRequired` /
+  `TestEnableRejectsEpochMismatch` / `TestBindRebindPreservesNonSyncedAndLocalOnly` /
+  `TestRebindReplayAppendOnly` / `TestRebindReplayField3` / `TestRebindReplayLinksLWW` /
+  `TestRebindReplayTxnID` / `TestRealServerRebaselineE2E`（`AIPMC_REAL_E2E=1`）。
+- `db`：`TestMigrateSyncSeedsFromSyncJSONBaseline`。
