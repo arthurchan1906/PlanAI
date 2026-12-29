@@ -234,11 +234,11 @@ func reviewRank(s string) int {
 	switch strings.ToLower(strings.TrimSpace(s)) {
 	case "approved":
 		return 4
-	case "auto":
-		return 3
 	case "pending":
-		return 2
+		return 3
 	case "rejected":
+		return 2
+	case "auto":
 		return 1
 	default:
 		return 0
@@ -249,9 +249,9 @@ func testRank(s string) int {
 	switch strings.ToLower(strings.TrimSpace(s)) {
 	case "passed":
 		return 3
-	case "auto":
-		return 2
 	case "failed":
+		return 2
+	case "auto":
 		return 1
 	default:
 		return 0
@@ -1231,6 +1231,52 @@ func MigrateCommitCanonicalIDs(d *sql.DB, repoRoot string) (CommitMigrationStats
 	return stats, nil
 }
 
+func syncStateHasRecord(tx *sql.Tx, tableName, recordKey string) (bool, error) {
+	for _, table := range []string{"_aipmc_sync_revisions", "_aipmc_sync_outbox", "_aipmc_sync_shadow", "_aipmc_sync_conflicts"} {
+		ok, err := txTableExists(tx, table)
+		if err != nil {
+			return false, err
+		}
+		if !ok {
+			continue
+		}
+		var n int
+		if err := tx.QueryRow("SELECT COUNT(*) FROM "+table+" WHERE table_name=? AND record_key=?", tableName, recordKey).Scan(&n); err != nil {
+			return false, err
+		}
+		if n > 0 {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func commitRowJSONByID(tx *sql.Tx, id string) (string, error) {
+	var payload string
+	err := tx.QueryRow(`SELECT json_object('id', id, 'title', title, 'summary', summary,
+ 'evidence_summary', evidence_summary, 'review_notes', review_notes, 'branch', branch,
+ 'commit_hash', commit_hash, 'task_id', task_id, 'decision_id', decision_id,
+ 'status', status, 'test_status', test_status, 'review_status', review_status,
+ 'files_json', files_json, 'created_at', created_at, 'updated_at', updated_at)
+ FROM commits WHERE id=?`, id).Scan(&payload)
+	return payload, err
+}
+
+func commitTaskRowJSON(tx *sql.Tx, commitID, taskID string) (string, error) {
+	var payload string
+	err := tx.QueryRow(`SELECT json_object('commit_id', commit_id, 'task_id', task_id, 'created_at', created_at)
+ FROM commit_tasks WHERE commit_id=? AND task_id=?`, commitID, taskID).Scan(&payload)
+	return payload, err
+}
+
+func enqueueSyncInsert(tx *sql.Tx, tableName, recordKey, payload string) error {
+	_, err := tx.Exec(`INSERT INTO _aipmc_sync_outbox
+ (op_id, table_name, record_key, op, base_version, payload_json, txn_id, created_at)
+ VALUES (lower(hex(randomblob(16))), ?, ?, 'insert', 0, ?, '', strftime('%Y-%m-%dT%H:%M:%SZ','now'))`,
+		tableName, recordKey, payload)
+	return err
+}
+
 // RekeyCommitID explicitly rewrites one legacy commit row to the canonical id
 // derived from newHash, moving commit_tasks relations, references and local
 // sync bookkeeping in one transaction. It is used when a short/unresolved hash
@@ -1257,9 +1303,15 @@ func RekeyCommitID(d *sql.DB, oldID, newHash string) error {
 	}
 	defer tx.Rollback()
 	prevRemote, hadSyncState := 0, false
+	captureEnabled := false
 	err = tx.QueryRow("SELECT remote FROM _aipmc_sync_state WHERE id=1").Scan(&prevRemote)
 	if err == nil {
 		hadSyncState = true
+		var enabled int
+		if eerr := tx.QueryRow("SELECT enabled FROM _aipmc_sync_state WHERE id=1").Scan(&enabled); eerr != nil {
+			return eerr
+		}
+		captureEnabled = enabled == 1
 		if _, err := tx.Exec("UPDATE _aipmc_sync_state SET remote=1 WHERE id=1"); err != nil {
 			return err
 		}
@@ -1303,6 +1355,62 @@ func RekeyCommitID(d *sql.DB, oldID, newHash string) error {
 		return lerr
 	}
 	taskIDs := sortedTaskIDs(taskMap)
+	// If this commit/link is already part of sync state, changing its hash
+	// would orphan the old server key and cannot be auto-converged safely.
+	// Refuse before any writes; the caller can create a fresh commit record.
+	if captureEnabled {
+		oldCommitKey, kerr := txJSONArray(tx, oldID)
+		if kerr != nil {
+			return kerr
+		}
+		if synced, serr := syncStateHasRecord(tx, "commits", oldCommitKey); serr != nil {
+			return serr
+		} else if synced {
+			return fmt.Errorf("commit %s is already part of sync state; changing commit_hash is not supported (create a new commit record instead)", oldID)
+		}
+		for _, tid := range taskIDs {
+			oldTKey, kerr := txJSONArray(tx, oldID, tid)
+			if kerr != nil {
+				return kerr
+			}
+			if synced, serr := syncStateHasRecord(tx, "commit_tasks", oldTKey); serr != nil {
+				return serr
+			} else if synced {
+				return fmt.Errorf("commit %s task relation is already part of sync state; changing commit_hash is not supported", oldID)
+			}
+		}
+		if ok, lerr := txTableExists(tx, "links"); lerr != nil {
+			return lerr
+		} else if ok {
+			lrows, lqerr := tx.Query(`SELECT source_type, source_id, relation, target_type, target_id FROM links
+ WHERE (source_type='commit' AND source_id=?) OR (target_type='commit' AND target_id=?)`, oldID, oldID)
+			if lqerr != nil {
+				return lqerr
+			}
+			var lkeys []string
+			for lrows.Next() {
+				var st, sid, rel, tt, tid string
+				if err := lrows.Scan(&st, &sid, &rel, &tt, &tid); err != nil {
+					lrows.Close()
+					return err
+				}
+				k, kerr := linkSemanticKey(tx, st, sid, rel, tt, tid)
+				if kerr != nil {
+					lrows.Close()
+					return kerr
+				}
+				lkeys = append(lkeys, k)
+			}
+			lrows.Close()
+			for _, k := range lkeys {
+				if synced, serr := syncStateHasRecord(tx, "links", k); serr != nil {
+					return serr
+				} else if synced {
+					return fmt.Errorf("a link referencing commit %s is already part of sync state; changing commit_hash is not supported", oldID)
+				}
+			}
+		}
+	}
 	merged := mergeCommitRows([]commitMigrationRow{*oldRow}, cid, newHash, taskIDs)
 	if err := upsertCommitRow(tx, merged); err != nil {
 		return err
@@ -1323,6 +1431,37 @@ func RekeyCommitID(d *sql.DB, oldID, newHash string) error {
 	}
 	if err := remapCommitSyncState(tx, map[string]string{oldID: cid}); err != nil {
 		return err
+	}
+	// Unsynced local row rekeyed while capture is enabled: explicitly enqueue
+	// the new canonical commit/relations at base 0. Capture is suppressed for
+	// the rewrite itself, and `INSERT ... ON CONFLICT DO NOTHING` on an existing
+	// commit_tasks row would not fire the trigger, so relying on the triggers
+	// here would silently lose the sync op.
+	if captureEnabled {
+		newKey, kerr := txJSONArray(tx, cid)
+		if kerr != nil {
+			return kerr
+		}
+		payload, perr := commitRowJSONByID(tx, cid)
+		if perr != nil {
+			return perr
+		}
+		if err := enqueueSyncInsert(tx, "commits", newKey, payload); err != nil {
+			return err
+		}
+		for _, tid := range taskIDs {
+			tkey, kerr := txJSONArray(tx, cid, tid)
+			if kerr != nil {
+				return kerr
+			}
+			tp, perr := commitTaskRowJSON(tx, cid, tid)
+			if perr != nil {
+				return perr
+			}
+			if err := enqueueSyncInsert(tx, "commit_tasks", tkey, tp); err != nil {
+				return err
+			}
+		}
 	}
 	if hadSyncState {
 		if _, err := tx.Exec("UPDATE _aipmc_sync_state SET remote=? WHERE id=1", prevRemote); err != nil {

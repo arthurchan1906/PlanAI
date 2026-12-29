@@ -241,3 +241,24 @@ func TestMergeCommitRowsIncludesCanonicalRowWhenNotLatest(t *testing.T) {
 		t.Fatalf("merged = %+v", m)
 	}
 }
+
+func TestMigrateCommitCanonicalIDsStrictRanksPreferExplicitStates(t *testing.T) {
+	d := openDBT(t)
+	if err := EnsureSchema(d); err != nil {
+		t.Fatal(err)
+	}
+	hash := strings.Repeat("9", 40)
+	mustExecT(t, d, `INSERT INTO commits (id, title, branch, commit_hash, task_id, status, test_status, review_status, files_json, created_at, updated_at)
+ VALUES ('commit-old1','latest hook','main',?,'','committed','auto','auto','[]','2026-01-01','2026-01-02'),
+        ('commit-old2','explicit review','main',?,'','committed','failed','rejected','[]','2026-01-01','2026-01-01')`, hash, hash)
+	if _, err := MigrateCommitCanonicalIDs(d, ""); err != nil {
+		t.Fatal(err)
+	}
+	var review, testStatus string
+	if err := d.QueryRow("SELECT review_status, test_status FROM commits").Scan(&review, &testStatus); err != nil {
+		t.Fatal(err)
+	}
+	if review != "rejected" || testStatus != "failed" {
+		t.Fatalf("merged statuses = %q/%q, want rejected/failed (explicit > auto)", review, testStatus)
+	}
+}

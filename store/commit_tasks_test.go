@@ -225,3 +225,32 @@ func TestCreateCommitDedupRekeysUnresolvedShortRow(t *testing.T) {
 		t.Fatalf("relation count = %d %v", count, err)
 	}
 }
+
+func TestUpdateCommitHashRejectsAlreadySyncedCommit(t *testing.T) {
+	setupProjectDB(t)
+	d, err := pmdb.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`UPDATE _aipmc_sync_state SET enabled=1 WHERE id=1`); err != nil {
+		t.Fatal(err)
+	}
+	hash := strings.Repeat("a", 40)
+	c, err := CreateCommit("", "synced", "", "", "", "main", hash, "task-1", "", "committed", "passed", "approved", nil)
+	if err != nil {
+		t.Fatalf("CreateCommit: %v", err)
+	}
+	id := c["id"].(string)
+	other := strings.Repeat("7", 40)
+	_, err = UpdateCommitFor("", id, map[string]any{"commit_hash": other})
+	if err == nil || !strings.Contains(err.Error(), "already part of sync state") {
+		t.Fatalf("UpdateCommitFor hash change err = %v, want already-synced rejection", err)
+	}
+	var gotID, gotHash string
+	if err := d.QueryRow("SELECT id, commit_hash FROM commits").Scan(&gotID, &gotHash); err != nil {
+		t.Fatal(err)
+	}
+	if gotID != id || gotHash != hash {
+		t.Fatalf("row changed after rejected rekey: (%s,%s)", gotID, gotHash)
+	}
+}

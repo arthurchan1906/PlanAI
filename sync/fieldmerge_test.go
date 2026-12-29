@@ -8,6 +8,7 @@ import (
 	"time"
 
 	pmdb "aipmc/db"
+	"aipmc/store"
 )
 
 func taskCols() []string {
@@ -114,15 +115,15 @@ func TestCommitField3MergeStrictStatusesAndLegacyTaskID(t *testing.T) {
 	}
 	// When both sides change differently, auto must not outrank an explicit
 	// rejected review.
-	base["review_status"], base["test_status"] = "pending", "failed"
+	base["review_status"], base["test_status"] = "pending", "not_run"
 	local["review_status"], local["test_status"] = "auto", "auto"
-	remote["review_status"], remote["test_status"] = "rejected", "passed"
+	remote["review_status"], remote["test_status"] = "rejected", "failed"
 	mergedJSON, conflicts, err = field3MergeTable("commits", base, local, remote, commitCols())
 	if err != nil || len(conflicts) != 0 {
 		t.Fatalf("both-changed commit merge: conflicts=%v err=%v", conflicts, err)
 	}
 	m, _ = parseJSONObject(mergedJSON)
-	if m["review_status"] != "rejected" || m["test_status"] != "passed" {
+	if m["review_status"] != "rejected" || m["test_status"] != "failed" {
 		t.Fatalf("strictest commit merge = %v", m)
 	}
 	if bad := validateMergedRow("commits", map[string]any{"id": "x", "commit_hash": "abc"}); len(bad) == 0 {
@@ -228,6 +229,55 @@ func TestCommitsAndCommitTasksSync(t *testing.T) {
 	if st, err := LocalStateOf(dA); err != nil || st.Outbox != 0 {
 		t.Fatalf("legacy commit captured outbox=%d err=%v", st.Outbox, err)
 	}
+}
+
+// TestRekeyCommitPushesCommitAndRelationToB covers Claude 10:05 P1: a legacy
+// short-hash row rekeyed while sync is enabled must enqueue the new canonical
+// commit and commit_tasks relation, and B must receive both.
+func TestRekeyCommitPushesCommitAndRelationToB(t *testing.T) {
+	ctx := context.Background()
+	f := newFakeServer()
+	dA := newTestDB(t)
+	execT(t, dA, `INSERT INTO tasks (id, title, status, priority, phase, acceptance_json, related_docs_json, related_decisions_json, last_note, updated_at, created_at)
+ VALUES ('task-1','t','in_progress','P1','p','[]','[]','[]','','2026-01-01','2026-01-01')`)
+	full := strings.Repeat("e", 40)
+	execT(t, dA, `INSERT INTO commits (id, title, branch, commit_hash, task_id, status, test_status, review_status, files_json, created_at, updated_at)
+ VALUES ('commit-legacy','','main',?,'task-1','committed','auto','auto','[]','2026-01-01','2026-01-01')`, full[:7])
+	execT(t, dA, `INSERT INTO commit_tasks (commit_id, task_id, created_at) VALUES ('commit-legacy','task-1','2026-01-01')`)
+	if err := InitLocal(dA, 1); err != nil {
+		t.Fatal(err)
+	}
+	// The legacy short-hash row is filtered out of InitLocal revisions.
+	if st, err := LocalStateOf(dA); err != nil || st.Outbox != 0 {
+		t.Fatalf("initial outbox=%d err=%v", st.Outbox, err)
+	}
+	c, err := store.CreateCommit("", "dedup", "", "", "", "main", full, "task-1", "", "committed", "passed", "approved", nil)
+	if err != nil {
+		t.Fatalf("CreateCommit rekey: %v", err)
+	}
+	cid := c["id"].(string)
+	key, err := pmdb.CommitRecordKey(dA, full)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cid != pmdb.CanonicalCommitID(key) {
+		t.Fatalf("id = %s, want %s", cid, pmdb.CanonicalCommitID(key))
+	}
+	engA := newTestEngine(dA, f)
+	if sum, err := engA.PushOnce(ctx, 0); err != nil || sum.Sent != 2 || sum.Accepted != 2 {
+		t.Fatalf("A push rekeyed commit: %+v %v", sum, err)
+	}
+	dB := newTestDB(t)
+	if err := InitLocal(dB, 1); err != nil {
+		t.Fatal(err)
+	}
+	engB := newTestEngine(dB, f)
+	if sum, err := engB.PullOnce(ctx, 0); err != nil || sum.Applied != 2 {
+		t.Fatalf("B pull rekeyed commit: %+v %v", sum, err)
+	}
+	assertRow(t, dB, "SELECT title FROM commits WHERE id='"+cid+"'", "dedup")
+	assertRow(t, dB, "SELECT commit_hash FROM commits WHERE id='"+cid+"'", full)
+	assertRow(t, dB, "SELECT task_id FROM commit_tasks WHERE commit_id='"+cid+"'", "task-1")
 }
 
 func commitTaskIDsForTest(t *testing.T, d *sql.DB, commitID string) []string {

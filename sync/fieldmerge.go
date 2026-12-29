@@ -158,9 +158,9 @@ func commitTestRank(s string) int {
 	switch strings.ToLower(strings.TrimSpace(s)) {
 	case "passed":
 		return 3
-	case "auto":
-		return 2
 	case "failed":
+		return 2
+	case "auto":
 		return 1
 	default:
 		return 0

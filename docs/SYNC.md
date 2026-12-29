@@ -93,7 +93,7 @@ aipmc sync resolve <id> --discard-local   # 仅 err-* 毒丸
   - `field_select` 必须对**每个冲突字段**显式选 `local` 或 `remote`。
 - `task_notes`：append-only，无冲突。
 - `commits`：field3；`review_status` 严格者胜（approved > pending > rejected > auto），
-  `test_status` 严格者胜（passed > auto > failed > not_run）；`task_id` 兼容镜像差异
+  `test_status` 严格者胜（passed > failed > auto > not_run）；`task_id` 兼容镜像差异
   不阻塞同步（权威关系在 `commit_tasks`）；相同 payload 的 base-version 冲突自动收敛。
   注意：先按 base 判定——一侧未改时取另一侧，只有两端都改且不同才走 rank
   （因此显式 `rejected`/`failed` 不会被对端未改的 `auto` 覆盖）。
