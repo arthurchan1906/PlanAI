@@ -42,15 +42,26 @@ AIPMC_Q2_EXPERIMENT=1 CGO_ENABLED=0 go test -count=1 -v -run 'TestQ2' ./sync
 
 Windows 结论：OS 文件共享语义（打开句柄存在时 rename 失败）使竞态窗口表现为**安全失败**，不是数据丢失/污染；现有探测在 Windows 比预期更强（连 idle 连接都能挡住）。仍需维护锁避免「必然失败但报错」与 Windows 之外的平台风险，以及处理崩溃遗留 WAL 的误报。
 
-### macOS / Linux — 待跑
+### Linux（WSL Ubuntu，go1.26.3 linux/amd64，modernc sqlite v1.29.5，/dev/shm Linux tmpfs）— 已跑
 
-同一 harness 可直接运行：
+> WSL 的 `/root` 分区当时为只读，使用可写的 `/dev/shm` 作为 TMPDIR/GOCACHE 运行；数据库临时目录位于真实 Linux tmpfs。
 
-```bash
-AIPMC_Q2_EXPERIMENT=1 CGO_ENABLED=0 go test -count=1 -v -run 'TestQ2' ./sync
-```
+| 场景 | 结果 |
+|---|---|
+| 无连接（基线） | probe 通过，rename 成功 |
+| 另一进程 idle 打开连接 | ❌ SQLITE_BUSY（probe 同样挡住） |
+| 只读事务未结束 | ❌ SQLITE_BUSY |
+| 写事务未结束 | ❌ SQLITE_BUSY |
+| 另一连接写入使 WAL 非空 | ❌ WAL not empty |
+| 崩溃遗留非空 WAL（无连接） | ❌ WAL not empty |
+| 符号链接 alias 打开 + real/link 路径 probe | ❌ SQLITE_BUSY（real/link 均拒）；但 **rename_real_ok=true**（Unix rename 不受打开句柄阻止） |
+| **barrier：probe 通过 → 新连接打开并写入 → rename** | **replace_ok=true**（Linux rename 成功）；新库 `current_db` 只有 `new-baseline-row`；旧连接后续写入（`written-in-window` + `written-after-replace`）全部落到 `archived_db`（integrity ok），新库未包含这些写入 |
 
-预期需要重点确认（假设，未经实测）：Unix 上 SQLite 锁是 advisory、rename 不受打开句柄阻止；只读事务与 idle 连接可能不阻塞 `BEGIN IMMEDIATE`；旧连接可能继续持有旧 inode 的 fd，rename 后按路径写 `-wal/-shm` 是否落到新库。**在 macOS/Linux 实测结果出来之前，维护锁实现必须按最坏情况设计（持锁覆盖 archive+rename，且所有入口遵守维护标记）。**
+Linux 结论：**Unix 上存在真实换库竞态风险**——probe 通过后打开的新连接不会失败，rename 仍成功，旧连接/窗口内新连接继续指向旧 inode，写入落到归档库而不是新库（对新绑定而言表现为静默丢失/数据漂移）。必须由维护锁/marker 阻止新版本入口在维护期打开；老版本进程按设计需停进程后操作。
+
+Linux 额外验证（同一 WSL 环境）：`TestMaintenanceOwnedProcessCanOpenAndReleases`、`TestMaintenanceStaleMarkerCleaned`、`TestMaintenanceBlocksCachedSharedConnection`、`TestMaintenanceBlocksOtherProcessOpen`、`TestBindRefusesDuringExternalMaintenance`、`TestBindRefusesWhileProjectSyncOwnerRuns`、`TestDataDirExclusiveLock`、`TestMissingIdentityFailsClosedRecovery`、`TestProjectDirSymlinkEscapeRejected`、`TestSeedUploadAndBootstrap` 全部 PASS。
+
+### macOS — 未跑（无 macOS 宿主）
 
 ## 对维护锁实现的决定与落地（2026-12-29 已实现，待评审/提交）
 
