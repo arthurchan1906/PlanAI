@@ -55,8 +55,7 @@ func isRebindScenario(cfg Config, st RemoteStatus, projectID, serverURL string, 
 
 // applyRebindPreservation carries local-only data from the archived old DB
 // into the freshly installed baseline DB. Task 13 adds the outbox replay.
-func applyRebindPreservation(db *sql.DB, oldDBPath string, projectRoot string, baselineSeq int64) (RebindSummary, error) {
-	var sum RebindSummary
+func applyRebindPreservation(db *sql.DB, oldDBPath string, projectRoot string, baselineSeq int64) (sum RebindSummary, err error) {
 	ctx := context.Background()
 	conn, err := db.Conn(ctx)
 	if err != nil {
@@ -66,7 +65,11 @@ func applyRebindPreservation(db *sql.DB, oldDBPath string, projectRoot string, b
 	if _, err := conn.ExecContext(ctx, "ATTACH DATABASE ? AS old", oldDBPath); err != nil {
 		return sum, fmt.Errorf("attach old db: %w", err)
 	}
-	defer conn.ExecContext(ctx, "DETACH DATABASE old")
+	defer func() {
+		if _, derr := conn.ExecContext(context.Background(), "DETACH DATABASE old"); derr != nil && err == nil {
+			err = fmt.Errorf("detach old db: %w", derr)
+		}
+	}()
 	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
 		return sum, err
@@ -114,23 +117,31 @@ func applyRebindPreservation(db *sql.DB, oldDBPath string, projectRoot string, b
 	if ok, err := sqliteTableExistsTx(tx, "old", "commits"); err != nil {
 		return sum, err
 	} else if ok {
-		res, err := tx.Exec(`INSERT OR REPLACE INTO main.commits SELECT * FROM old.commits WHERE NOT (` + commitSyncWhere + `)`)
+		// DELETE + INSERT (never INSERT OR REPLACE on synced tables — write-path
+		// invariant: REPLACE breaks sync capture semantics).
+		if _, err := tx.Exec(`DELETE FROM main.commits WHERE id IN (SELECT id FROM old.commits WHERE NOT (` + commitSyncWhere + `))`); err != nil {
+			return sum, fmt.Errorf("clear local-only commits: %w", err)
+		}
+		res, err := tx.Exec(`INSERT INTO main.commits SELECT * FROM old.commits WHERE NOT (` + commitSyncWhere + `)`)
 		if err != nil {
 			return sum, fmt.Errorf("preserve local-only commits: %w", err)
 		}
-		if n, err := res.RowsAffected(); err == nil {
+		if n, nerr := res.RowsAffected(); nerr == nil {
 			sum.LocalOnlyRows += int(n)
 		}
 	}
 	if ok, err := sqliteTableExistsTx(tx, "old", "commit_tasks"); err != nil {
 		return sum, err
 	} else if ok {
-		res, err := tx.Exec(`INSERT OR REPLACE INTO main.commit_tasks SELECT * FROM old.commit_tasks ct
- WHERE NOT EXISTS (SELECT 1 FROM old.commits c WHERE c.id=ct.commit_id AND ` + commitSyncWhere + `)`)
+		const localOnlyRel = `NOT EXISTS (SELECT 1 FROM old.commits c WHERE c.id=old.commit_tasks.commit_id AND ` + commitSyncWhere + `)`
+		if _, err := tx.Exec(`DELETE FROM main.commit_tasks WHERE EXISTS (SELECT 1 FROM old.commit_tasks ot WHERE ot.commit_id=main.commit_tasks.commit_id AND ot.task_id=main.commit_tasks.task_id AND ` + strings.ReplaceAll(localOnlyRel, "old.commit_tasks", "ot") + `)`); err != nil {
+			return sum, fmt.Errorf("clear local-only commit_tasks: %w", err)
+		}
+		res, err := tx.Exec(`INSERT INTO main.commit_tasks SELECT * FROM old.commit_tasks WHERE ` + localOnlyRel)
 		if err != nil {
 			return sum, fmt.Errorf("preserve local-only commit_tasks: %w", err)
 		}
-		if n, err := res.RowsAffected(); err == nil {
+		if n, nerr := res.RowsAffected(); nerr == nil {
 			sum.LocalOnlyRows += int(n)
 		}
 	}
