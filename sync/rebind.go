@@ -450,6 +450,21 @@ func replayRebindOutbox(tx *sql.Tx, baselineSeq int64, sum *RebindSummary) error
 				return err
 			}
 			if local == nil {
+				// A pending delete of a key-capture row (discussion_log /
+				// task_notes) has no old row to read back. If the new baseline
+				// still carries the row, drop it locally and queue the tombstone
+				// at baselineSeq; otherwise the deleted row would be resurrected.
+				if r.op == "delete" && remote != nil {
+					if err := applyChange(tx, spec, Change{Table: spec.name, Key: r.key, Op: "delete"}); err != nil {
+						return err
+					}
+					if err := setRebindRevisionDeleted(tx, spec.name, r.key, baselineSeq); err != nil {
+						return err
+					}
+					actions = append(actions, rebindAction{opID: NewID("op"), table: spec.name, key: r.key, op: "delete", baseVersion: baselineSeq, origTxn: origTxn})
+					sum.Deleted++
+					continue
+				}
 				sum.Dropped++
 				continue
 			}
@@ -559,7 +574,7 @@ func replayRebindOutbox(tx *sql.Tx, baselineSeq int64, sum *RebindSummary) error
 				return perr
 			}
 			if len(fields) == 0 {
-				fields = validateMergedRow(spec.name, mm)
+				fields = validateMergedRowWithBase(spec.name, mm, baseMap)
 			}
 			gateFields, gerr := doneGateConflict(tx, spec.name, localMap, mm)
 			if gerr != nil {

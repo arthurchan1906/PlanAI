@@ -1445,8 +1445,9 @@ func RekeyCommitID(d *sql.DB, oldID, newHash string) error {
 }
 
 // commitSyncStateRefusal reports why changing the commit's hash is unsafe
-// (commit key, any task relation, or a referencing link is recorded in sync
-// state). Returns "" when the commit is not part of sync state.
+// (commit key, any task relation, or any synced reference from links, bugs,
+// graph_edges or thread_items is recorded in sync state). Returns "" when the
+// commit is not part of sync state.
 func commitSyncStateRefusal(tx *sql.Tx, oldID string, taskIDs []string) (string, error) {
 	oldCommitKey, kerr := txJSONArray(tx, oldID)
 	if kerr != nil {
@@ -1499,13 +1500,120 @@ func commitSyncStateRefusal(tx *sql.Tx, oldID string, taskIDs []string) (string,
 			}
 		}
 	}
+	// RekeyCommitID also remaps bugs.commit_id, graph_edges commit endpoints
+	// and thread_items entity_id. If any such referencing row is already in sync
+	// state, mutating it locally would orphan its server key / revisions and
+	// diverge peers; refuse before any writes just like links.
+	if ok, err := txTableExists(tx, "bugs"); err != nil {
+		return "", err
+	} else if ok {
+		brows, qerr := tx.Query(`SELECT id FROM bugs WHERE commit_id=?`, oldID)
+		if qerr != nil {
+			return "", qerr
+		}
+		var bkeys []string
+		for brows.Next() {
+			var id string
+			if err := brows.Scan(&id); err != nil {
+				brows.Close()
+				return "", err
+			}
+			k, kerr := txJSONArray(tx, id)
+			if kerr != nil {
+				brows.Close()
+				return "", kerr
+			}
+			bkeys = append(bkeys, k)
+		}
+		if err := brows.Err(); err != nil {
+			brows.Close()
+			return "", err
+		}
+		brows.Close()
+		for _, k := range bkeys {
+			if synced, serr := syncStateHasRecord(tx, "bugs", k); serr != nil {
+				return "", serr
+			} else if synced {
+				return fmt.Sprintf("a bug referencing commit %s is already part of sync state; changing commit_hash is not supported", oldID), nil
+			}
+		}
+	}
+	if ok, err := txTableExists(tx, "graph_edges"); err != nil {
+		return "", err
+	} else if ok {
+		erows, qerr := tx.Query(`SELECT id FROM graph_edges WHERE (source_type='commit' AND source_id=?) OR (target_type='commit' AND target_id=?)`, oldID, oldID)
+		if qerr != nil {
+			return "", qerr
+		}
+		var ekeys []string
+		for erows.Next() {
+			var id string
+			if err := erows.Scan(&id); err != nil {
+				erows.Close()
+				return "", err
+			}
+			k, kerr := txJSONArray(tx, id)
+			if kerr != nil {
+				erows.Close()
+				return "", kerr
+			}
+			ekeys = append(ekeys, k)
+		}
+		if err := erows.Err(); err != nil {
+			erows.Close()
+			return "", err
+		}
+		erows.Close()
+		for _, k := range ekeys {
+			if synced, serr := syncStateHasRecord(tx, "graph_edges", k); serr != nil {
+				return "", serr
+			} else if synced {
+				return fmt.Sprintf("a graph edge referencing commit %s is already part of sync state; changing commit_hash is not supported", oldID), nil
+			}
+		}
+	}
+	if ok, err := txTableExists(tx, "thread_items"); err != nil {
+		return "", err
+	} else if ok {
+		trows, qerr := tx.Query(`SELECT thread_id, entity_type, entity_id FROM thread_items WHERE entity_type='commit' AND entity_id=?`, oldID)
+		if qerr != nil {
+			return "", qerr
+		}
+		var tkeys []string
+		for trows.Next() {
+			var tid, et, eid string
+			if err := trows.Scan(&tid, &et, &eid); err != nil {
+				trows.Close()
+				return "", err
+			}
+			k, kerr := txJSONArray(tx, tid, et, eid)
+			if kerr != nil {
+				trows.Close()
+				return "", kerr
+			}
+			tkeys = append(tkeys, k)
+		}
+		if err := trows.Err(); err != nil {
+			trows.Close()
+			return "", err
+		}
+		trows.Close()
+		for _, k := range tkeys {
+			if synced, serr := syncStateHasRecord(tx, "thread_items", k); serr != nil {
+				return "", serr
+			} else if synced {
+				return fmt.Sprintf("a thread item referencing commit %s is already part of sync state; changing commit_hash is not supported", oldID), nil
+			}
+		}
+	}
 	return "", nil
 }
 
 // CommitHasSyncState reports whether the commit (or one of its task relations
-// or links referencing it) is recorded in local sync state — independent of
-// whether capture is currently enabled. Used to refuse clearing commit_hash on
-// a synced commit (which would silently stop sync capture for the row).
+// or synced references from links/bugs/graph_edges/thread_items) is recorded
+// in local sync state — independent of whether capture is currently enabled.
+// Used to refuse clearing commit_hash on a synced commit (which would silently
+// stop sync capture for the row).
 func CommitHasSyncState(d *sql.DB, id string) (bool, error) {
 	tx, err := d.Begin()
 	if err != nil {

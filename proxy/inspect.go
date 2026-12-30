@@ -1,10 +1,18 @@
 package proxy
 
 import (
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -249,11 +257,122 @@ func handleCaptureClear(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-// handleInspectPage serves the inspector HTML page.
+const (
+	inspectCookieName = "aipmc_proxy_inspect"
+	inspectCookiePath = "/__proxy/"
+)
+
+// inspectCookieValue derives the cookie value from the shared local token so
+// the raw management token never appears in Set-Cookie / browser storage.
+func inspectCookieValue(token string) string {
+	mac := hmac.New(sha256.New, []byte(token))
+	_, _ = mac.Write([]byte("aipmc-proxy-inspect-session-v1"))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func validInspectCookieValue(got, token string) bool {
+	want := inspectCookieValue(token)
+	return len(got) == len(want) && subtle.ConstantTimeCompare([]byte(got), []byte(want)) == 1
+}
+
+// InspectSessionCookie returns the short-lived HttpOnly cookie that lets the
+// browser inspector page call /__proxy/* read/clear endpoints without the
+// management token ever appearing in the URL, history or Referer. The cookie
+// value is an HMAC derived from the shared local token; it is scoped to
+// /__proxy/ and SameSite Strict, and cookie-authenticated requests get
+// Origin/Referer checks.
+func InspectSessionCookie() *http.Cookie {
+	return &http.Cookie{
+		Name:     inspectCookieName,
+		Value:    inspectCookieValue(LocalToken()),
+		Path:     inspectCookiePath,
+		HttpOnly: true,
+		SameSite: http.SameSiteStrictMode,
+		MaxAge:   1800,
+	}
+}
+
+func setInspectCookie(w http.ResponseWriter) {
+	http.SetCookie(w, InspectSessionCookie())
+}
+
+func hostOnly(hostport string) string {
+	hp := strings.TrimSpace(hostport)
+	if h, _, err := net.SplitHostPort(hp); err == nil {
+		hp = h
+	}
+	hp = strings.TrimPrefix(hp, "[")
+	hp = strings.TrimSuffix(hp, "]")
+	return strings.ToLower(strings.TrimSuffix(hp, "."))
+}
+
+func sameOriginHostport(r *http.Request, origin string) bool {
+	u, err := url.Parse(origin)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
+		return false
+	}
+	return strings.EqualFold(u.Host, r.Host)
+}
+
+// inspectCookieAllowed blocks cross-site use of the inspect cookie (CSRF,
+// cross-origin fetches) while allowing the normal browser flow: a top-level
+// navigation from the web UI (same-site / no Sec-Fetch-Site) and same-origin
+// fetches from the inspector page itself.
+func inspectCookieAllowed(r *http.Request) bool {
+	if sfs := strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")); sfs != "" {
+		switch sfs {
+		case "same-origin", "none":
+		case "same-site":
+			if !(r.Method == http.MethodGet && r.URL.Path == "/__proxy/inspect") {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+		if !sameOriginHostport(r, origin) {
+			return false
+		}
+	}
+	if ref := strings.TrimSpace(r.Header.Get("Referer")); ref != "" {
+		u, err := url.Parse(ref)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
+			return false
+		}
+		if hostOnly(u.Host) != hostOnly(r.Host) {
+			return false
+		}
+	}
+	return true
+}
+
+func inspectCSPNonce() (string, error) {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return base64.RawStdEncoding.EncodeToString(b), nil
+}
+
+// handleInspectPage serves the inspector HTML page. The page carries no
+// embedded token: it authenticates its fetches with the HttpOnly session
+// cookie set here (and by /pmai/proxy-inspect) plus a strict nonce-based CSP.
 func handleInspectPage(w http.ResponseWriter, r *http.Request) {
+	nonce, err := inspectCSPNonce()
+	if err != nil {
+		http.Error(w, "failed to initialize inspector", http.StatusInternalServerError)
+		return
+	}
+	setInspectCookie(w)
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Write([]byte(strings.ReplaceAll(inspectHTML, "__AIPMC_PROXY_TOKEN__", LocalToken())))
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("X-Frame-Options", "DENY")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("Content-Security-Policy",
+		"default-src 'none'; script-src 'nonce-"+nonce+"'; style-src 'nonce-"+nonce+"'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+	_, _ = w.Write([]byte(strings.ReplaceAll(inspectHTML, "__CSP_NONCE__", nonce)))
 }
 
 // =============================================================================
@@ -324,7 +443,7 @@ const inspectHTML = `<!DOCTYPE html>
 <head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Proxy Inspector</title>
-<style>
+<style nonce="__CSP_NONCE__">
 *{box-sizing:border-box;margin:0;padding:0}
 body{font-family:system-ui,monospace;background:#0d1117;color:#c9d1d9;padding:16px}
 h1{font-size:18px;margin-bottom:12px;color:#58a6ff}
@@ -333,10 +452,12 @@ th,td{padding:6px 10px;text-align:left;border-bottom:1px solid #21262d}
 th{background:#161b22}
 tr:hover{background:#161b22}
 .s-ok{color:#3fb950}.s-err{color:#f85149}
-.a-gemini{color:#58a6ff}.a-codex{color:#3fb950}.a-claude{color:#f0883e}.a-cursor{color:#bc8cff}
+.a-gemini{color:#58a6ff}.a-codex{color:#3fb950}.a-claude{color:#f0883e}.a-cursor{color:#bc8cff}.a-unknown{color:#8b949e}
 .size{text-align:right;color:#8b949e}
 .btn{padding:4px 12px;border:1px solid #30363d;border-radius:4px;cursor:pointer;font-size:12px;background:#21262d;color:#c9d1d9;margin-right:8px}
 .btn:hover{background:#30363d}.btn-danger{color:#f85149;border-color:#f85149}
+#hint{font-size:12px;color:#a4b1bf;margin-bottom:8px}
+#pager{display:flex;align-items:center;gap:6px;margin-top:10px;font-size:12px;color:#8b949e}
 #drawer{position:fixed;top:0;right:0;width:780px;height:100vh;background:#161b22;border-left:1px solid #30363d;z-index:100;transform:translateX(100%);transition:transform .25s;overflow-y:auto;padding:20px}
 #drawer.open{transform:translateX(0)}
 #mask{position:fixed;top:0;left:0;width:100%;height:100%;background:rgba(0,0,0,.5);z-index:99;display:none}
@@ -375,27 +496,27 @@ pre{background:#0d1117;border:1px solid #30363d;border-radius:4px;padding:12px;f
 <body>
 <h1>Proxy Inspector</h1>
 <div class="controls">
-  <button class="btn" onclick="loadList()">Refresh</button>
+  <button class="btn" id="btn-refresh" type="button">Refresh</button>
   <a class="btn" href="/proxy-usage" rel="noreferrer" target="_blank">Token Usage</a>
-  <button class="btn btn-danger" onclick="clearAll()">Clear All</button>
+  <button class="btn btn-danger" id="btn-clear" type="button">Clear All</button>
 </div>
-<p style="font-size:12px;color:#a4b1bf;margin-bottom:8px">最近 200 条请求 · 仅按上报缓存数据的输入 Token 加权</p>
+<p id="hint">最近 200 条请求 · 仅按上报缓存数据的输入 Token 加权</p>
 <div id="cache-summary"></div>
 <table><thead><tr>
   <th>Time</th><th>Agent</th><th>Method</th><th>Model</th><th>St</th><th class="size">输入 / 输出</th><th class="size">命中 Token</th><th class="size">缓存命中率</th><th class="size">去重条数</th><th class="size">Req</th><th class="size">Resp</th><th></th>
 </tr></thead><tbody id="list"></tbody></table>
-<div id="pager" style="display:flex;align-items:center;gap:6px;margin-top:10px;font-size:12px;color:#8b949e"></div>
-<div id="mask" onclick="closeDrawer()"></div>
+<div id="pager"></div>
+<div id="mask"></div>
 <div id="drawer">
-  <button class="close" onclick="closeDrawer()">✕</button>
+  <button class="close" id="btn-close" type="button">✕</button>
   <h2 id="dtitle"></h2>
   <div class="meta" id="dmeta"></div>
   <div class="tabs">
-    <div class="tab on" onclick="switchTab('request')">Request</div>
-    <div class="tab" onclick="switchTab('unified')">Unified</div>
-    <div class="tab" onclick="switchTab('response')">Response</div>
-    <div class="tab" onclick="switchTab('events')">SSE Events</div>
-    <div class="tab" onclick="switchTab('messages')">Messages</div>
+    <div class="tab on" data-tab="request">Request</div>
+    <div class="tab" data-tab="unified">Unified</div>
+    <div class="tab" data-tab="response">Response</div>
+    <div class="tab" data-tab="events">SSE Events</div>
+    <div class="tab" data-tab="messages">Messages</div>
   </div>
   <div class="pane on" id="preq"><pre></pre></div>
   <div class="pane" id="punified"><pre></pre></div>
@@ -403,15 +524,20 @@ pre{background:#0d1117;border:1px solid #30363d;border-radius:4px;padding:12px;f
   <div class="pane" id="pevents"><pre></pre></div>
   <div class="pane" id="pmsg"><div id="msgcnt"></div><div id="msglist"></div></div>
 </div>
-<script>
+<script nonce="__CSP_NONCE__">
 let auto=setInterval(loadList,3000);
 function sc(s){return s<400?'s-ok':'s-err'}
-function ac(a){return 'a-'+(a||'unknown')}
+const AGENT_CLASSES={gemini:'a-gemini',codex:'a-codex',claude:'a-claude',cursor:'a-cursor'};
+function ac(a){return Object.prototype.hasOwnProperty.call(AGENT_CLASSES,a)?AGENT_CLASSES[a]:'a-unknown'}
 function fs(n){return n>1024?(n/1024).toFixed(1)+'KB':n+'B'}
 function reported(c){return c.prompt_tokens>0 && (c.cache_reported===true || c.cache_hit_tokens>0)}
 function rate(hit,total){return total>0?(100*hit/total).toFixed(2)+'%':'未上报'}
 function cacheRate(c){return reported(c)?rate(c.cache_hit_tokens,c.prompt_tokens):c.status===0?'进行中':c.prompt_tokens>0?'未上报':'—'}
-function counter(n){return n.toLocaleString('en-US')}
+function counter(n){return Number(n||0).toLocaleString('en-US')}
+function asText(v){if(v===undefined||v===null)return '';if(typeof v==='string')return v;try{return JSON.stringify(v)}catch(e){return String(v)}}
+function el(tag,cls,text){const e=document.createElement(tag);if(cls)e.className=cls;if(text!==undefined)e.textContent=asText(text);return e}
+function td(text,cls){return el('td',cls||'',text)}
+function fetchOpts(extra){return Object.assign({cache:'no-store',credentials:'same-origin',headers:{'X-AIPMC-Inspect':'1'}},extra||{})}
 function savings(d){
   return counter(d.chars)+' 字符 · 约 '+counter(Math.round(d.chars/2))+' Token';
 }
@@ -423,13 +549,9 @@ function renderCache(rows,enabled){
     const known=group.filter(reported);
     const input=known.reduce((n,c)=>n+c.prompt_tokens,0);
     const hit=known.reduce((n,c)=>n+c.cache_hit_tokens,0);
-    const card=document.createElement('div');
-    card.className='cache-card';
-    card.textContent=agent+' · 缓存命中率';
-    const value=document.createElement('strong');
-    value.textContent=group.length?rate(hit,input):'暂无数据';
-    const detail=document.createElement('small');
-    detail.textContent=(input?counter(hit)+' / '+counter(input)+' 输入 Token · ':'')+'已上报 '+known.length+' / '+group.length+' 次';
+    const card=el('div','cache-card',agent+' · 缓存命中率');
+    const value=el('strong','',group.length?rate(hit,input):'暂无数据');
+    const detail=el('small','',(input?counter(hit)+' / '+counter(input)+' 输入 Token · ':'')+'已上报 '+known.length+' / '+group.length+' 次');
     card.append(value,detail);
     root.append(card);
   }
@@ -437,36 +559,58 @@ function renderCache(rows,enabled){
   for(const row of rows){
     if(row.dedup){totals.blocks+=row.dedup.blocks;totals.chars+=row.dedup.chars}
   }
-  const card=document.createElement('div');
-  card.className='cache-card';
+  const card=el('div','cache-card','讨论去重 · '+rows.length+' 次请求');
   card.title='按当前列表逐请求累计，同一历史可能重复计入。按每 2 个字符约 1 Token 粗估。';
-  card.textContent='讨论去重 · '+rows.length+' 次请求';
-  const value=document.createElement('strong');
-  value.textContent=counter(totals.blocks)+' 条';
-  const detail=document.createElement('small');
-  detail.textContent='节省 '+savings(totals);
-  card.append(value,detail);
+  card.append(el('strong','',counter(totals.blocks)+' 条'),el('small','','节省 '+savings(totals)));
   root.append(card);
 }
-function tf(s){if(!s)return '(empty)';try{return JSON.stringify(JSON.parse(s),null,2)}catch(e){return s}}
+function tf(s){if(!s)return '(empty)';try{return JSON.stringify(JSON.parse(s),null,2)}catch(e){return String(s)}}
 async function loadList(){
-  const r=await fetch('/__proxy/capture?per_page=200&token='+AIPMC_TOKEN,{cache:'no-store'});
+  const r=await fetch('/__proxy/capture?per_page=200',fetchOpts());
+  if(!r.ok)return;
   const d=await r.json();
   const rows=d.captures||[];
   renderCache(rows,d.dedup_enabled);
-  document.getElementById('list').innerHTML=rows.map(c=>
-    '<tr><td>'+c.time+'</td><td class="'+ac(c.agent)+'">'+c.agent+'</td><td>'+c.method+'</td><td>'+c.model+'</td><td class="'+sc(c.status)+'">'+c.status+'</td><td class="size">'+(c.prompt_tokens||c.completion_tokens?counter(c.prompt_tokens)+' / '+counter(c.completion_tokens):'—')+'</td><td class="size">'+(reported(c)?counter(c.cache_hit_tokens):'—')+'</td><td class="size hit">'+cacheRate(c)+'</td><td class="size">'+(c.dedup?.enabled?counter(c.dedup.blocks):'—')+'</td><td class="size">'+fs(c.req_size)+'</td><td class="size">'+fs(c.resp_size)+'</td><td><button class="btn" onclick="loadDetail(\''+c.id+'\')">View</button></td></tr>'
-  ).join('');
+  const tbody=document.getElementById('list');
+  tbody.replaceChildren();
+  for(const c of rows){
+    const tr=el('tr');
+    tr.append(
+      td(c.time),
+      td(c.agent,ac(c.agent)),
+      td(c.method),
+      td(c.model),
+      td(c.status,sc(c.status)),
+      td(c.prompt_tokens||c.completion_tokens?counter(c.prompt_tokens)+' / '+counter(c.completion_tokens):'—','size'),
+      td(reported(c)?counter(c.cache_hit_tokens):'—','size'),
+      td(cacheRate(c),'size hit'),
+      td(c.dedup?.enabled?counter(c.dedup.blocks):'—','size'),
+      td(fs(c.req_size),'size'),
+      td(fs(c.resp_size),'size')
+    );
+    const act=td('');
+    const btn=el('button','btn','View');
+    btn.type='button';
+    btn.addEventListener('click',()=>{loadDetail(c.id)});
+    act.append(btn);
+    tr.append(act);
+    tbody.append(tr);
+  }
 }
 async function loadDetail(id){
-  const r=await fetch('/__proxy/capture?id='+id+'&token='+AIPMC_TOKEN);
+  const r=await fetch('/__proxy/capture?id='+encodeURIComponent(id),fetchOpts());
+  if(!r.ok)return;
   const c=await r.json();
   document.getElementById('dtitle').textContent=c.method+' '+c.path;
-  document.getElementById('dmeta').innerHTML='<span>'+c.agent+'</span><span>'+c.time+'</span><span>Model: '+c.model+'</span><span>'+c.duration+'</span><span>Status: '+c.status+'</span>';
-  const stat=document.createElement('span');
+  const meta=document.getElementById('dmeta');
+  meta.replaceChildren();
+  for(const text of [c.agent,c.time,'Model: '+c.model,c.duration,'Status: '+c.status]){
+    meta.append(el('span','',text));
+  }
+  const stat=el('span');
   stat.textContent='缓存命中率 '+cacheRate(c)+(reported(c)?' · 命中 '+counter(c.cache_hit_tokens)+' · 未命中 '+counter(c.prompt_tokens-c.cache_hit_tokens):'');
   if(c.dedup?.enabled)stat.textContent+=' · 讨论去重 '+counter(c.dedup.blocks)+' 条 · 节省 '+savings(c.dedup);
-  document.getElementById('dmeta').append(stat);
+  meta.append(stat);
   document.querySelector('#preq pre').textContent=tf(c.req_body);
   document.querySelector('#punified pre').textContent=tf(c.req_unified||'(not captured)');
   document.querySelector('#presp pre').textContent=tf(c.resp_body);
@@ -476,11 +620,11 @@ async function loadDetail(id){
   openDrawer();
 }
 function switchTab(n){
-  document.querySelectorAll('.tab').forEach(t=>t.classList.remove('on'));
+  document.querySelectorAll('.tab').forEach(t=>t.classList.toggle('on',t.dataset.tab===n));
   document.querySelectorAll('.pane').forEach(p=>p.classList.remove('on'));
-  document.querySelector('.tab[onclick*="'+n+'"]').classList.add('on');
   var m={'request':'preq','unified':'punified','response':'presp','events':'pevents','messages':'pmsg'};
-  document.getElementById(m[n]||'preq').classList.add('on');
+  const pane=document.getElementById(m[n]||'preq');
+  if(pane)pane.classList.add('on');
 }
 function openDrawer(){document.getElementById('drawer').classList.add('open');document.getElementById('mask').classList.add('on')}
 function closeDrawer(){document.getElementById('drawer').classList.remove('open');document.getElementById('mask').classList.remove('on')}
@@ -532,38 +676,72 @@ function extractMessages(c){
   }catch(e){}
   return [];
 }
+function messagePreview(m){
+  var content=asText(m.content);
+  var preview=content.replace(/\n/g,' ').replace(/\s+/g,' ').trim();
+  if(preview.length>80) preview=preview.slice(0,80)+'…';
+  if(!preview){
+    var thinking=asText(m.thinking);
+    if(thinking) preview='[thinking '+(thinking.length>60?thinking.slice(0,60)+'…':thinking)+']';
+  }
+  if(!preview&&Array.isArray(m.toolCalls)&&m.toolCalls.length){
+    var tcs=m.toolCalls.map(function(t){return asText(t&&(t.Name||t.name))||'?';});
+    preview='[call: '+tcs.join(',')+']';
+  }
+  if(!preview&&m.toolCallID) preview='[tool result: '+asText(m.toolCallID)+']';
+  if(!preview) preview='(empty)';
+  return preview;
+}
+function messageBody(m){
+  var body=asText(m.content);
+  if(m.thinking) body+='\n\n[thinking]\n'+asText(m.thinking);
+  if(Array.isArray(m.toolCalls)&&m.toolCalls.length){
+    body+='\n\n[tool calls]\n';
+    for(const t of m.toolCalls){
+      const name=asText(t&&(t.Name||t.name))||'?';
+      const args=t&&(t.Arguments!==undefined?t.Arguments:t.arguments);
+      body+=name+'('+asText(args)+')\n';
+    }
+  }
+  if(m.toolCallID) body+='\n\n[tool_call_id]\n'+asText(m.toolCallID);
+  return body;
+}
+function roleClass(role){
+  const r=asText(role).toLowerCase();
+  return (r==='user'||r==='assistant'||r==='tool'||r==='system')?'msg-role '+r:'msg-role';
+}
 function renderMessages(c){
   var msgs=extractMessages(c);
   var cnt=document.getElementById('msgcnt');
   var list=document.getElementById('msglist');
-  if(!msgs.length){cnt.textContent='(no messages)';list.innerHTML='';return;}
+  list.replaceChildren();
+  if(!msgs.length){cnt.textContent='(no messages)';return;}
   cnt.textContent=msgs.length+' messages';
-  list.innerHTML=msgs.map(function(m){
-    var role=m.role||'?';
-    // Preview: first line of content, max 80 chars, collapse whitespace
-    var preview=(m.content||'').replace(/\n/g,' ').replace(/\s+/g,' ').trim();
-    if(preview.length>80) preview=preview.slice(0,80)+'…';
-    if(!preview&&m.thinking) preview='[thinking '+(m.thinking.length>60?m.thinking.slice(0,60)+'…':m.thinking)+']';
-    if(!preview&&m.toolCalls&&m.toolCalls.length){var tcs=m.toolCalls.map(function(t){return t.Name||'?';});preview='[call: '+tcs.join(',')+']'}
-    if(!preview&&m.toolCallID) preview='[tool result: '+m.toolCallID+']';
-    if(!preview) preview='(empty)';
-    // Format content for display: escape HTML entities, preserve real newlines
-    var body=(m.content||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
-    if(m.thinking) body+='\n\n[thinking]\n'+m.thinking.replace(/&/g,'&amp;').replace(/</g,'&lt;');
-    if(m.toolCalls&&m.toolCalls.length){body+='\n\n[tool calls]\n';m.toolCalls.forEach(function(t){body+=t.Name+'('+(t.Arguments||'')+')\n';})}
-    if(m.toolCallID) body+='\n\n[tool_call_id]\n'+m.toolCallID;
-    return '<div class="msg-item">'+
-      '<div class="msg-header" onclick="var b=this.nextElementSibling;var a=this.querySelector(\'.msg-arrow\');b.classList.toggle(\'open\');a.classList.toggle(\'open\')">'+
-        '<span class="msg-arrow">▶</span>'+
-        '<span class="msg-role '+role+'">#'+m.idx+' '+role+'</span>'+
-        '<span class="msg-preview">'+preview+'</span>'+
-      '</div>'+
-      '<div class="msg-body">'+body+'</div>'+
-    '</div>';
-  }).join('');
+  for(const m of msgs){
+    const item=el('div','msg-item');
+    const header=el('div','msg-header');
+    const arrow=el('span','msg-arrow','▶');
+    const role=asText(m.role||'?');
+    const roleSpan=el('span',roleClass(role),'#'+m.idx+' '+role);
+    const preview=el('span','msg-preview',messagePreview(m));
+    header.append(arrow,roleSpan,preview);
+    const body=el('div','msg-body',messageBody(m));
+    header.addEventListener('click',()=>{body.classList.toggle('open');arrow.classList.toggle('open')});
+    item.append(header,body);
+    list.append(item);
+  }
 }
-const AIPMC_TOKEN="__AIPMC_PROXY_TOKEN__";
-async function clearAll(){if(confirm('Clear?')){await fetch('/__proxy/capture/clear?token='+AIPMC_TOKEN,{method:'POST'});loadList()}}
+document.getElementById('btn-refresh').addEventListener('click',loadList);
+document.getElementById('btn-clear').addEventListener('click',clearAll);
+document.getElementById('btn-close').addEventListener('click',closeDrawer);
+document.getElementById('mask').addEventListener('click',closeDrawer);
+document.querySelectorAll('.tab').forEach(t=>t.addEventListener('click',()=>switchTab(t.dataset.tab)));
+async function clearAll(){
+  if(confirm('Clear?')){
+    await fetch('/__proxy/capture/clear',fetchOpts({method:'POST'}));
+    loadList();
+  }
+}
 loadList();
 </script>
 </body>

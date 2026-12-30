@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -47,6 +48,82 @@ func TestOpenProjectSQLReadOnlyHonorsMode(t *testing.T) {
 	}
 	if _, err := os.Stat(missing); !os.IsNotExist(err) {
 		t.Fatalf("read-only open created missing db: %v", err)
+	}
+}
+
+func TestOpenProjectSQLRelativePathWithSpaces(t *testing.T) {
+	base := t.TempDir()
+	relPath := filepath.Join("rel dir", "pmai db.sqlite")
+	absPath := filepath.Join(base, relPath)
+	if err := os.MkdirAll(filepath.Dir(absPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	createPlainDB(t, absPath)
+	t.Chdir(base)
+
+	// Read-only open must resolve the relative path to an absolute file: URI
+	// instead of file:///rel%20dir/... (which points at the filesystem root).
+	ro, err := OpenProjectSQL(relPath, "?mode=ro&_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatalf("read-only relative open: %v", err)
+	}
+	var v string
+	if err := ro.QueryRow(`SELECT v FROM kv WHERE k='a'`).Scan(&v); err != nil || v != "b" {
+		ro.Close()
+		t.Fatalf("read={%q,%v}, want {b,nil}", v, err)
+	}
+	if _, err := ro.Exec(`INSERT INTO kv (k, v) VALUES ('ro', 'no')`); err == nil {
+		ro.Close()
+		t.Fatal("write succeeded on relative read-only connection")
+	}
+	if err := ro.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Read-write open must also use an escaped absolute file: URI so spaces
+	// and URI metacharacters in the path are not parsed as query syntax.
+	rw, err := OpenProjectSQL(relPath, "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatalf("read-write relative open: %v", err)
+	}
+	if _, err := rw.Exec(`INSERT INTO kv (k, v) VALUES ('c', 'd')`); err != nil {
+		rw.Close()
+		t.Fatalf("write on relative read-write connection: %v", err)
+	}
+	if err := rw.QueryRow(`SELECT v FROM kv WHERE k='c'`).Scan(&v); err != nil || v != "d" {
+		rw.Close()
+		t.Fatalf("read after write={%q,%v}, want {d,nil}", v, err)
+	}
+	if err := rw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// ReadOnlySQLiteDSN resolves relative paths and escapes URI characters.
+	dsn := ReadOnlySQLiteDSN(relPath, "?_pragma=busy_timeout(5000)")
+	if !strings.HasPrefix(dsn, "file:///") || !strings.HasSuffix(dsn, "/rel%20dir/pmai%20db.sqlite?mode=ro&_pragma=busy_timeout(5000)") {
+		t.Fatalf("ReadOnlySQLiteDSN(relative) = %q, want absolute escaped file URI", dsn)
+	}
+	raw, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	var n int
+	if err := raw.QueryRow(`SELECT COUNT(*) FROM kv`).Scan(&n); err != nil {
+		t.Fatalf("raw read-only open via DSN: %v", err)
+	}
+	if n != 2 {
+		t.Fatalf("raw count = %d, want 2", n)
+	}
+}
+
+func TestSQLiteFileURIEscapesSpecialChars(t *testing.T) {
+	uri := sqliteFileURI("weird ?#% name.db")
+	if !strings.HasPrefix(uri, "file:///") {
+		t.Fatalf("URI is not absolute file URI: %q", uri)
+	}
+	if !strings.HasSuffix(uri, "/weird%20%3F%23%25%20name.db") {
+		t.Fatalf("URI escaping = %q, want spaces/?/#/%% percent-encoded", uri)
 	}
 }
 

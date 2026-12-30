@@ -26,6 +26,31 @@ type Entry struct {
 // TTL is how long an unrenewed session mapping stays valid.
 const TTL = 24 * time.Hour
 
+// mapLockTimeout bounds how long Record/Delete wait for a concurrent hook to
+// finish its read-modify-write. Hook processes run concurrently (multiple
+// agents/tools), so the non-blocking lock must not drop mappings on the first
+// ErrLockHeld; the lock is held only for a tiny JSON rewrite.
+const (
+	mapLockTimeout   = 2 * time.Second
+	mapLockRetryStep = 10 * time.Millisecond
+)
+
+// acquireMapLock retries the process lock with a short bounded wait so
+// concurrent hook processes do not silently lose session mappings.
+func acquireMapLock(lockPath string) (*pmdb.ProcessLock, error) {
+	deadline := time.Now().Add(mapLockTimeout)
+	for {
+		lock, err := pmdb.AcquireProcessLock(lockPath)
+		if err == nil {
+			return lock, nil
+		}
+		if !errors.Is(err, pmdb.ErrLockHeld) || !time.Now().Before(deadline) {
+			return nil, err
+		}
+		time.Sleep(mapLockRetryStep)
+	}
+}
+
 func mapPaths() (mapPath, lockPath string, err error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -104,7 +129,7 @@ func Record(sessionID, agent, projectRoot, cwd string) error {
 	if err != nil {
 		return err
 	}
-	lock, err := pmdb.AcquireProcessLock(lockPath)
+	lock, err := acquireMapLock(lockPath)
 	if err != nil {
 		return err
 	}
@@ -162,7 +187,7 @@ func Delete(sessionID string) error {
 	if err != nil {
 		return err
 	}
-	lock, err := pmdb.AcquireProcessLock(lockPath)
+	lock, err := acquireMapLock(lockPath)
 	if err != nil {
 		return err
 	}
@@ -186,5 +211,3 @@ func Delete(sessionID string) error {
 	}
 	return os.Rename(tmp, mapPath)
 }
-
-var _ = errors.New

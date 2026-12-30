@@ -18,8 +18,17 @@ const projectOptions = "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(15000)&_
 
 // sqliteFileURI builds a SQLite file: URI for a filesystem path so URI query
 // parameters such as mode=ro are honored by modernc (which ignores them for
-// plain path DSNs and opens READWRITE|CREATE).
+// plain path DSNs and opens READWRITE|CREATE). The path is made absolute
+// first because a file: URI with a relative path resolves against / rather
+// than the process cwd, and EscapedPath percent-encodes spaces, ?, #, % and
+// non-ASCII bytes.
 func sqliteFileURI(path string) string {
+	if path == ":memory:" || strings.HasPrefix(path, "file:") {
+		return path
+	}
+	if abs, err := filepath.Abs(path); err == nil {
+		path = abs
+	}
 	p := filepath.ToSlash(path)
 	if !strings.HasPrefix(p, "/") {
 		p = "/" + p
@@ -50,19 +59,30 @@ func optionsReadOnly(options string) bool {
 // created next to the database (so read-only directories still work; the
 // maintenance marker is still checked on every connect).
 func OpenProjectSQL(path, options string) (*sql.DB, error) {
+	isURI := strings.HasPrefix(path, "file:")
+	if path != ":memory:" && !isURI {
+		// Resolve relative paths once so maintenance checks, SQLite DSN and
+		// lazily-opened connections all refer to the same absolute file even
+		// if the process changes cwd later.
+		if abs, err := filepath.Abs(path); err == nil {
+			path = abs
+		}
+	}
 	if err := CheckNotInMaintenance(path); err != nil {
 		return nil, err
 	}
 	readOnly := optionsReadOnly(options)
 	dsn := path + options
-	if readOnly {
+	if path != ":memory:" && !isURI {
+		dsn = sqliteFileURI(path) + options
+	}
+	if readOnly && path != ":memory:" && !isURI {
 		if _, err := os.Stat(path); err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				return nil, fmt.Errorf("PMAI database not found: %s", path)
 			}
 			return nil, err
 		}
-		dsn = sqliteFileURI(path) + options
 	}
 	return sql.OpenDB(&projectConnector{path: path, dsn: dsn, readOnly: readOnly}), nil
 }

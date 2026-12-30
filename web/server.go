@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 )
 
@@ -67,6 +68,12 @@ func (s *Server) Listen() error {
 	proxyHandler := s.proxyHandler
 
 	wrapper := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Reject DNS-rebinding / non-local Host and Origin/Referer headers
+		// before routing to the API, proxy inspection endpoints or static UI.
+		if !s.requestAllowed(r) {
+			http.Error(w, "forbidden: host or origin not allowed", http.StatusForbidden)
+			return
+		}
 		if strings.HasPrefix(r.URL.Path, "/pmai/") || r.URL.Path == "/health" {
 			CORSFor(w, r)
 			if r.Method == http.MethodOptions {
@@ -138,6 +145,160 @@ func (s *Server) Listen() error {
 		os.Exit(1)
 	}
 	return nil
+}
+
+// ── Host / Origin validation (DNS rebinding + CSRF hardening) ─────────
+
+// LocalHostPolicy describes which Host / Origin / Referer values are
+// legitimate for a locally served web/API endpoint. A browser tricked by DNS
+// rebinding sends an attacker-controlled Host header (e.g. rebind.example)
+// even though the TCP connection reached loopback; validating against local
+// hostnames/IPs (and the configured bind host) blocks that class of attack.
+type LocalHostPolicy struct {
+	// BindHost is the configured listen address (default 127.0.0.1). An
+	// explicit wildcard bind (0.0.0.0 or ::) preserves intentional LAN
+	// exposure by accepting any syntactically valid host.
+	BindHost string
+	// BindPort, when > 0, requires a Host header that carries a port to use
+	// this port. Host headers without a port are still accepted (reverse
+	// proxies / default ports).
+	BindPort int
+	// ExtraHosts optionally allows additional hostnames (e.g. a configured
+	// reverse-proxy/admin-BFF host).
+	ExtraHosts []string
+}
+
+func normalizePolicyHost(h string) string {
+	h = strings.TrimSpace(h)
+	h = strings.TrimPrefix(h, "[")
+	h = strings.TrimSuffix(h, "]")
+	return strings.TrimSuffix(strings.ToLower(h), ".")
+}
+
+func isUnspecifiedBindHost(h string) bool {
+	ip := net.ParseIP(normalizePolicyHost(h))
+	return ip != nil && ip.IsUnspecified()
+}
+
+// parseHostHeader splits a Host header into hostname and optional port and
+// rejects malformed values (control chars, userinfo, paths, invalid ports).
+func parseHostHeader(raw string) (host, port string, ok bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || strings.ContainsAny(raw, " \t\r\n/\\@") {
+		return "", "", false
+	}
+	if h, p, err := net.SplitHostPort(raw); err == nil {
+		host, port = h, p
+	} else if strings.HasPrefix(raw, "[") && strings.HasSuffix(raw, "]") {
+		host = raw[1 : len(raw)-1]
+	} else if ip := net.ParseIP(raw); ip != nil {
+		host = raw
+	} else if !strings.Contains(raw, ":") {
+		host = raw
+	} else {
+		return "", "", false
+	}
+	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	if host == "" {
+		return "", "", false
+	}
+	if port != "" {
+		n, err := strconv.Atoi(port)
+		if err != nil || n < 1 || n > 65535 {
+			return "", "", false
+		}
+	}
+	return host, port, true
+}
+
+func hostMatchesBind(hostname, bind string) bool {
+	hostname = normalizePolicyHost(hostname)
+	bind = normalizePolicyHost(bind)
+	if hostname == "" || bind == "" {
+		return false
+	}
+	if hip, bip := net.ParseIP(hostname), net.ParseIP(bind); hip != nil && bip != nil {
+		return hip.Equal(bip)
+	}
+	return strings.EqualFold(hostname, bind)
+}
+
+func (p LocalHostPolicy) hostnameAllowed(hostname string) bool {
+	if hostname == "" {
+		return false
+	}
+	if strings.EqualFold(hostname, "localhost") || hostname == "localhost." {
+		return true
+	}
+	if ip := net.ParseIP(hostname); ip != nil && ip.IsLoopback() {
+		return true
+	}
+	bind := p.BindHost
+	if strings.TrimSpace(bind) == "" {
+		bind = "127.0.0.1"
+	}
+	if isUnspecifiedBindHost(bind) {
+		// Explicit bind-all (0.0.0.0 / ::) intentionally exposes the server;
+		// preserve access by LAN hostname/IP instead of breaking it.
+		return true
+	}
+	if hostMatchesBind(hostname, bind) {
+		return true
+	}
+	for _, extra := range p.ExtraHosts {
+		if hostMatchesBind(hostname, extra) {
+			return true
+		}
+	}
+	return false
+}
+
+// AllowsHostHeader validates a Host/authority header against the policy.
+// When enforcePort is true (actual listen boundary), a port in the header
+// must match BindPort.
+func (p LocalHostPolicy) AllowsHostHeader(rawHost string, enforcePort bool) bool {
+	host, port, ok := parseHostHeader(rawHost)
+	if !ok {
+		return false
+	}
+	if enforcePort && p.BindPort > 0 && port != "" && port != strconv.Itoa(p.BindPort) {
+		return false
+	}
+	return p.hostnameAllowed(host)
+}
+
+// AllowsURL validates an Origin/Referer URL against the allowed local hosts.
+// The port is not required to match: local dev origins (vite etc.) and links
+// from the web UI live on other loopback ports.
+func (p LocalHostPolicy) AllowsURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" || u.User != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return false
+	}
+	return p.AllowsHostHeader(u.Host, false)
+}
+
+// AllowsRequest validates the Host header plus Origin/Referer when present.
+func (p LocalHostPolicy) AllowsRequest(r *http.Request) bool {
+	if r == nil || !p.AllowsHostHeader(r.Host, p.BindPort > 0) {
+		return false
+	}
+	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+		if !p.AllowsURL(origin) {
+			return false
+		}
+	}
+	if ref := strings.TrimSpace(r.Header.Get("Referer")); ref != "" {
+		if !p.AllowsURL(ref) {
+			return false
+		}
+	}
+	return true
+}
+
+// requestAllowed applies the server's actual bind host/port policy.
+func (s *Server) requestAllowed(r *http.Request) bool {
+	return LocalHostPolicy{BindHost: s.host, BindPort: s.port}.AllowsRequest(r)
 }
 
 // ── HTTP helpers ──────────────────────────────────────────────────────

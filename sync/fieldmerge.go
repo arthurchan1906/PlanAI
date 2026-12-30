@@ -85,6 +85,14 @@ func field3MergeTable(table string, base, local, remote map[string]any, cols []s
 // links/review state can arrive in a different change); a merged status=done
 // still comes from one side's explicit edit.
 func validateMergedRow(table string, merged map[string]any) []string {
+	return validateMergedRowWithBase(table, merged, nil)
+}
+
+// validateMergedRowWithBase is validateMergedRow with the common-ancestor row
+// available. A task whose priority already had a legacy non-P0/P1/P2 value in
+// the base row may keep that value unchanged (so unrelated conflicts remain
+// resolvable); introducing a new invalid priority is still rejected.
+func validateMergedRowWithBase(table string, merged, base map[string]any) []string {
 	var bad []string
 	if table == "commits" {
 		if strings.TrimSpace(asString(merged["id"])) == "" {
@@ -110,10 +118,19 @@ func validateMergedRow(table string, merged map[string]any) []string {
 	if strings.TrimSpace(asString(merged["title"])) == "" {
 		bad = append(bad, "title")
 	}
-	switch asString(merged["priority"]) {
+	pri := asString(merged["priority"])
+	switch pri {
 	case "P0", "P1", "P2":
 	default:
-		bad = append(bad, "priority")
+		legacyUnchanged := false
+		if base != nil {
+			if bv, ok := base["priority"]; ok && asString(bv) == pri {
+				legacyUnchanged = true
+			}
+		}
+		if !legacyUnchanged {
+			bad = append(bad, "priority")
+		}
 	}
 	if strings.TrimSpace(asString(merged["status"])) == "" {
 		bad = append(bad, "status")

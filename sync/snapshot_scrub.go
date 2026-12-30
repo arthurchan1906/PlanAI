@@ -102,11 +102,21 @@ func scrubSnapshotDB(d *sql.DB) error {
 				return fmt.Errorf("clear %s: %w", o.name, err)
 			}
 		case o.name == "fts5_index":
-			if _, err := d.Exec("DELETE FROM fts5_index"); err != nil {
-				return fmt.Errorf("clear fts5_index: %w", err)
+			if o.kind != "table" {
+				return fmt.Errorf("fts5_index is not a virtual table")
+			}
+			// Drop and recreate instead of DELETE: FTS5 DELETE only writes
+			// tombstones into the shadow tables, leaving old index content in the
+			// uploaded file. Dropping the virtual table removes all shadow tables;
+			// recreating gives a clean canonical empty index.
+			if _, err := d.Exec("DROP TABLE fts5_index"); err != nil {
+				return fmt.Errorf("drop fts5_index: %w", err)
+			}
+			if _, err := d.Exec(`CREATE VIRTUAL TABLE fts5_index USING fts5(content, entity_type UNINDEXED, entity_id UNINDEXED, title, tokenize='unicode61')`); err != nil {
+				return fmt.Errorf("recreate fts5_index: %w", err)
 			}
 		case strings.HasPrefix(o.name, "fts5_index_"):
-			// FTS shadow tables are emptied by DELETE FROM fts5_index above.
+			// Dropped/recreated together with the virtual table above.
 			continue
 		case snapshotEmptyTables[o.name]:
 			if o.kind == "view" {

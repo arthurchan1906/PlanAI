@@ -41,7 +41,7 @@ th{background:#f6f8fa;font-size:12px;color:#607083;font-weight:500}th:first-chil
 <main>
 <article id="login"><h1>代理 Token 用量</h1><p>输入本机代理管理令牌，查看此设备上的模型用量。</p>
 <form><input type="password" id="key" required autocomplete="off" aria-label="代理管理令牌" placeholder="Proxy Token"><button class="primary">查看用量</button></form>
-<small>默认令牌文件为 <code>~/.aipmc/proxy.token</code>。若设置了 <code>AIPMC_PROXY_TOKEN</code>，请使用该值。令牌仅用于当前页面，不会保存到浏览器存储。</small></article>
+<small>默认令牌文件为 <code>~/.aipmc/proxy.token</code>（首次使用时自动生成，权限 0600）。模型供应商凭据的 profile 通过 <code>aipmc proxy --profile &lt;name&gt;</code> 或 <code>AIPMC_CREDENTIALS_PROFILE</code> 选择，本页管理令牌始终来自上述文件。令牌仅用于当前页面，不会保存到浏览器存储。</small></article>
 <p id="msg" role="alert"></p>
 <section id="dashboard" hidden>
 <div class="row"><div><h1>Token 用量</h1><p id="asof"></p></div>

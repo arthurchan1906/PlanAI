@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"sort"
 	"strings"
 )
@@ -191,6 +192,15 @@ func ResolveConflict(db *sql.DB, conflictID, resolution string) error {
 		if remoteVersion <= 0 {
 			return fmt.Errorf("conflict %s has no remote version; cannot apply remote", c.ID)
 		}
+		// Local writes made after the conflict paused the key appended newer
+		// outbox rows. accept_remote would overwrite the working row with the
+		// remote snapshot and delete every pending op, silently losing those
+		// edits; require an explicit resolution that accounts for them first.
+		if newer, nerr := countNewerPendingOutbox(tx, c); nerr != nil {
+			return nerr
+		} else if newer > 0 {
+			return fmt.Errorf("conflict %s has %d newer pending local edit(s); resolve with keep_local or field_select instead (accept_remote would discard them)", c.ID, newer)
+		}
 		// Suppress capture while applying the remote value (all other apply
 		// paths do this too): without remote=1, applying commit_tasks triggers
 		// recomputeCommitTaskMirror's UPDATE commits, which would leak a
@@ -329,6 +339,23 @@ func ResolveConflictSelect(db *sql.DB, conflictID string, choices map[string]str
 	if err != nil {
 		return err
 	}
+	// Local edits made while the conflict paused this key sit in newer outbox
+	// rows. Fold their changed columns into the selected merge instead of
+	// deleting those rows and losing the edits.
+	survivorOpID := c.OpID
+	var newerMap map[string]any
+	if newest, nerr := newestNewerPendingOutbox(tx, c); nerr != nil {
+		return nerr
+	} else if newest != nil {
+		if newest.op == "delete" || newest.payload == nil {
+			return fmt.Errorf("conflict %s has a newer pending delete for this key; use keep_local or accept_remote instead", c.ID)
+		}
+		newerMap, err = parseJSONObject(*newest.payload)
+		if err != nil {
+			return err
+		}
+		survivorOpID = newest.opID
+	}
 	mergedJSON, conflicts, err := field3MergeTable(c.Table, baseMap, localMap, remoteMap, cols)
 	if err != nil {
 		return err
@@ -371,10 +398,20 @@ func ResolveConflictSelect(db *sql.DB, conflictID string, choices map[string]str
 			mergedMap[f] = localMap[f]
 		}
 	}
+	if newerMap != nil {
+		// A column edited after the conflict snapshot wins over both the old
+		// local snapshot and the remote value; other columns keep the merge.
+		for _, col := range cols {
+			if !reflect.DeepEqual(newerMap[col], localMap[col]) {
+				mergedMap[col] = newerMap[col]
+			}
+		}
+	}
 	// Same lightweight business-constraint check as auto-merge: an explicit
-	// field_select must not land an invalid task row (empty title, priority
-	// outside P0/P1/P2, empty status).
-	if bad := validateMergedRow(spec.name, mergedMap); len(bad) > 0 {
+	// field_select must not land an invalid task row (empty title, violating
+	// priority, empty status). Legacy priorities unchanged from the base row
+	// remain resolvable.
+	if bad := validateMergedRowWithBase(spec.name, mergedMap, baseMap); len(bad) > 0 {
 		return fmt.Errorf("field_select result violates task constraints on %v; choose valid local/remote values", bad)
 	}
 	b, err := json.Marshal(mergedMap)
@@ -398,10 +435,10 @@ func ResolveConflictSelect(db *sql.DB, conflictID string, choices map[string]str
 		c.Table, c.Key, remoteVersion, *c.RemoteJSON); err != nil {
 		return err
 	}
-	if _, err := tx.Exec("UPDATE _aipmc_sync_outbox SET base_version=?, payload_json=? WHERE op_id=?", remoteVersion, merged, c.OpID); err != nil {
+	if _, err := tx.Exec("UPDATE _aipmc_sync_outbox SET base_version=?, payload_json=? WHERE op_id=?", remoteVersion, merged, survivorOpID); err != nil {
 		return err
 	}
-	if _, err := tx.Exec("DELETE FROM _aipmc_sync_outbox WHERE table_name=? AND record_key=? AND op_id<>?", c.Table, c.Key, c.OpID); err != nil {
+	if _, err := tx.Exec("DELETE FROM _aipmc_sync_outbox WHERE table_name=? AND record_key=? AND op_id<>?", c.Table, c.Key, survivorOpID); err != nil {
 		return err
 	}
 	if _, err := tx.Exec("DELETE FROM _aipmc_sync_shadow WHERE table_name=? AND record_key=?", c.Table, c.Key); err != nil {
@@ -414,4 +451,73 @@ func ResolveConflictSelect(db *sql.DB, conflictID string, choices map[string]str
 		return err
 	}
 	return tx.Commit()
+}
+
+type pendingOutboxEdit struct {
+	opID    string
+	op      string
+	payload *string
+}
+
+// outboxRowsAfterConflict returns pending outbox rows for the conflict's key
+// inserted after the conflict op. The push path collapses a conflicting key to
+// a single outbox row, so the only rows beyond it are local edits that landed
+// while the key was paused.
+func outboxRowsAfterConflict(tx *sql.Tx, c Conflict) ([]pendingOutboxEdit, error) {
+	if c.Table == "" || c.Key == "" {
+		return nil, nil
+	}
+	rows, err := tx.Query(`SELECT op_id, op, payload_json FROM _aipmc_sync_outbox
+ WHERE table_name=? AND record_key=? ORDER BY rowid`, c.Table, c.Key)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var all []pendingOutboxEdit
+	targetIdx := -1
+	for rows.Next() {
+		var e pendingOutboxEdit
+		var p sql.NullString
+		if err := rows.Scan(&e.opID, &e.op, &p); err != nil {
+			return nil, err
+		}
+		if p.Valid {
+			v := p.String
+			e.payload = &v
+		}
+		if e.opID == c.OpID {
+			targetIdx = len(all)
+		}
+		all = append(all, e)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if targetIdx >= 0 {
+		return all[targetIdx+1:], nil
+	}
+	if c.OpID == "" {
+		return all, nil
+	}
+	return all, nil
+}
+
+func countNewerPendingOutbox(tx *sql.Tx, c Conflict) (int, error) {
+	rows, err := outboxRowsAfterConflict(tx, c)
+	if err != nil {
+		return 0, err
+	}
+	return len(rows), nil
+}
+
+func newestNewerPendingOutbox(tx *sql.Tx, c Conflict) (*pendingOutboxEdit, error) {
+	rows, err := outboxRowsAfterConflict(tx, c)
+	if err != nil {
+		return nil, err
+	}
+	if len(rows) == 0 {
+		return nil, nil
+	}
+	e := rows[len(rows)-1]
+	return &e, nil
 }

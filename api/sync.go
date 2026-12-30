@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -166,13 +167,15 @@ func (s *Server) syncAPIStatus(w http.ResponseWriter, r *http.Request) {
 		"project_root": root,
 		"db_path":      dbPath,
 		"config": map[string]any{
-			"server_url":     st.Config.ServerURL,
-			"project_id":     st.Config.ProjectID,
-			"device_id":      st.Config.DeviceID,
-			"baseline_seq":   st.Config.BaselineSeq,
-			"baseline_epoch": st.Config.BaselineEpoch,
-			"enabled":        st.Config.Enabled,
-			"token_set":      syncpkg.ResolveToken(st.Config) != "",
+			"server_url":          st.Config.ServerURL,
+			"project_id":          st.Config.ProjectID,
+			"device_id":           st.Config.DeviceID,
+			"server_id":           st.Config.ServerID,
+			"instance_generation": st.Config.InstanceGeneration,
+			"baseline_seq":        st.Config.BaselineSeq,
+			"baseline_epoch":      st.Config.BaselineEpoch,
+			"enabled":             st.Config.Enabled,
+			"token_set":           syncpkg.ResolveToken(st.Config) != "",
 		},
 		"local":           st.State,
 		"remote_check":    st.RemoteCheck,
@@ -621,6 +624,15 @@ func (s *Server) syncAPIRebaseline(w http.ResponseWriter, r *http.Request, body 
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+token)
+	// Mirror the CLI sync client: every device request carries the pinned
+	// server identity so a URL now serving a different instance/history cannot
+	// be silently rebaselined (server returns 409 instance_mismatch).
+	if cfg.ServerID != "" {
+		req.Header.Set("X-Aipmc-Expected-Server-Id", cfg.ServerID)
+	}
+	if cfg.InstanceGeneration > 0 {
+		req.Header.Set("X-Aipmc-Expected-Instance-Generation", strconv.FormatInt(cfg.InstanceGeneration, 10))
+	}
 	resp, err := (&http.Client{Timeout: 120 * time.Second}).Do(req)
 	if err != nil {
 		web.SendError(w, 502, err.Error())
@@ -629,6 +641,17 @@ func (s *Server) syncAPIRebaseline(w http.ResponseWriter, r *http.Request, body 
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode != http.StatusOK {
+		var apiErr struct {
+			Error              string `json:"error"`
+			ServerID           string `json:"server_id"`
+			InstanceGeneration int64  `json:"instance_generation"`
+		}
+		if json.Unmarshal(raw, &apiErr) == nil && apiErr.Error == "instance_mismatch" {
+			msg := fmt.Sprintf("server instance changed: this device is bound to server_id=%s instance_generation=%d, but the server reports server_id=%s instance_generation=%d; verify you are talking to the same server or run `aipmc sync bind` to re-pin",
+				cfg.ServerID, cfg.InstanceGeneration, apiErr.ServerID, apiErr.InstanceGeneration)
+			web.SendError(w, http.StatusConflict, msg)
+			return
+		}
 		web.SendError(w, resp.StatusCode, strings.TrimSpace(string(raw)))
 		return
 	}

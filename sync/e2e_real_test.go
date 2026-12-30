@@ -71,7 +71,8 @@ func TestRealServerThreeDeviceE2E(t *testing.T) {
 		t.Fatal(err)
 	}
 	execT(t, dbA, `INSERT INTO discussion_log (id, session_id, role, source, content, created_at) VALUES ('d0','s0','user','claude-code','baseline','2026-12-28T00:00:00Z')`)
-	execT(t, dbA, `INSERT INTO links (id, source_type, source_id, relation, target_type, target_id, note, created_at) VALUES ('link-0','task','t0','rel','idea','i0','n0','2026-12-28T00:00:00Z')`)
+	link0ID := pmdb.CanonicalLinkID(`["task","t0","rel","idea","i0"]`)
+	execT(t, dbA, `INSERT INTO links (id, source_type, source_id, relation, target_type, target_id, note, created_at) VALUES (?, 'task','t0','rel','idea','i0','n0','2026-12-28T00:00:00Z')`, link0ID)
 	enableRes, err := EnableSync(ctx, EnableOptions{
 		DB: dbA, DBPath: dbPathA, ProjectRoot: rootA,
 		ServerURL: baseURL, Token: token,
@@ -179,7 +180,8 @@ func TestRealServerThreeDeviceE2E(t *testing.T) {
 	defer dbA.Close()
 	execT(t, dbA, `INSERT INTO discussion_log (id, session_id, role, source, content, created_at) VALUES ('d1','s1','user','claude-code','from A','2026-12-28T01:00:00Z')`)
 	execT(t, dbA, `UPDATE links SET note='n0-a' WHERE source_id='t0'`)
-	execT(t, dbA, `INSERT INTO links (id, source_type, source_id, relation, target_type, target_id, note, created_at) VALUES ('link-1','task','t1','rel','idea','i1','n1','2026-12-28T01:00:00Z')`)
+	link1ID := pmdb.CanonicalLinkID(`["task","t1","rel","idea","i1"]`)
+	execT(t, dbA, `INSERT INTO links (id, source_type, source_id, relation, target_type, target_id, note, created_at) VALUES (?, 'task','t1','rel','idea','i1','n1','2026-12-28T01:00:00Z')`, link1ID)
 	stA, err := SyncOnce(ctx, workerOpts(dbA))
 	if err != nil || stA.Pushed != 3 || stA.Accepted != 3 {
 		t.Fatalf("A write push: %+v %v", stA, err)
@@ -505,7 +507,8 @@ func TestRealLargeDBSyncDrill(t *testing.T) {
 
 	// A writes one row + one link; B pulls.
 	execT(t, dbA, `INSERT INTO discussion_log (id, session_id, role, source, content, created_at) VALUES ('drill-a','s-drill','user','codex-cli','from large A','2026-12-28T05:00:00Z')`)
-	execT(t, dbA, `INSERT INTO links (id, source_type, source_id, relation, target_type, target_id, note, created_at) VALUES ('link-drill-a','task','drill-t1','relates_to','idea','drill-i1','drill-note','2026-12-28T05:00:00Z')`)
+	linkDrillID := pmdb.CanonicalLinkID(`["task","drill-t1","relates_to","idea","drill-i1"]`)
+	execT(t, dbA, `INSERT INTO links (id, source_type, source_id, relation, target_type, target_id, note, created_at) VALUES (?, 'task','drill-t1','relates_to','idea','drill-i1','drill-note','2026-12-28T05:00:00Z')`, linkDrillID)
 	start = time.Now()
 	stA, err := SyncOnce(ctx, workerOpts(dbA))
 	if err != nil || stA.Accepted != 2 {

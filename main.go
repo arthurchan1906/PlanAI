@@ -877,9 +877,15 @@ func serveCommand() int {
 		}()
 	}
 
-	// Auto-unlock credentials if env vars present (for scripting / automation)
-	if profile := os.Getenv("AIPMC_CREDENTIALS_PROFILE"); profile != "" {
-		if pass := os.Getenv("AIPMC_MASTER_PASSWORD"); pass != "" {
+	// Auto-unlock credentials when a non-interactive password source is present
+	// (scripting / automation, or a gateway-spawned worker that inherited the
+	// master password over AIPMC_MASTER_PASSWORD_FD).
+	if credentialPasswordSourceAvailable() {
+		profile := os.Getenv("AIPMC_CREDENTIALS_PROFILE")
+		if profile == "" {
+			profile = "default"
+		}
+		if !pmdb.IsUnlocked() && pmdb.CredentialsExistForProfile(profile) {
 			loadCredentialsOnStartup(profile)
 		}
 	}
@@ -905,23 +911,26 @@ func serveCommand() int {
 
 	// If sync is enabled, unlock the encrypted credential store once at serve
 	// startup so the sync worker and web API can resolve the stored token.
-	// Prompts for the master password (or reads AIPMC_MASTER_PASSWORD).
-	// Gateway-spawned workers have no terminal prompt and rely on the env var
-	// instead.
-	if !opts.worker {
-		if cfg, cerr := syncpkg.LoadConfig(projectPath); cerr == nil && cfg.Enabled && cfg.ServerURL != "" && cfg.ProjectID != "" {
-			if !pmdb.IsUnlocked() {
-				profile := os.Getenv("AIPMC_CREDENTIALS_PROFILE")
-				if profile == "" {
-					profile = "default"
-				}
-				if pmdb.CredentialsExistForProfile(profile) && !pmdb.IsUnlocked() {
+	// Prompts for the master password (or reads AIPMC_MASTER_PASSWORD_FD /
+	// AIPMC_MASTER_PASSWORD). Gateway-spawned workers must never prompt (their
+	// stdin is the parent-lifetime pipe); if the gateway did not pass a
+	// password source they stay locked and log an explicit notice.
+	if cfg, cerr := syncpkg.LoadConfig(projectPath); cerr == nil && cfg.Enabled && cfg.ServerURL != "" && cfg.ProjectID != "" {
+		if !pmdb.IsUnlocked() {
+			profile := os.Getenv("AIPMC_CREDENTIALS_PROFILE")
+			if profile == "" {
+				profile = "default"
+			}
+			if pmdb.CredentialsExistForProfile(profile) && !pmdb.IsUnlocked() {
+				if opts.worker && !credentialPasswordSourceAvailable() {
+					u.LogShared("SYNC", "worker credentials locked: gateway did not pass a master password; sync/proxy may fail until unlocked")
+				} else {
 					loadCredentialsOnStartup(profile)
 				}
 			}
-			if syncpkg.AdoptLegacyPlaintextToken(projectPath) {
-				u.LogShared("SYNC", "migrated legacy plaintext token from sync.json into encrypted credential store")
-			}
+		}
+		if syncpkg.AdoptLegacyPlaintextToken(projectPath) {
+			u.LogShared("SYNC", "migrated legacy plaintext token from sync.json into encrypted credential store")
 		}
 	}
 
@@ -1498,10 +1507,13 @@ func runAgent(name string) {
 	}
 
 	var cmd *exec.Cmd
+	// Agents talk to the local proxy, which owns upstream credentials; never
+	// leak master passwords / provider keys / sync tokens from our env to them.
+	baseEnv := u.StripSensitiveEnv(os.Environ())
 	switch strings.ToLower(name) {
 	case "claude", "claude-code", "cc":
 		cmd = exec.Command("claude")
-		env := append(os.Environ(),
+		env := append(baseEnv,
 			"ANTHROPIC_BASE_URL="+proxyURL,
 			"ANTHROPIC_AUTH_TOKEN=local",
 		)
@@ -1529,12 +1541,13 @@ func runAgent(name string) {
 		cmd.Env = env
 	case "gemini", "gemini-cli", "gc":
 		cmd = exec.Command("gemini")
-		cmd.Env = append(os.Environ(),
+		cmd.Env = append(baseEnv,
 			"GOOGLE_GEMINI_BASE_URL="+proxyURL,
 			"GEMINI_API_KEY=local",
 		)
 	case "codex", "openai-codex":
 		cmd = exec.Command("codex", "-p", "proxy")
+		cmd.Env = baseEnv
 	default:
 		fmt.Fprintf(os.Stderr, "unknown agent: %s\n", name)
 		fmt.Fprintln(os.Stderr, "available: claude, gemini, codex")
@@ -1571,6 +1584,13 @@ func readPasswordFromFD(fdStr string) (string, error) {
 	defer f.Close()
 	_ = os.Unsetenv("AIPMC_MASTER_PASSWORD_FD")
 	return readPasswordFrom(f)
+}
+
+// credentialPasswordSourceAvailable reports whether a non-interactive master
+// password source (inherited pipe fd or legacy env var) is present.
+func credentialPasswordSourceAvailable() bool {
+	return strings.TrimSpace(os.Getenv("AIPMC_MASTER_PASSWORD_FD")) != "" ||
+		os.Getenv("AIPMC_MASTER_PASSWORD") != ""
 }
 
 func loadCredentialsOnStartup(profile string) {

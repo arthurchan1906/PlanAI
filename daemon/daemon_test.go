@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -106,6 +108,67 @@ func setupDaemonProject(t *testing.T, home, serverURL string) string {
 		t.Fatal(err)
 	}
 	return root
+}
+
+func TestDaemonOnceStaticTokenSkipsReportWithNotice(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	setDaemonTestToken(t, "static-admin-token")
+	var reportHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/device/v1/identity" {
+			json.NewEncoder(w).Encode(map[string]any{
+				"protocol_version": 1, "server_id": "srv_test", "instance_generation": 7,
+			})
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer static-admin-token" {
+			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+			return
+		}
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/sync/report"):
+			reportHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusForbidden)
+			w.Write([]byte(`{"error":"device credential required"}`))
+		case strings.HasSuffix(r.URL.Path, "/sync/push"):
+			io.Copy(io.Discard, r.Body)
+			json.NewEncoder(w).Encode(map[string]any{
+				"results": []any{}, "head_seq": 1, "baseline_seq": 1, "baseline_epoch": 1,
+			})
+		case strings.HasSuffix(r.URL.Path, "/sync/pull"):
+			json.NewEncoder(w).Encode(map[string]any{
+				"changes": []any{}, "next_seq": 1, "has_more": false,
+				"head_seq": 1, "baseline_seq": 1, "baseline_epoch": 1,
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	setupDaemonProject(t, home, srv.URL)
+
+	var logMu sync.Mutex
+	var logs []string
+	logf := func(format string, args ...any) {
+		logMu.Lock()
+		logs = append(logs, fmt.Sprintf(format, args...))
+		logMu.Unlock()
+	}
+	if err := Run(context.Background(), Options{Once: true, Version: "test", Logf: logf}); err != nil {
+		t.Fatalf("Run once with static token should not fail on advisory report: %v", err)
+	}
+	if reportHits.Load() == 0 {
+		t.Fatal("expected a report attempt")
+	}
+	logMu.Lock()
+	joined := strings.Join(logs, "\n")
+	logMu.Unlock()
+	if !strings.Contains(joined, "report skipped") || !strings.Contains(joined, "device credential") {
+		t.Fatalf("missing explicit static-token report notice in logs:\n%s", joined)
+	}
 }
 
 func TestDaemonOnceSyncsAndReports(t *testing.T) {

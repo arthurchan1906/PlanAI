@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -101,8 +102,16 @@ func resolveBackupCommon(serverURL, token, projectID, dbPath string) (backupComm
 		c.projectID = cfg.ProjectID
 	}
 	c.token = strings.TrimSpace(token)
+	var unlockErr error
 	if c.token == "" {
-		c.token = strings.TrimSpace(syncpkg.ResolveBackupToken(cfg))
+		profile := strings.TrimSpace(os.Getenv("AIPMC_CREDENTIALS_PROFILE"))
+		if profile == "" {
+			profile = "default"
+		}
+		unlockErr = unlockCredentialsInteractive(profile)
+		if unlockErr == nil {
+			c.token = strings.TrimSpace(syncpkg.ResolveBackupToken(cfg))
+		}
 	}
 	if err := syncpkg.ValidateServerURL(c.serverURL); err != nil {
 		return c, fmt.Errorf("--server is required (or configure .pmai/sync.json): %w", err)
@@ -111,6 +120,16 @@ func resolveBackupCommon(serverURL, token, projectID, dbPath string) (backupComm
 		return c, errors.New("--project-id is required (or run sync enable/bind first)")
 	}
 	if c.token == "" {
+		if unlockErr != nil {
+			return c, unlockErr
+		}
+		profile := strings.TrimSpace(os.Getenv("AIPMC_CREDENTIALS_PROFILE"))
+		if profile == "" {
+			profile = "default"
+		}
+		if pmdb.CredentialsExistForProfile(profile) && pmdb.GetCredentialStore() == nil {
+			return c, fmt.Errorf("credential store profile %q is locked: set AIPMC_MASTER_PASSWORD or run in an interactive terminal (or pass --token)", profile)
+		}
 		return c, errors.New("--token is required (or store a backup.manage device token with `aipmc key set aipmc-backup <token>`)")
 	}
 	return c, nil
@@ -333,6 +352,11 @@ func backupRestoreCommand(args []string) int {
 		}
 		dest = filepath.Join(dest, "pmai.db")
 	}
+	guards, err := acquireRestoreGuards(dest)
+	if err != nil {
+		return backupFail("%v", err)
+	}
+	defer guards.Release()
 	archived, err := installRestoredBackup(decPath, dest, *force)
 	if err != nil {
 		return backupFail("%v", err)
@@ -379,6 +403,129 @@ func backupDeleteCommand(args []string) int {
 	}
 	fmt.Printf("deleted backup %s\n", strings.TrimSpace(*backupID))
 	return 0
+}
+
+// restoreGuards holds the sync-owner locks and maintenance lock acquired while
+// replacing an existing live database. Release order is maintenance first (so
+// the marker disappears while process locks still exclude new workers), then
+// the process locks.
+type restoreGuards struct {
+	maint *pmdb.MaintenanceLock
+	locks []*pmdb.ProcessLock
+}
+
+func (g *restoreGuards) Release() {
+	if g == nil {
+		return
+	}
+	if g.maint != nil {
+		_ = g.maint.Release()
+		g.maint = nil
+	}
+	for i := len(g.locks) - 1; i >= 0; i-- {
+		g.locks[i].Release()
+	}
+	g.locks = nil
+}
+
+// restoreProjectRoot returns the project root only when dest follows a known
+// AIPMC layout and that root actually has a .pmai directory. Arbitrary --to
+// paths (e.g. /tmp/restore.db) must never create lock files under unrelated
+// directories.
+func restoreProjectRoot(dest string) string {
+	abs, err := filepath.Abs(dest)
+	if err != nil {
+		return ""
+	}
+	dir := filepath.Dir(abs)
+	if filepath.Base(dir) != "data" {
+		return ""
+	}
+	parent := filepath.Dir(dir)
+	if filepath.Base(parent) == ".pmai" {
+		root := filepath.Dir(parent)
+		if st, err := os.Stat(filepath.Join(root, ".pmai")); err == nil && st.IsDir() {
+			return root
+		}
+		return ""
+	}
+	// Env-mode layout: <root>/data/pmai.db with <root>/.pmai present.
+	if st, err := os.Stat(filepath.Join(parent, ".pmai")); err == nil && st.IsDir() {
+		return parent
+	}
+	return ""
+}
+
+// ensureRestoreTargetIdle refuses to replace a database another process has
+// open or has left a live WAL for. Mirrors sync Bind's ensureDBIdleForReplace.
+func ensureRestoreTargetIdle(dest string) error {
+	if fi, err := os.Stat(dest + "-wal"); err == nil && fi.Size() > 0 {
+		return fmt.Errorf("destination WAL is not empty (%d bytes) — another process may be using %s; stop AIPMC before restoring", fi.Size(), dest)
+	}
+	d, err := sql.Open("sqlite", dest+"?_pragma=busy_timeout(0)")
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	ctx := context.Background()
+	conn, err := d.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, "PRAGMA locking_mode=EXCLUSIVE"); err != nil {
+		return fmt.Errorf("destination database probe: %w", err)
+	}
+	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		return fmt.Errorf("destination database is in use (stop AIPMC before restoring): %w", err)
+	}
+	if _, err := conn.ExecContext(ctx, "ROLLBACK"); err != nil {
+		return err
+	}
+	return nil
+}
+
+// acquireRestoreGuards acquires the maintenance lock (all destinations) plus
+// the sync-owner daemon/enable locks (known AIPMC layouts). Existing target
+// databases are additionally probed for active connections/WAL before the
+// caller archives and replaces them.
+func acquireRestoreGuards(dest string) (*restoreGuards, error) {
+	fi, err := os.Stat(dest)
+	if errors.Is(err, os.ErrNotExist) {
+		return &restoreGuards{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if fi.IsDir() {
+		return nil, fmt.Errorf("destination %s is a directory", dest)
+	}
+	g := &restoreGuards{}
+	cleanup := func(err error) (*restoreGuards, error) {
+		g.Release()
+		return nil, err
+	}
+	if root := restoreProjectRoot(dest); root != "" {
+		for _, name := range []string{"daemon.lock", "enable.lock"} {
+			l, lerr := pmdb.AcquireProcessLock(filepath.Join(root, ".pmai", "sync", name))
+			if lerr != nil {
+				if errors.Is(lerr, pmdb.ErrLockHeld) {
+					return cleanup(fmt.Errorf("project sync worker/daemon is running for %s (held %s); stop AIPMC before restoring over %s", root, name, dest))
+				}
+				return cleanup(fmt.Errorf("acquire %s: %w", name, lerr))
+			}
+			g.locks = append(g.locks, l)
+		}
+	}
+	m, merr := pmdb.BeginMaintenance(dest, "backup restore")
+	if merr != nil {
+		return cleanup(merr)
+	}
+	g.maint = m
+	if ierr := ensureRestoreTargetIdle(dest); ierr != nil {
+		return cleanup(ierr)
+	}
+	return g, nil
 }
 
 // installRestoredBackup places a verified decrypted DB at dest. Existing dest

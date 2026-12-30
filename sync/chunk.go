@@ -17,6 +17,11 @@ const (
 	pushChunkSize      = 256 << 10
 )
 
+// maxChunkedPayload mirrors the server's PushChunkMaxTotal (64 MiB). A row
+// above this limit is rejected up front and paused as an err- conflict instead
+// of being retried forever. Variable so tests can exercise the limit cheaply.
+var maxChunkedPayload = 64 << 20
+
 // PushChunkRequest is one fragment of a large op payload.
 type PushChunkRequest struct {
 	ChunkID     string

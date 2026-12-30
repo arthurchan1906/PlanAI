@@ -540,12 +540,13 @@ rebaseline 崩溃恢复：staging + `rebaseline.pending.json` 标记 + `Store.Op
 | 类型 | 表 | 语义 |
 |---|---|---|
 | 软删除（保留历史） | `tasks` `links` `commits` `commit_tasks` `decisions` `bugs` `plans` `roadmap` `visions` `principles` `ideas` `verification_log` `threads` `thread_items` `canon` `canon_items` `doc_records` `graph_edges` | 本地删除后经 outbox 推送 `delete`；服务端写 payload-less tombstone（revisions/current/changes），`_aipmc_server_history` 保留基线/历史版本行用于审计与恢复；rebaseline 后从基线移除，但历史仍保留 |
-| 硬删除（清除正文） | `discussion_log` `task_notes` `shared_session_summaries` `idea_comments` `daily_notes` | 本地删除后经 outbox 推送 `delete`；服务端在同一事务内：写 delete tombstone、把该 key 在 `_aipmc_server_changes` 的所有旧 insert/update 行改写为 payload-less delete（保持 seq 连续，供离线设备收敛与 audit）、删除 `_aipmc_server_history` 中该 key 的全部行、把 `_aipmc_server_current` 置为 deleted/payload NULL，并记录 `_aipmc_server_purges`；随后（push 响应前，持 `syncMu`）从 `baseline.db` 删除该行并连同 `_aipmc_sync_revisions.base_json` 一并清除，`secure_delete + VACUUM` 去除空闲页，同时刷新 `baseline.json` 摘要；WAL 尽量 `wal_checkpoint(TRUNCATE)`。待清理项落盘在 `_aipmc_server_purges`，崩溃/失败后下次打开同步时重试；`rebaseline` 重建基线时同样 `secure_delete + VACUUM` 并清空待清理项 |
+| 硬删除（清除正文） | `discussion_log` `task_notes` `shared_session_summaries` `idea_comments` `daily_notes` | 本地删除后经 outbox 推送 `delete`；服务端在同一事务内：写 delete tombstone、把该 key 在 `_aipmc_server_changes` 的所有旧 insert/update 行改写为 payload-less delete（保持 seq 连续，供离线设备收敛与 audit）、删除 `_aipmc_server_history` 中该 key 的全部行、把 `_aipmc_server_current` 置为 deleted/payload NULL，并记录 `_aipmc_server_purges`。`baseline.db` 清理为惰性批量：在下次提供基线（下载/bind）或 `rebaseline` 前，于项目级锁下合并清理所有待清理 key 及 `_aipmc_sync_revisions.base_json`，`secure_delete + VACUUM` 去除空闲页并刷新 `baseline.json` 摘要；不在基线中的 key 跳过整库拷贝/VACUUM；WAL 尽量 `wal_checkpoint(TRUNCATE)`。待清理项落盘在 `_aipmc_server_purges`，崩溃/失败后下次基线服务/重试；`rebaseline` 重建基线时同样 `secure_delete + VACUUM` 并清空待清理项 |
 | 本地派生清理 | 同上表 | 拉取/推送接受删除后、以及 `store.DeleteTask/Plan/Bug/Thread` 本地删除后，best-effort 清理 `fts5_index`（discussion/plan/bug/decision/idea/roadmap/principle/thread/vision）、重建 task/commit 搜索队列（`task_notes` 删除触发 task 索引全量刷新）、删除 `pmai_vectors.db` 中对应 discussion 向量；`sync bind` 重建 FTS 并清理孤立向量。派生清理失败不会阻塞删除/同步 |
 
 时机与边界：
 
-- 时间点：删除在原事务内由触发器写入 outbox；下次 `sync` push 即增量传播（不需要 rebaseline）；服务端状态/历史/payload 清理与删除 op **同一事务**完成，基线文件清理在 push 响应前串行执行；无法完成时保留 durable marker 重试，且打开同步失败会以错误暴露，避免“已删除”假象。
+- 时间点：删除在原事务内由触发器写入 outbox；下次 `sync` push 即增量传播（不需要 rebaseline）；服务端状态/历史/payload 清理与删除 op **同一事务**完成；基线文件清理延迟到下次提供基线（下载/bind）或 rebaseline 前批量执行（不阻塞其他项目的同步；无法完成时保留 durable marker 重试，且基线服务/重建失败会以错误暴露，避免“已删除仍被下发”）。
 - 软/硬区别：软删除仅在服务端保留版本历史，不保留当前行；硬删除后服务端只保留 key + 版本/删除时间 tombstone（用于离线设备收敛与 seq 审计），不再保留任何正文（changes/history/current/baseline）；历史备份文件（完整加密备份通道）不会被追溯修改，需管理员按保留期自行 `backup delete`。
 - 硬删除表在升级到 v17 之前已发生的本地删除无法追溯（当时没有 DELETE 触发器/outbox）。
+- 客户端本地库为 WAL 模式：硬删除会同步 tombstone 并清理 FTS/搜索队列/向量，但 SQLite 本地数据库文件空闲页与 WAL 旧帧不保证即时物理清零（可能在被复用/checkpoint 前短暂残留）。上传快照与服务端基线另行 `secure_delete + VACUUM`；对本地介质的强物理擦除要求请依赖全盘加密，或在离线维护时执行 `VACUUM`/重建。
 - `delete` 仍需该 key 在服务端有 revision；本地新建后未推送即删除会收敛为无操作。

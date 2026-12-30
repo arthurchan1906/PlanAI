@@ -19,7 +19,7 @@
 - **恢复口令不在服务器**：只在创建/恢复时由操作者输入（隐藏输入或 `--passphrase-file`），不写入任何配置/环境变量/命令行参数。口令丢失则备份无法恢复。
 - **服务器只收密文**：服务端在上传时校验信封魔数（非加密的明文 SQLite 会被拒绝）、密文大小与 SHA-256，不保存也不解析明文数据库；元数据只有 `backup_id/project_id/format/schema_version/device_id/app_version/created_at/stored_at/size_bytes/sha256`。
 - **独立鉴权与审计**：备份端点要求 `backup.manage` 动作；普通同步设备令牌（默认只有 `sync.exchange`）列表/下载/上传/删除均返回 403。上传/下载/删除写入服务端审计日志。
-- **隔离恢复**：`aipmc backup restore` 先下载到临时目录、在隔离目录解密并做 `PRAGMA integrity_check` + schema 校验，再安装到目标路径（默认拒绝覆盖；`--force` 会先把旧库及 `-wal/-shm` 归档为 `*.before-restore-<ts>`）。恢复出的文件不会自动进入 sync bind/bootstrap，需由操作者决定是否停进程后替换。
+- **隔离恢复**：`aipmc backup restore` 先下载到临时目录、在隔离目录解密并做 `PRAGMA integrity_check` + schema 校验，再安装到目标路径（默认拒绝覆盖；`--force` 会先把旧库及 `-wal/-shm` 归档为 `*.before-restore-<ts>`）。覆盖已存在的库前会获取该项目的 daemon/enable 同步锁与数据库 maintenance 锁，并拒绝仍有活跃连接/非空 WAL 的目标，防止替换运行中的库造成脑裂或损坏；`--to` 为任意普通路径时只加 maintenance 锁。恢复出的文件不会自动进入 sync bind/bootstrap，需由操作者决定是否停进程后替换。
 
 ## 准备：专用维护令牌
 
@@ -50,7 +50,7 @@ aipmc backup restore --backup-id bkp_xxx --to /tmp/restore-check/pmai.db
 aipmc backup delete --backup-id bkp_xxx --yes
 ```
 
-- `--server` / `--project-id` 缺省时取当前项目 `.pmai/sync.json`；`--token` 缺省时取凭据库 `aipmc-backup`，再回退同步 token。
+- `--server` / `--project-id` 缺省时取当前项目 `.pmai/sync.json`；`--token` 缺省时取凭据库 `aipmc-backup`，再回退同步 token。凭据库已存在但当前进程未解锁时，交互终端会提示一次主密码（自动化可设 `AIPMC_MASTER_PASSWORD`）；非交互且未解锁会明确报凭据库已锁定，而不是误报缺少 `--token`。
 - `backup create` 默认对当前项目库做快照；可用 `--db <path>` 指定其他 SQLite 文件。
 - 自动化示例（恢复口令放 0600 临时文件）：
 

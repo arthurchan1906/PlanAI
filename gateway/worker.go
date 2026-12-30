@@ -7,13 +7,18 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	pmdb "aipmc/db"
 	"aipmc/u"
 )
+
+// workerExecutable is a test seam for SpawnServe.
+var workerExecutable = os.Executable
 
 // SpawnServe starts a worker `aipmc serve` process for projectPath bound to
 // 127.0.0.1:port. The worker inherits the environment except PMAI_HOME-like
@@ -21,7 +26,7 @@ import (
 // ~/.aipmc/logs/serve-worker-<name>.log, and exits when the stdin pipe closes
 // (parent exited).
 func SpawnServe(projectPath string, port int) (io.Closer, error) {
-	exe, err := os.Executable()
+	exe, err := workerExecutable()
 	if err != nil {
 		return nil, err
 	}
@@ -41,20 +46,25 @@ func SpawnServe(projectPath string, port int) (io.Closer, error) {
 
 	cmd := exec.Command(exe, "serve", "--project", projectPath, "--web-port", strconv.Itoa(port), "--worker")
 	cmd.Dir = projectPath
-	cmd.Env = workerEnv(os.Environ())
+	env, extraFiles, cleanupCreds := prepareWorkerCredentials(workerEnv(os.Environ()))
+	cmd.Env = env
+	cmd.ExtraFiles = extraFiles
 	cmd.Stdout = lf
 	cmd.Stderr = lf
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
+		cleanupCreds()
 		lf.Close()
 		return nil, err
 	}
 	if err := cmd.Start(); err != nil {
+		cleanupCreds()
 		stdin.Close()
 		lf.Close()
 		return nil, err
 	}
+	cleanupCreds()
 	lf.Close()
 
 	w := &workerProcess{cmd: cmd, stdin: stdin, done: make(chan struct{})}
@@ -110,6 +120,61 @@ func (w *workerProcess) Close() error {
 		}
 	})
 	return nil
+}
+
+// prepareWorkerCredentials forwards the parent's already-unlocked master
+// password to a gateway-spawned worker. Sensitive env vars are stripped by
+// workerEnv, so on Unix the password is written over an inherited pipe (fd 3,
+// read by the worker via AIPMC_MASTER_PASSWORD_FD) instead of being placed in
+// cmd.Env. Windows does not support os/exec ExtraFiles, so it falls back to
+// the env-var path used by api/proxy.go. The returned cleanup closes the
+// parent's pipe read end and must be called after cmd.Start (or on error).
+func prepareWorkerCredentials(env []string) ([]string, []*os.File, func()) {
+	noop := func() {}
+	store := pmdb.GetCredentialStore()
+	if store == nil {
+		return env, nil, noop
+	}
+	pw := store.SessionPassword()
+	if len(pw) == 0 {
+		return env, nil, noop
+	}
+	if profile := strings.TrimSpace(store.Profile); profile != "" && !envHasKey(env, "AIPMC_CREDENTIALS_PROFILE") {
+		env = append(env, "AIPMC_CREDENTIALS_PROFILE="+profile)
+	}
+	if runtime.GOOS == "windows" {
+		env = append(env, "AIPMC_MASTER_PASSWORD="+string(pw))
+		for i := range pw {
+			pw[i] = 0
+		}
+		return env, nil, noop
+	}
+	r, w, err := os.Pipe()
+	if err != nil {
+		for i := range pw {
+			pw[i] = 0
+		}
+		return env, nil, noop
+	}
+	env = append(env, "AIPMC_MASTER_PASSWORD_FD=3")
+	go func(pass []byte, w *os.File) {
+		_, _ = w.Write(pass)
+		for i := range pass {
+			pass[i] = 0
+		}
+		_ = w.Close()
+	}(pw, w)
+	return env, []*os.File{r}, func() { _ = r.Close() }
+}
+
+func envHasKey(env []string, key string) bool {
+	prefix := key + "="
+	for _, kv := range env {
+		if strings.HasPrefix(kv, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 func workerEnv(env []string) []string {

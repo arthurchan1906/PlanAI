@@ -3,8 +3,10 @@ package api
 import (
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 
 	pmdb "aipmc/db"
 	"aipmc/mcp"
@@ -15,7 +17,7 @@ import (
 	"strings"
 )
 
-func (s *Server) handleQueryRoutes(w http.ResponseWriter, method, path string, q url.Values) bool {
+func (s *Server) handleQueryRoutes(w http.ResponseWriter, r *http.Request, method, path string, q url.Values) bool {
 	if method != "GET" {
 		return false
 	}
@@ -100,6 +102,10 @@ func (s *Server) handleQueryRoutes(w http.ResponseWriter, method, path string, q
 		if profile == "" {
 			profile = "default"
 		}
+		if err := pmdb.ValidateProfileName(profile); err != nil {
+			web.SendError(w, 400, err.Error())
+			return true
+		}
 		web.SendJSON(w, map[string]any{
 			"keys":         credentialKeyList(),
 			"exists":       pmdb.CredentialsExistForProfile(profile),
@@ -112,9 +118,22 @@ func (s *Server) handleQueryRoutes(w http.ResponseWriter, method, path string, q
 	case "proxy-traffic":
 		proxyForward(w, "traffic")
 	case "proxy-inspect":
+		// The inspector page used to be opened with ?token=<management token>
+		// in the URL (leaking into history/Referer). Authenticate it with a
+		// short-lived HttpOnly session cookie instead; the response only
+		// contains a clean URL.
+		if !allowMutationOriginWithPolicy(r, s.localHostPolicy()) {
+			web.SendError(w, http.StatusForbidden, "cross-origin request rejected")
+			return true
+		}
 		gcfg := pmdb.LoadGlobalConfig()
-		url := fmt.Sprintf("http://127.0.0.1:%d/__proxy/inspect?token=%s", gcfg.ProxyPort, url.QueryEscape(proxy.LocalToken()))
-		web.SendJSON(w, map[string]any{"url": url})
+		host := proxyInspectHost(r, s.localHostPolicy())
+		inspectURL := "http://" + net.JoinHostPort(host, strconv.Itoa(gcfg.ProxyPort)) + "/__proxy/inspect"
+		if c := proxy.InspectSessionCookie(); c != nil {
+			http.SetCookie(w, c)
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		web.SendJSON(w, map[string]any{"url": inspectURL})
 	case "model":
 		reg := pmdb.LoadModelRegistry()
 		models := make([]map[string]string, 0, len(reg.Models))
@@ -231,10 +250,44 @@ func (s *Server) handleAITest(w http.ResponseWriter) {
 	web.SendJSON(w, map[string]any{"ok": true, "message": "AI 连接正常"})
 }
 
+// proxyInspectHost picks the hostname for the inspector URL. Reusing the
+// validated request host keeps the inspector-session cookie host-compatible
+// (e.g. localhost:8720 -> localhost:19530); anything unexpected falls back to
+// loopback.
+func proxyInspectHost(r *http.Request, policy web.LocalHostPolicy) string {
+	host := ""
+	if r != nil {
+		host = strings.TrimSpace(r.Host)
+		if h, _, err := net.SplitHostPort(host); err == nil {
+			host = h
+		}
+		host = strings.TrimPrefix(strings.TrimSuffix(host, "]"), "[")
+	}
+	if host != "" && !strings.EqualFold(host, "example.com") {
+		p := policy
+		p.BindPort = 0
+		if p.AllowsHostHeader(host, false) {
+			return host
+		}
+	}
+	bind := strings.Trim(strings.TrimSpace(policy.BindHost), "[]")
+	if bind != "" && bind != "0.0.0.0" && bind != "::" {
+		return bind
+	}
+	return "127.0.0.1"
+}
+
 func proxyForward(w http.ResponseWriter, endpoint string) {
 	gcfg := pmdb.LoadGlobalConfig()
-	url := fmt.Sprintf("http://127.0.0.1:%d/__proxy/%s?token=%s", gcfg.ProxyPort, endpoint, url.QueryEscape(proxy.LocalToken()))
-	resp, err := http.Get(url)
+	url := fmt.Sprintf("http://127.0.0.1:%d/__proxy/%s", gcfg.ProxyPort, endpoint)
+	req, err := http.NewRequest("GET", url, nil)
+	if err == nil {
+		req.Header.Set("Authorization", "Bearer "+proxy.LocalToken())
+	}
+	var resp *http.Response
+	if err == nil {
+		resp, err = http.DefaultClient.Do(req)
+	}
 	if err != nil {
 		web.SendJSON(w, map[string]any{"running": false, "error": err.Error()})
 		return
@@ -248,9 +301,15 @@ func proxyForward(w http.ResponseWriter, endpoint string) {
 
 func proxyForwardDelete(w http.ResponseWriter, endpoint string) {
 	gcfg := pmdb.LoadGlobalConfig()
-	url := fmt.Sprintf("http://127.0.0.1:%d/__proxy/%s?token=%s", gcfg.ProxyPort, endpoint, url.QueryEscape(proxy.LocalToken()))
-	req, _ := http.NewRequest("DELETE", url, nil)
-	resp, err := http.DefaultClient.Do(req)
+	url := fmt.Sprintf("http://127.0.0.1:%d/__proxy/%s", gcfg.ProxyPort, endpoint)
+	req, err := http.NewRequest("DELETE", url, nil)
+	if err == nil {
+		req.Header.Set("Authorization", "Bearer "+proxy.LocalToken())
+	}
+	var resp *http.Response
+	if err == nil {
+		resp, err = http.DefaultClient.Do(req)
+	}
 	if err != nil {
 		web.SendJSON(w, map[string]any{"ok": false, "error": err.Error()})
 		return

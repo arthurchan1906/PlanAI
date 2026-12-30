@@ -2512,16 +2512,12 @@ func CreateLink(projectPath string, sourceType, sourceID, relation, targetType, 
 	var id string
 	now := u.NowISO()
 
-	// Wrap transaction in retryOnBusy for concurrent-write resilience
-	err = retryOnBusy(func() error {
-		tx, txErr := db.Begin()
-		if txErr != nil {
-			return fmt.Errorf("begin tx: %w", txErr)
-		}
-		defer tx.Rollback()
-
+	// Use writeTx (retryOnBusy + sync txn_id grouping) so the links and
+	// graph_edges outbox rows created by this logical operation share one
+	// txn_id and cannot be split across sync batches on crash/partial apply.
+	err = writeTx(db, func(tx *sql.Tx) error {
 		var recordKey string
-		if txErr = tx.QueryRow("SELECT json_array(?, ?, ?, ?, ?)",
+		if txErr := tx.QueryRow("SELECT json_array(?, ?, ?, ?, ?)",
 			sourceType, sourceID, relation, targetType, targetID).Scan(&recordKey); txErr != nil {
 			return fmt.Errorf("links record key: %w", txErr)
 		}
@@ -2529,7 +2525,7 @@ func CreateLink(projectPath string, sourceType, sourceID, relation, targetType, 
 
 		if relation == "supersedes" {
 			var createsCycle bool
-			txErr = tx.QueryRow(`WITH RECURSIVE replaced(id) AS (
+			txErr := tx.QueryRow(`WITH RECURSIVE replaced(id) AS (
 				SELECT ? UNION
 				SELECT target_id FROM links JOIN replaced ON source_id = replaced.id
 				WHERE relation = 'supersedes' AND source_type = 'decision' AND target_type = 'decision'
@@ -2541,7 +2537,7 @@ func CreateLink(projectPath string, sourceType, sourceID, relation, targetType, 
 				return fmt.Errorf("supersedes would create a decision cycle")
 			}
 		}
-		_, txErr = tx.Exec("INSERT OR IGNORE INTO links (id, source_type, source_id, relation, target_type, target_id, note, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", id, sourceType, sourceID, relation, targetType, targetID, note, now)
+		_, txErr := tx.Exec("INSERT OR IGNORE INTO links (id, source_type, source_id, relation, target_type, target_id, note, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", id, sourceType, sourceID, relation, targetType, targetID, note, now)
 		if txErr != nil {
 			return fmt.Errorf("links write: %w", txErr)
 		}
@@ -2576,7 +2572,7 @@ func CreateLink(projectPath string, sourceType, sourceID, relation, targetType, 
 			}
 		}
 
-		return tx.Commit()
+		return nil
 	})
 	if err != nil {
 		return nil, err
@@ -2681,14 +2677,79 @@ func UpdateDocRecord(path string, payload map[string]any) (map[string]any, error
 	return map[string]any{"ok": true}, nil
 }
 
+// docPathWithin reports whether target stays inside root.
+func docPathWithin(root, target string) bool {
+	rel, err := filepath.Rel(root, target)
+	if err != nil || filepath.IsAbs(rel) {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
+// ReadDocContent reads a project-relative Markdown document for the docs
+// viewer. The path is confined to the project root: absolute paths, ".."
+// traversal, symlinks escaping the root, and non-document extensions are
+// rejected so /pmai/docs/content cannot be used as an arbitrary file read.
 func ReadDocContent(path string) (string, error) {
-	dir, err := pmdb.RuntimeDir()
+	if path == "" || strings.ContainsRune(path, 0) {
+		return "", fmt.Errorf("invalid document path")
+	}
+	for _, part := range strings.FieldsFunc(path, func(r rune) bool { return r == '/' || r == '\\' }) {
+		if part == ".." {
+			return "", fmt.Errorf("invalid document path %q", path)
+		}
+	}
+	rel := filepath.Clean(filepath.FromSlash(path))
+	if !filepath.IsLocal(rel) || rel == "." {
+		return "", fmt.Errorf("invalid document path %q", path)
+	}
+	switch strings.ToLower(filepath.Ext(rel)) {
+	case ".md", ".markdown", ".mdx":
+	default:
+		return "", fmt.Errorf("unsupported document type %q", filepath.Ext(path))
+	}
+
+	dbPath, err := pmdb.FindPath()
 	if err != nil {
 		return "", err
 	}
-	projectRoot := filepath.Dir(filepath.Dir(dir))
-	fullPath := filepath.Join(projectRoot, path)
-	data, err := os.ReadFile(fullPath)
+	projectRoot := pmdb.ProjectRoot(dbPath)
+	absRoot, err := filepath.Abs(projectRoot)
+	if err != nil {
+		return "", err
+	}
+	realRoot, err := filepath.EvalSymlinks(absRoot)
+	if err != nil {
+		return "", err
+	}
+	fullPath := filepath.Join(absRoot, rel)
+	if !docPathWithin(absRoot, fullPath) {
+		return "", fmt.Errorf("document path escapes project root")
+	}
+	// Resolve symlinks on the target and require the resolved location to stay
+	// inside the (resolved) project root.
+	resolved, err := filepath.EvalSymlinks(fullPath)
+	if err != nil {
+		return "", err
+	}
+	if !docPathWithin(realRoot, resolved) {
+		return "", fmt.Errorf("document path escapes project root")
+	}
+	info, err := os.Stat(resolved)
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("document path is not a regular file")
+	}
+
+	// Read through os.Root as a final defense against symlink/TOCTOU escapes.
+	root, err := os.OpenRoot(absRoot)
+	if err != nil {
+		return "", err
+	}
+	defer root.Close()
+	data, err := root.ReadFile(rel)
 	if err != nil {
 		return "", err
 	}

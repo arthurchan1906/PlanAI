@@ -77,23 +77,32 @@ func newProxyToken() string {
 	return "aipmc-" + hex.EncodeToString(b)
 }
 
-// requireProxyToken rejects requests without a matching token (query ?token=
-// or Authorization: Bearer). The embedded inspect page receives the token at
-// render time so its fetches keep working.
+// requireProxyToken rejects requests without a matching token (query ?token=,
+// Authorization: Bearer, or the HttpOnly inspect-session cookie set by
+// /pmai/proxy-inspect and the inspector page itself). Cookie-backed browser
+// requests are additionally restricted by Origin/Referer/Sec-Fetch-Site.
 func requireProxyToken(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		want := LocalToken()
 		tok := r.URL.Query().Get("token")
 		if tok == "" {
 			if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") {
 				tok = strings.TrimPrefix(auth, "Bearer ")
 			}
 		}
-		want := LocalToken()
-		if tok == "" || len(tok) != len(want) || subtle.ConstantTimeCompare([]byte(tok), []byte(want)) != 1 {
-			http.Error(w, "unauthorized: missing or invalid proxy token", http.StatusUnauthorized)
+		if tok != "" {
+			if len(tok) != len(want) || subtle.ConstantTimeCompare([]byte(tok), []byte(want)) != 1 {
+				http.Error(w, "unauthorized: missing or invalid proxy token", http.StatusUnauthorized)
+				return
+			}
+			next(w, r)
 			return
 		}
-		next(w, r)
+		if c, err := r.Cookie(inspectCookieName); err == nil && validInspectCookieValue(c.Value, want) && inspectCookieAllowed(r) {
+			next(w, r)
+			return
+		}
+		http.Error(w, "unauthorized: missing or invalid proxy token", http.StatusUnauthorized)
 	}
 }
 
@@ -459,8 +468,18 @@ func handler(w http.ResponseWriter, r *http.Request) {
 			}
 		case path == "/v1/chat/completions":
 			handleOpenAIChatPassthrough(rw, r)
-		case path == "/v1/models" || path == "/models" || strings.HasPrefix(path, "/v1/"):
-			handlePassthrough(rw, r)
+		case path == "/v1/models" || path == "/models":
+			if r.Method == http.MethodGet {
+				handleModelsList(rw, r)
+			} else {
+				proxyFailClosed(rw, r)
+			}
+		case strings.HasPrefix(path, "/v1/"):
+			// Unknown OpenAI-style paths must fail closed instead of being
+			// blindly forwarded to the global upstream with all headers (that
+			// bypassed model routing, route fail-closed checks and auth=none
+			// stripping for /v1/embeddings, /v1/messages/count_tokens, ...).
+			proxyFailClosed(rw, r)
 		default:
 			http.Error(rw, "not found", http.StatusNotFound)
 		}
@@ -723,43 +742,24 @@ func handleCountTokens(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
+// proxyFailClosed rejects an endpoint the proxy does not explicitly support.
+// It deliberately performs no upstream request: unmatched paths must not
+// bypass virtual-model routing / fail-closed route resolution, and inbound
+// headers must never be forwarded blindly to the global upstream.
+func proxyFailClosed(w http.ResponseWriter, r *http.Request) {
+	msg := fmt.Sprintf("proxy: unsupported path %s %s (supported: /v1/chat/completions, /v1/messages, /v1/responses, /v1/models, Gemini :generateContent/:streamGenerateContent)",
+		r.Method, r.URL.Path)
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusNotFound)
+	_ = json.NewEncoder(w).Encode(map[string]any{"error": msg})
+}
+
 func handlePassthrough(w http.ResponseWriter, r *http.Request) {
-	if (r.URL.Path == "/v1/models" || r.URL.Path == "/models") && r.Method == "GET" {
+	if (r.URL.Path == "/v1/models" || r.URL.Path == "/models") && r.Method == http.MethodGet {
 		handleModelsList(w, r)
 		return
 	}
-
-	path := r.URL.Path
-	path = strings.TrimPrefix(path, "/v1")
-	url := loadCfg().upstreamURL + path
-	if r.URL.RawQuery != "" {
-		url += "?" + r.URL.RawQuery
-	}
-
-	proxyReq, err := http.NewRequest(r.Method, url, r.Body)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	proxyReq.Header = r.Header
-	if apiKey := extractAPIKey(r); apiKey != "" && proxyReq.Header.Get("Authorization") == "" {
-		proxyReq.Header.Set("Authorization", "Bearer "+apiKey)
-	}
-
-	resp, err := upstreamHTTPClient.Do(proxyReq)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadGateway)
-		return
-	}
-	defer resp.Body.Close()
-
-	for k, vs := range resp.Header {
-		for _, v := range vs {
-			w.Header().Add(k, v)
-		}
-	}
-	w.WriteHeader(resp.StatusCode)
-	io.Copy(w, resp.Body)
+	proxyFailClosed(w, r)
 }
 
 // handleModelsList transforms the upstream model list into a format compatible
@@ -779,11 +779,14 @@ func handleModelsList(w http.ResponseWriter, r *http.Request) {
 		url += "?" + r.URL.RawQuery
 	}
 
-	proxyReq, _ := http.NewRequest("GET", url, nil)
-	proxyReq.Header = r.Header
-	if apiKey := extractAPIKey(r); apiKey != "" && proxyReq.Header.Get("Authorization") == "" {
-		proxyReq.Header.Set("Authorization", "Bearer "+apiKey)
+	proxyReq, err := http.NewRequest("GET", url, nil)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
 	}
+	// Preserve only authentication headers (never cookies or arbitrary
+	// agent headers) and carry a Gemini x-goog-api-key when present.
+	copyUpstreamHeadersWithAuth(proxyReq.Header, r.Header, extractAPIKey(r), false, false)
 
 	resp, err := upstreamHTTPClient.Do(proxyReq)
 	if err != nil {

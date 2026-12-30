@@ -39,8 +39,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
+	policy := s.localHostPolicy()
+	if !s.requestAllowed(r) {
+		web.SendError(w, http.StatusForbidden, "host or origin not allowed")
+		return
+	}
+
 	method := r.Method
-	if !isSafeMethod(method) && !allowMutationOrigin(r) {
+	if !isSafeMethod(method) && !allowMutationOriginWithPolicy(r, policy) {
 		web.SendError(w, http.StatusForbidden, "cross-origin mutation rejected")
 		return
 	}
@@ -58,7 +64,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if s.handleWebRoutes(w, method, path, rawBody) {
 		return
 	}
-	if s.handleQueryRoutes(w, method, path, q) {
+	if s.handleQueryRoutes(w, r, method, path, q) {
 		return
 	}
 	if s.handleMutateRoutes(w, method, path, q, body) {

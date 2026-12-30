@@ -501,8 +501,10 @@ func isSubstantiveStatusPrompt(s string) bool {
 }
 
 // UpdateAgentStatus lets an agent explicitly declare what it is working on.
-// An empty projectPath resolves to the cwd project. Busy errors are retried
-// like LogDiscussion so concurrent hook/MCP processes do not drop updates.
+// An empty projectPath resolves to the cwd project. Busy and maintenance
+// errors are retried like LogDiscussion so concurrent hook/MCP processes and
+// sync bind windows do not drop updates; persistent failures propagate to the
+// caller instead of reporting success.
 func UpdateAgentStatus(source, sessionID, status, projectPath string) error {
 	if sessionID == "" || sessionID == "unknown" {
 		return fmt.Errorf("session_id 不能为空")
@@ -527,7 +529,7 @@ func UpdateAgentStatus(source, sessionID, status, projectPath string) error {
 		if lastErr == nil {
 			return nil
 		}
-		if !pmdb.IsBusy(lastErr) {
+		if !pmdb.IsBusy(lastErr) && !pmdb.IsMaintenance(lastErr) {
 			return lastErr
 		}
 	}

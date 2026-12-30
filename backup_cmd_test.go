@@ -14,7 +14,10 @@ import (
 	"strings"
 	"testing"
 
+	pmdb "aipmc/db"
 	syncpkg "aipmc/sync"
+
+	"golang.org/x/term"
 )
 
 type fakeBackupServer struct {
@@ -246,4 +249,118 @@ func TestBackupCLICreateListRestoreDelete(t *testing.T) {
 	if len(f.blobs) != 0 {
 		t.Fatalf("backup not deleted on fake server: %v", f.blobs)
 	}
+}
+
+// Stored backup credentials must be usable without forcing the user to pass
+// --token: with AIPMC_MASTER_PASSWORD set the profile unlocks automatically; in
+// a non-interactive locked process the error must say the store is locked
+// instead of falsely claiming --token is required.
+func TestResolveBackupCommonUnlocksStoredCredential(t *testing.T) {
+	if term.IsTerminal(int(os.Stdin.Fd())) {
+		t.Skip("stdin is a terminal; the interactive master-password prompt would block the test")
+	}
+	prev := pmdb.GetCredentialStore()
+	pmdb.SetCredentialStore(nil)
+	t.Cleanup(func() { pmdb.SetCredentialStore(prev) })
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("AIPMC_CREDENTIALS_PROFILE", "")
+	t.Setenv("AIPMC_MASTER_PASSWORD", "")
+	if err := pmdb.SaveCredentialsToProfile(&pmdb.CredentialStore{Keys: map[string]string{syncpkg.BackupTokenKey: "bk-stored"}}, []byte("master-pw"), "default"); err != nil {
+		t.Fatalf("save credentials profile: %v", err)
+	}
+	dbPath := filepath.Join(t.TempDir(), "pmai.db")
+	_, err := resolveBackupCommon("http://aipmc.test", "", "prj_a", dbPath)
+	if err == nil || !strings.Contains(err.Error(), "credential store profile") || !strings.Contains(err.Error(), "locked") {
+		t.Fatalf("locked stored-token resolve err = %v, want credential store locked guidance", err)
+	}
+	t.Setenv("AIPMC_MASTER_PASSWORD", "master-pw")
+	c, err := resolveBackupCommon("http://aipmc.test", "", "prj_a", dbPath)
+	if err != nil {
+		t.Fatalf("resolve with master password: %v", err)
+	}
+	if c.token != "bk-stored" {
+		t.Fatalf("resolved token = %q, want stored backup token", c.token)
+	}
+}
+
+// Restoring over a live project database must acquire the sync-owner and
+// maintenance locks instead of racing a running daemon/worker.
+func TestRestoreGuardsProtectLiveProject(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	root := filepath.Join(home, "proj")
+	dbPath := filepath.Join(root, ".pmai", "data", "pmai.db")
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	d, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`CREATE TABLE t (id TEXT PRIMARY KEY)`); err != nil {
+		t.Fatal(err)
+	}
+	d.Close()
+
+	daemonLock, err := pmdb.AcquireProcessLock(filepath.Join(root, ".pmai", "sync", "daemon.lock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := acquireRestoreGuards(dbPath); err == nil || !strings.Contains(err.Error(), "sync worker/daemon") {
+		t.Fatalf("guards with daemon lock err = %v, want sync worker/daemon refusal", err)
+	}
+	daemonLock.Release()
+	if _, err := os.Stat(pmdb.MaintenanceMarkerPath(dbPath)); err == nil {
+		t.Fatal("rejected guard acquisition left a maintenance marker")
+	}
+
+	maint, err := pmdb.BeginMaintenance(dbPath, "test-holder")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := acquireRestoreGuards(dbPath); err == nil || !pmdb.IsMaintenance(err) {
+		t.Fatalf("guards during maintenance err = %v, want MaintenanceError", err)
+	}
+	if err := maint.Release(); err != nil {
+		t.Fatal(err)
+	}
+
+	// A live project connection (e.g. MCP/server process) holds the shared
+	// maintenance lock; guards must refuse instead of replacing underneath it.
+	live, err := pmdb.OpenProjectSQL(dbPath, "?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := live.Ping(); err != nil {
+		live.Close()
+		t.Fatal(err)
+	}
+	_, err = acquireRestoreGuards(dbPath)
+	live.Close()
+	if err == nil || !pmdb.IsMaintenance(err) {
+		t.Fatalf("guards with live project connection err = %v, want MaintenanceError", err)
+	}
+	if _, err := os.Stat(pmdb.MaintenanceMarkerPath(dbPath)); err == nil {
+		t.Fatal("rejected guard acquisition (live connection) left a maintenance marker")
+	}
+
+	g, err := acquireRestoreGuards(dbPath)
+	if err != nil {
+		t.Fatalf("acquire guards idle: %v", err)
+	}
+	if _, err := os.Stat(pmdb.MaintenanceMarkerPath(dbPath)); err != nil {
+		t.Fatalf("maintenance marker missing while guarded: %v", err)
+	}
+	g.Release()
+	if _, err := os.Stat(pmdb.MaintenanceMarkerPath(dbPath)); !os.IsNotExist(err) {
+		t.Fatalf("maintenance marker left after release: %v", err)
+	}
+	// Locks are released: the sync owner lock can be acquired again.
+	relock, err := pmdb.AcquireProcessLock(filepath.Join(root, ".pmai", "sync", "daemon.lock"))
+	if err != nil {
+		t.Fatalf("daemon lock not released: %v", err)
+	}
+	relock.Release()
 }

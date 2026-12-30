@@ -494,10 +494,12 @@ func (e *Engine) PushOnce(ctx context.Context, limit int) (pushSummary, error) {
 	}
 	var normal, large []pendingOp
 	for _, p := range pending {
-		// Chunked uploads are applied as an isolated op; keep txn-group ops in
-		// the normal batch so txn atomicity is preserved (real records are far
-		// below the 7MiB batch cap, so this only affects pathological txn ops).
-		if p.op.Payload != nil && len(*p.op.Payload) > pushChunkThreshold && p.op.TxnID == "" {
+		// Oversized payloads must use the chunk endpoint even when they carry a
+		// txn_id: keeping a >7MiB txn op in the normal batch makes the whole
+		// request exceed the server's body cap forever (HTTP 413). Chunked ops
+		// are applied one at a time, so a txn containing one is effectively split
+		// (the same trade-off as splitOversizedTxnGroups' suffixed sub-groups).
+		if p.op.Payload != nil && len(*p.op.Payload) > pushChunkThreshold {
 			large = append(large, p)
 		} else {
 			normal = append(normal, p)
@@ -533,6 +535,17 @@ func (e *Engine) PushOnce(ctx context.Context, limit int) (pushSummary, error) {
 	// op and returns its normal PushResult.
 	for _, p := range large {
 		payload := *p.op.Payload
+		if len(payload) > maxChunkedPayload {
+			// Permanently unsendable row: pause the key with an explicit err-
+			// conflict instead of uploading chunks the server will reject on every
+			// cycle (which used to spin the worker forever).
+			msg := fmt.Sprintf("payload size %d exceeds the maximum chunked push size %d", len(payload), maxChunkedPayload)
+			if perr := e.poisonOversizedOp(p, msg); perr != nil {
+				return sum, perr
+			}
+			sum.Errors++
+			continue
+		}
 		total := (len(payload) + pushChunkSize - 1) / pushChunkSize
 		var final PushResult
 		for idx := 0; idx < total; idx++ {
@@ -571,6 +584,17 @@ func (e *Engine) PushOnce(ctx context.Context, limit int) (pushSummary, error) {
 		}
 	}
 	return sum, nil
+}
+
+// poisonOversizedOp pauses one op that can never fit the server's chunked
+// payload limit, recording an error conflict so pushFilterSQL skips its key.
+func (e *Engine) poisonOversizedOp(p pendingOp, msg string) error {
+	_, err := e.DB.Exec(`INSERT INTO _aipmc_sync_conflicts
+ (id, table_name, record_key, op_id, base_version, local_json, remote_json, remote_version, fields_json, created_at)
+ VALUES (?, ?, ?, ?, ?, NULL, NULL, 0, ?, ?)
+ ON CONFLICT(id) DO UPDATE SET base_version=excluded.base_version, fields_json=excluded.fields_json`,
+		"err-"+p.op.OpID, p.op.Table, p.op.Key, p.op.OpID, p.op.BaseVersion, msg, u.NowISO())
+	return err
 }
 
 func (e *Engine) applyPushResults(sum pushSummary, pending []pendingOp, results []OpResult) (pushSummary, error) {
@@ -807,7 +831,7 @@ func (e *Engine) applyPushResults(sum pushSummary, pending []pendingOp, results 
 			// at baseline_seq, or ordering across groups): queue the parent
 			// commit insert ahead of the relation and retry instead of
 			// poisoning the relation forever.
-			if p.spec.name == "commit_tasks" && strings.Contains(r.Error, "does not exist on server") {
+			if p.spec.name == "commit_tasks" && (r.Reason == "commit_missing" || strings.Contains(r.Error, "does not exist on server")) {
 				healed, herr := e.healMissingCommitParent(tx, p)
 				if herr != nil {
 					return sum, herr
@@ -882,6 +906,24 @@ func (e *Engine) healMissingCommitParent(tx *sql.Tx, p pendingOp) (bool, error) 
 		return false, nil
 	}
 	cKey := string(cKeyBytes)
+	// If the parent commit op is already paused by a conflict (e.g. the server
+	// only has a soft-deleted tombstone at that key), re-inserting the relation
+	// can never succeed: the commit push stays skipped forever while heal keeps
+	// rewriting the relation and reporting progress -> infinite worker loop.
+	// Stop healing and let the caller poison the relation instead.
+	var parentPaused int
+	if err := tx.QueryRow(`SELECT
+ (SELECT COUNT(*) FROM _aipmc_sync_conflicts WHERE table_name='commits' AND record_key=?)
+ + (SELECT COUNT(*) FROM _aipmc_sync_outbox o WHERE o.table_name='commits' AND o.record_key=?
+      AND EXISTS (SELECT 1 FROM _aipmc_sync_conflicts c WHERE c.op_id=o.op_id))
+ + (SELECT COUNT(*) FROM _aipmc_sync_outbox o WHERE o.table_name='commits' AND o.record_key=? AND o.txn_id<>''
+      AND EXISTS (SELECT 1 FROM _aipmc_sync_conflicts c JOIN _aipmc_sync_outbox ob ON ob.op_id=c.op_id WHERE ob.txn_id=o.txn_id))`,
+		cKey, cKey, cKey).Scan(&parentPaused); err != nil {
+		return false, err
+	}
+	if parentPaused > 0 {
+		return false, nil
+	}
 	// Drop all pending rows for the relation; re-insert it after the commit op.
 	if _, err := tx.Exec("DELETE FROM _aipmc_sync_outbox WHERE table_name=? AND record_key=?", "commit_tasks", p.op.Key); err != nil {
 		return false, err
@@ -961,8 +1003,10 @@ func (e *Engine) tryField3Merge(tx *sql.Tx, spec tableSpec, op Op, r OpResult, o
 	if mergedMap, perr := parseJSONObject(merged); perr == nil {
 		if len(conflicts) == 0 {
 			// Re-check lightweight business constraints on the merged row; any
-			// violation becomes a field conflict for explicit resolution.
-			conflicts = validateMergedRow(spec.name, mergedMap)
+			// violation becomes a field conflict for explicit resolution. Values
+			// already present in the base row (legacy priorities) are allowed so
+			// an unrelated merge is not blocked by old data.
+			conflicts = validateMergedRowWithBase(spec.name, mergedMap, baseMap)
 		}
 		// Cross-device done-gate recheck (task-111925): a merge that turns a
 		// non-done local task into done must be backed by a verified syncable
@@ -1186,13 +1230,14 @@ func applyChange(tx *sql.Tx, spec tableSpec, ch Change) error {
 		var setParts, whereParts []string
 		var setArgs, whereArgs []any
 		for _, c := range cols {
+			path := jsonPathForColumn(c)
 			if isPK(spec, c) {
-				whereParts = append(whereParts, quoteIdent(c)+"=json_extract(?, '$."+c+"')")
-				whereArgs = append(whereArgs, *ch.Payload)
+				whereParts = append(whereParts, quoteIdent(c)+"=json_extract(?, ?)")
+				whereArgs = append(whereArgs, *ch.Payload, path)
 				continue
 			}
-			setParts = append(setParts, quoteIdent(c)+"=json_extract(?, '$."+c+"')")
-			setArgs = append(setArgs, *ch.Payload)
+			setParts = append(setParts, quoteIdent(c)+"=json_extract(?, ?)")
+			setArgs = append(setArgs, *ch.Payload, path)
 		}
 		applied := false
 		if len(setParts) > 0 && len(whereParts) > 0 {
@@ -1210,10 +1255,10 @@ func applyChange(tx *sql.Tx, spec tableSpec, ch Change) error {
 		}
 		if !applied {
 			vals := make([]string, len(cols))
-			args := make([]any, 0, len(cols))
+			args := make([]any, 0, len(cols)*2)
 			for i, c := range cols {
-				vals[i] = "json_extract(?, '$." + c + "')"
-				args = append(args, *ch.Payload)
+				vals[i] = "json_extract(?, ?)"
+				args = append(args, *ch.Payload, jsonPathForColumn(c))
 			}
 			q := "INSERT INTO " + quoteIdent(spec.name) + " (" + joinIdents(cols) + ") VALUES (" + strings.Join(vals, ", ") +
 				") ON CONFLICT(" + joinIdents(spec.pk) + ") DO NOTHING"
@@ -1290,6 +1335,16 @@ func tableColumns(q queryer, table string) ([]string, error) {
 
 func quoteIdent(s string) string { return `"` + strings.ReplaceAll(s, `"`, `""`) + `"` }
 func quoteLit(s string) string   { return `'` + strings.ReplaceAll(s, `'`, `''`) + `'` }
+
+// jsonPathForColumn builds a SQLite JSON path for a column name. The path is
+// passed as a bound parameter (never interpolated into SQL) so unusual schema
+// column names cannot alter the statement. Backslash and double-quote are
+// escaped per the SQLite JSON path quoted-label syntax.
+func jsonPathForColumn(col string) string {
+	escaped := strings.ReplaceAll(col, `\`, `\\`)
+	escaped = strings.ReplaceAll(escaped, `"`, `\"`)
+	return `$."` + escaped + `"`
+}
 
 func placeholders(n int) string {
 	if n <= 0 {

@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -507,6 +508,7 @@ func TestWorkerEnvDropsProjectHomeOverrides(t *testing.T) {
 		"PMAI_HOME=/proj/.pmai",
 		"HOME=/h",
 		"AIPMC_MASTER_PASSWORD=secret",
+		"AIPMC_MASTER_PASSWORD_FD=3",
 		"AIPMC_SYNC_TOKEN=sync-secret",
 		"AI_API_KEY=ai-secret",
 		"ANTHROPIC_API_KEY=prov-secret",
@@ -514,7 +516,7 @@ func TestWorkerEnvDropsProjectHomeOverrides(t *testing.T) {
 	joined := strings.Join(env, "\n")
 	for _, dropped := range []string{
 		"PMAI_HOME=",
-		"AIPMC_MASTER_PASSWORD=", "AIPMC_SYNC_TOKEN=", "AI_API_KEY=", "ANTHROPIC_API_KEY=",
+		"AIPMC_MASTER_PASSWORD=", "AIPMC_MASTER_PASSWORD_FD=", "AIPMC_SYNC_TOKEN=", "AI_API_KEY=", "ANTHROPIC_API_KEY=",
 	} {
 		if strings.Contains(joined, dropped) {
 			t.Fatalf("%s should be dropped from worker env: %v", dropped, env)
@@ -524,6 +526,115 @@ func TestWorkerEnvDropsProjectHomeOverrides(t *testing.T) {
 		if !strings.Contains(joined, kept) {
 			t.Fatalf("%s should be inherited by worker env: %v", kept, env)
 		}
+	}
+}
+
+// TestSpawnServePassesMasterPasswordViaFD verifies the full SpawnServe wiring:
+// the fake worker receives the password on fd 3 (AIPMC_MASTER_PASSWORD_FD=3)
+// while the env contains no plaintext master password.
+func TestSpawnServePassesMasterPasswordViaFD(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell-script fake worker is Unix-only")
+	}
+	home := isolateHome(t)
+	projectDir := filepath.Join(home, "proj")
+	mustMkdir(t, projectDir)
+	probe := filepath.Join(home, "worker-probe.txt")
+	t.Setenv("WORKER_PROBE_OUT", probe)
+
+	script := filepath.Join(home, "fake-worker.sh")
+	body := "#!/bin/sh\n" +
+		"pw=$(cat <&3 2>/dev/null || true)\n" +
+		"{\n" +
+		"  printf 'fd=%s\\n' \"$AIPMC_MASTER_PASSWORD_FD\"\n" +
+		"  printf 'env_pw=%s\\n' \"$AIPMC_MASTER_PASSWORD\"\n" +
+		"  printf 'pw=%s\\n' \"$pw\"\n" +
+		"} > \"$WORKER_PROBE_OUT\"\n" +
+		"exit 0\n"
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	prevExec := workerExecutable
+	workerExecutable = func() (string, error) { return script, nil }
+	t.Cleanup(func() { workerExecutable = prevExec })
+	prevStore := pmdb.GetCredentialStore()
+	t.Cleanup(func() { pmdb.SetCredentialStore(prevStore) })
+	cs := &pmdb.CredentialStore{Keys: map[string]string{"k": "v"}}
+	cs.UnlockSession([]byte("master-pw"))
+	pmdb.SetCredentialStore(cs)
+
+	closer, err := SpawnServe(projectDir, freePort(t))
+	if err != nil {
+		t.Fatalf("SpawnServe: %v", err)
+	}
+	defer closer.Close()
+	// Shell startup under parallel package tests can take a couple of seconds;
+	// keep generous headroom so this wiring test does not flake.
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if _, err := os.Stat(probe); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("fake worker did not write probe")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	b, err := os.ReadFile(probe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := string(b)
+	for _, want := range []string{"fd=3", "env_pw=\n", "pw=master-pw"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("worker probe = %q, want %q", got, want)
+		}
+	}
+}
+
+// TestPrepareWorkerCredentialsPassesPasswordViaFD: gateway workers inherit
+// sensitive env stripped, so the parent's unlocked master password must be
+// forwarded over the pipe fd that main.go's worker startup reads.
+func TestPrepareWorkerCredentialsPassesPasswordViaFD(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("ExtraFiles is not supported on Windows; fallback is env-based")
+	}
+	prev := pmdb.GetCredentialStore()
+	t.Cleanup(func() { pmdb.SetCredentialStore(prev) })
+
+	cs := &pmdb.CredentialStore{Keys: map[string]string{"k": "v"}, Profile: "work"}
+	cs.UnlockSession([]byte("master-pw"))
+	pmdb.SetCredentialStore(cs)
+
+	env, files, cleanup := prepareWorkerCredentials([]string{"PATH=/bin"})
+	defer cleanup()
+	joined := strings.Join(env, "\n")
+	if !strings.Contains(joined, "AIPMC_MASTER_PASSWORD_FD=3") {
+		t.Fatalf("worker env missing AIPMC_MASTER_PASSWORD_FD=3: %v", env)
+	}
+	if !strings.Contains(joined, "AIPMC_CREDENTIALS_PROFILE=work") {
+		t.Fatalf("worker env missing unlocked profile: %v", env)
+	}
+	if strings.Contains(joined, "AIPMC_MASTER_PASSWORD=") || strings.Contains(joined, "master-pw") {
+		t.Fatalf("master password leaked into worker env: %v", env)
+	}
+	if len(files) != 1 {
+		t.Fatalf("extra files = %d, want 1 fd-3 pipe", len(files))
+	}
+	got, err := io.ReadAll(files[0])
+	if err != nil {
+		t.Fatalf("read password pipe: %v", err)
+	}
+	if string(got) != "master-pw" {
+		t.Fatalf("password pipe = %q, want master-pw", got)
+	}
+
+	// No unlocked credential store -> nothing to forward, no extra fd.
+	pmdb.SetCredentialStore(nil)
+	env, files, cleanup = prepareWorkerCredentials([]string{"PATH=/bin"})
+	defer cleanup()
+	if len(files) != 0 || strings.Contains(strings.Join(env, "\n"), "AIPMC_MASTER_PASSWORD") {
+		t.Fatalf("locked client should not forward credentials: env=%v files=%d", env, len(files))
 	}
 }
 

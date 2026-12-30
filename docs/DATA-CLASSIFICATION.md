@@ -98,8 +98,9 @@
 
 - **所有 23 张共享表的 DELETE 都会同步到服务器**：本地触发器写 outbox → 增量 push → 服务端写 seq/tombstone → 其他设备 pull 后删除（离线设备重新接入时同样追平）。
 - **软删除**（保留版本历史，审计/恢复用）：`tasks`、`links`、`commits`、`commit_tasks`、`decisions`、`bugs`、`plans`、`roadmap`、`visions`、`principles`、`ideas`、`verification_log`、`threads`、`thread_items`、`canon`、`canon_items`、`doc_records`、`graph_edges`。服务端 current/revisions 变 tombstone，`_aipmc_server_history` 保留历史 payload；rebaseline 后从新基线移除但历史仍在。
-- **硬删除（真删除正文）**：`discussion_log`、`task_notes`、`shared_session_summaries`、`idea_comments`、`daily_notes`。服务端同事务内：写 delete tombstone、把该 key 的所有旧 changes 行改写为 payload-less delete（保留 seq 连续性）、删除该 key 的全部 history 行、current payload 置 NULL、写入 `_aipmc_server_purges`；push 响应前（持 syncMu）从 `baseline.db` 删除该行及 `_aipmc_sync_revisions.base_json` 并 `secure_delete + VACUUM`、刷新 sidecar；崩溃/失败由 durable marker 在下次打开重试；rebaseline 同样清理并 VACUUM。客户端删除后清理 FTS/搜索队列/向量。
+- **硬删除（真删除正文）**：`discussion_log`、`task_notes`、`shared_session_summaries`、`idea_comments`、`daily_notes`。服务端同事务内：写 delete tombstone、把该 key 的所有旧 changes 行改写为 payload-less delete（保留 seq 连续性）、删除该 key 的全部 history 行、current payload 置 NULL、写入 `_aipmc_server_purges`；`baseline.db` 的清理改为惰性批量执行：在下次提供基线（下载/bind）或 rebaseline 前，于项目级锁下（不占全局 syncMu）合并清理所有待清理 key 及 `_aipmc_sync_revisions.base_json`，`secure_delete + VACUUM` 并刷新 sidecar；不在基线中的 key 跳过整库拷贝/VACUUM 仅清 marker；崩溃/失败由 durable marker 重试。客户端删除后清理 FTS/搜索队列/向量。
 - 本地派生清理（FTS5、task/commit 搜索队列、`pmai_vectors.db` discussion 向量）在拉取/推送接受删除与本地删除入口 best-effort 执行；失败不阻塞删除/同步。
+- 客户端本地库为 WAL 模式：本地硬删除不保证空闲页/WAL 旧帧即时物理清零（上传快照与服务端基线另行 `secure_delete + VACUUM`；本地强擦除依赖全盘加密或离线 `VACUUM`/重建）。
 - 完整加密备份（设计 §6，已实现）：只存客户端加密后的密文于服务端独立目录 `backups/`，需 `backup.manage` 权限；保留期暂由管理员手动 `aipmc backup list/delete` 管理（见 [BACKUP.md](BACKUP.md)）。备份是时间点副本，硬删除不会追溯改写已创建的备份。
 - 原始记录优先保全：摘要/分类不得覆盖原始讨论；失败/否定记录保留；硬删除仅由显式删除触发。
 
@@ -110,4 +111,4 @@
   - 其余业务表 `DELETE` 保留 schema（含 `session_summaries` 空表，兼容 `migrate_baseline.go:363`）；
   - `fts5_index` 清空（保留虚表与触发器有效；影子表随虚拟表清空）；
   - 未知用户表/视图删除；内部同步状态清空；`PRAGMA secure_delete=ON` + `VACUUM` 去除空闲页残留。
-- **服务端**：`Bootstrap` 防御性再裁剪一次（旧客户端上传未过滤快照也安全）；`EnsureRegistryTablesReport` 在打开项目时裁剪已有旧基线并置 `changed` 触发 sidecar 摘要刷新；硬删除表的删除会触发 `ApplyPendingBaselinePurges` 从基线移除对应行/修订并刷新 sidecar；raw snapshots 的旧文件待 R1 管理员角色收紧下载（新上传已经客户端过滤）。
+- **服务端**：`Bootstrap` 防御性再裁剪一次（旧客户端上传未过滤快照也安全）；`EnsureRegistryTablesReport` 在打开项目时裁剪已有旧基线并置 `changed` 触发 sidecar 摘要刷新；硬删除表的删除写入 durable purge marker，在下次提供基线或 rebaseline 前由 `ApplyPendingBaselinePurges` 批量从基线移除对应行/修订并刷新 sidecar；raw snapshots 的旧文件待 R1 管理员角色收紧下载（新上传已经客户端过滤）。

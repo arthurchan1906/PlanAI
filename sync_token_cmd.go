@@ -8,6 +8,8 @@ import (
 
 	pmdb "aipmc/db"
 	syncpkg "aipmc/sync"
+
+	"golang.org/x/term"
 )
 
 // syncTokenCommand implements `aipmc sync token set|clear|status`.
@@ -120,17 +122,50 @@ func syncTokenCommand(args []string) int {
 // AIPMC_MASTER_PASSWORD is set (non-interactive CLI/systemd use). Without the
 // env var the store stays locked; callers need an unlocked credential store.
 func unlockCredentialsFromEnv(profile string) {
+	_ = unlockCredentials(profile, false)
+}
+
+// unlockCredentialsInteractive unlocks the profile from AIPMC_MASTER_PASSWORD
+// or, in an interactive terminal, prompts for the master password once. It
+// returns a clear error when the store is locked and cannot be unlocked
+// non-interactively.
+func unlockCredentialsInteractive(profile string) error {
+	return unlockCredentials(profile, true)
+}
+
+func unlockCredentials(profile string, allowPrompt bool) error {
 	if profile == "" {
 		profile = "default"
 	}
+	if pmdb.IsUnlocked() || !pmdb.CredentialsExistForProfile(profile) {
+		return nil
+	}
 	pw := os.Getenv("AIPMC_MASTER_PASSWORD")
-	if pw == "" || pmdb.IsUnlocked() || !pmdb.CredentialsExistForProfile(profile) {
-		return
+	if pw == "" {
+		if !allowPrompt {
+			return nil
+		}
+		if !term.IsTerminal(int(os.Stdin.Fd())) {
+			return fmt.Errorf("credential store profile %q is locked: set AIPMC_MASTER_PASSWORD or run in an interactive terminal (or pass --token)", profile)
+		}
+		fmt.Fprintf(os.Stderr, "Master password for credentials (%s): ", profile)
+		b, err := pmdb.PromptPassword()
+		fmt.Fprintln(os.Stderr)
+		if err != nil {
+			return fmt.Errorf("read master password: %w", err)
+		}
+		pw = string(b)
 	}
-	if st, err := pmdb.LoadCredentialsProfile([]byte(pw), profile); err == nil && st != nil {
-		st.UnlockSession([]byte(pw))
-		pmdb.SetCredentialStore(st)
+	st, err := pmdb.LoadCredentialsProfile([]byte(pw), profile)
+	if err != nil {
+		return fmt.Errorf("unlock credentials: %w", err)
 	}
+	if st == nil {
+		return fmt.Errorf("credential store profile %q could not be unlocked", profile)
+	}
+	st.UnlockSession([]byte(pw))
+	pmdb.SetCredentialStore(st)
+	return nil
 }
 
 // syncMasterPassword resolves the master password for the credential store:

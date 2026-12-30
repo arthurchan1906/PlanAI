@@ -10,9 +10,11 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -183,6 +185,40 @@ func Run(ctx context.Context, opts Options) error {
 	}
 }
 
+// isStaticTokenReportError reports the server's refusal to accept a heartbeat
+// from a static admin token (allowed for sync push/pull, but not a device
+// credential). The server normally answers 403 "device credential required";
+// we also recognize any 403 when the effective token is not a device token
+// (tokens issued by aipmc-server always use the aipm_dev_ prefix). This is not
+// a sync failure: sync succeeded, only the advisory heartbeat is unavailable.
+func isStaticTokenReportError(client *syncpkg.Client, err error) bool {
+	var ae *syncpkg.APIError
+	if !errors.As(err, &ae) || ae.StatusCode != http.StatusForbidden {
+		return false
+	}
+	if strings.Contains(strings.ToLower(ae.Message), "device credential required") {
+		return true
+	}
+	if client == nil {
+		return false
+	}
+	token := strings.TrimSpace(client.Token)
+	if client.TokenFn != nil {
+		if t := strings.TrimSpace(client.TokenFn()); t != "" {
+			token = t
+		}
+	}
+	return token != "" && !strings.HasPrefix(token, "aipm_dev_")
+}
+
+func logReportError(client *syncpkg.Client, projectID string, err error, logf func(string, ...any)) {
+	if isStaticTokenReportError(client, err) {
+		logf("daemon: report skipped project=%s: heartbeats require a device credential (static admin token cannot report; use a device token for heartbeats)", projectID)
+		return
+	}
+	logf("daemon: report project=%s err=%v", projectID, err)
+}
+
 func classifyError(err error) string {
 	if err == nil {
 		return ""
@@ -267,12 +303,12 @@ func runOnce(ctx context.Context, p Project, opts Options, logf func(string, ...
 	_, rerr := client.Report(rctx, cfg.ProjectID, rep)
 	cancel()
 	if rerr != nil {
-		logf("daemon: report project=%s err=%v", cfg.ProjectID, rerr)
+		logReportError(client, cfg.ProjectID, rerr, logf)
 	}
 	if syncErr != nil {
 		return syncErr
 	}
-	if rerr != nil {
+	if rerr != nil && !isStaticTokenReportError(client, rerr) {
 		return fmt.Errorf("report: %w", rerr)
 	}
 	if st.Pushed+pulled(st) > 0 {
@@ -446,7 +482,7 @@ func (r *runner) reportOnce() {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	if _, err := r.client.Report(ctx, r.project.ProjectID, rep); err != nil {
-		r.logf("daemon: report project=%s err=%v", r.project.ProjectID, err)
+		logReportError(r.client, r.project.ProjectID, err, r.logf)
 	}
 }
 

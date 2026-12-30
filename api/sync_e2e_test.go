@@ -94,6 +94,9 @@ func (f *fakeSyncServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		db, err := sql.Open("sqlite", tmp)
 		if err == nil {
 			_, err = db.Exec("UPDATE _aipmc_sync_state SET cursor=1 WHERE id=1")
+			if err == nil {
+				_, err = db.Exec("UPDATE _aipmc_snapshot_meta SET value='1' WHERE key='cursor_seq'")
+			}
 			db.Close()
 		}
 		if err != nil {

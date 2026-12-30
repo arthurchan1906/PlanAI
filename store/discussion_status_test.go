@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	pmdb "aipmc/db"
 )
@@ -72,6 +73,67 @@ func TestUpdateAgentStatusExplicitWins(t *testing.T) {
 	}
 	if len(sessions) != 1 || sessions[0].Status != "显式声明：正在写 L2 聚类" {
 		t.Errorf("explicit status lost: %+v", sessions)
+	}
+}
+
+// Regression: an explicit agent status update during a sync bind/restore
+// maintenance window must wait for the transient window (like LogDiscussion)
+// rather than failing immediately and dropping the status declaration.
+func TestUpdateAgentStatusRetriesDuringMaintenance(t *testing.T) {
+	setupDailyDB(t)
+	if _, err := ReadDiscussions(ReadDiscussionsOpts{LastN: 5}); err != nil {
+		t.Fatalf("bootstrap: %v", err)
+	}
+	dbPath, err := pmdb.FindPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	lock, err := pmdb.BeginMaintenance(dbPath, "test bind replace")
+	if err != nil {
+		t.Fatalf("BeginMaintenance: %v", err)
+	}
+	released := false
+	release := func() {
+		if !released {
+			released = true
+			if err := lock.Release(); err != nil {
+				t.Errorf("Release: %v", err)
+			}
+		}
+	}
+	t.Cleanup(release)
+
+	done := make(chan error, 1)
+	go func() {
+		done <- UpdateAgentStatus("codex-cli", "sess-maint", "维护窗口期间的显式状态", "")
+	}()
+	select {
+	case err := <-done:
+		t.Fatalf("UpdateAgentStatus returned while maintenance active (should retry): %v", err)
+	case <-time.After(120 * time.Millisecond):
+	}
+	release()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("UpdateAgentStatus after maintenance: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("UpdateAgentStatus did not complete after maintenance released")
+	}
+
+	db, err := pmdb.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var status string
+	var explicit int
+	if err := db.QueryRow(`SELECT status, explicit FROM agent_status WHERE session_id='sess-maint'`).Scan(&status, &explicit); err != nil {
+		t.Fatalf("status row missing: %v", err)
+	}
+	if status != "维护窗口期间的显式状态" || explicit != 1 {
+		t.Fatalf("status=%q explicit=%d, want explicit declaration", status, explicit)
 	}
 }
 

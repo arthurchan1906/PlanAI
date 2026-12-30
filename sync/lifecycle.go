@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -186,6 +187,13 @@ func EnableSync(ctx context.Context, opts EnableOptions) (EnableResult, error) {
 		if !ownBaseline && !resumingOwn {
 			return res, fmt.Errorf("server already has a baseline for project %s (baseline_seq=%d, baseline_epoch=%d) that this device did not create or that has been rebaselined; run `aipmc sync bind --project-id %s` to join (your local data is archived after confirmation)", opts.ProjectID, st.BaselineSeq, st.BaselineEpoch, opts.ProjectID)
 		}
+		// A device whose local cursor is behind the server baseline_seq must not
+		// fall through to InitLocal: that resets cursor/revisions to baseline and
+		// silently skips intermediate changes (or overwrites local data). Require
+		// an explicit rejoin via bind.
+		if ownBaseline && local.Cursor < st.BaselineSeq {
+			return res, fmt.Errorf("local sync cursor %d is behind server baseline_seq %d for project %s; run `aipmc sync bind --project-id %s` to rejoin (refusing to reset local sync state)", local.Cursor, st.BaselineSeq, opts.ProjectID, opts.ProjectID)
+		}
 		if cfg.Enabled && local.Enabled && sameEpoch && cfg.BaselineSeq == st.BaselineSeq && local.Cursor >= st.BaselineSeq {
 			res.AlreadyReady = true
 			// Persist a newly adopted server-identity pin for bindings created
@@ -306,6 +314,12 @@ func DisableSync(db *sql.DB, projectRoot string) error {
 		return errors.New("finish pending sync enable before disabling capture, or run `aipmc sync disable --abort-pending` to cancel it")
 	}
 
+	// Record hashes of key-capture rows before capture stops so edits made to
+	// existing discussion_log/task_notes rows while disabled are detected on
+	// resume (key tables have no base_json revision).
+	if err := pmdb.SnapshotPausedKeyHashes(db); err != nil {
+		return fmt.Errorf("snapshot paused key rows: %w", err)
+	}
 	if _, err := db.Exec("UPDATE _aipmc_sync_state SET enabled=0 WHERE id=1"); err != nil {
 		return err
 	}
@@ -580,10 +594,50 @@ func Bind(ctx context.Context, opts BindOptions) (BindResult, error) {
 		bdb.Close()
 		return res, fmt.Errorf("baseline schema v%d is not supported by this binary (supported v10–v%d)", baseVersion, SchemaVersion)
 	}
+	fail := func(err error) (BindResult, error) {
+		bdb.Close()
+		return res, err
+	}
 	var baseCursor int64
 	if err := bdb.QueryRow("SELECT cursor FROM _aipmc_sync_state WHERE id=1").Scan(&baseCursor); err != nil {
-		bdb.Close()
-		return res, fmt.Errorf("baseline sync state: %w", err)
+		return fail(fmt.Errorf("baseline sync state: %w", err))
+	}
+	if baseCursor != st.BaselineSeq {
+		return fail(fmt.Errorf("baseline cursor %d != server baseline_seq %d", baseCursor, st.BaselineSeq))
+	}
+	// Verify the baseline was generated for this project/snapshot/generation
+	// instead of trusting the status response alone (a wrong/forged baseline
+	// must never be installed as this project's data).
+	metaVals := map[string]string{}
+	mrows, merr := bdb.Query(`SELECT key, value FROM _aipmc_snapshot_meta WHERE key IN ('project_id','snapshot_id','cursor_seq')`)
+	if merr != nil {
+		return fail(fmt.Errorf("baseline missing snapshot metadata: %w", merr))
+	}
+	for mrows.Next() {
+		var k, v string
+		if err := mrows.Scan(&k, &v); err != nil {
+			mrows.Close()
+			return fail(fmt.Errorf("baseline snapshot metadata: %w", err))
+		}
+		metaVals[k] = v
+	}
+	if err := mrows.Err(); err != nil {
+		mrows.Close()
+		return fail(fmt.Errorf("baseline snapshot metadata: %w", err))
+	}
+	mrows.Close()
+	if metaVals["project_id"] != opts.ProjectID {
+		return fail(fmt.Errorf("baseline project_id %q does not match requested project %q", metaVals["project_id"], opts.ProjectID))
+	}
+	if metaVals["snapshot_id"] == "" {
+		return fail(errors.New("baseline snapshot_id metadata is missing"))
+	}
+	if st.BaselineSnapshotID != "" && metaVals["snapshot_id"] != st.BaselineSnapshotID {
+		return fail(fmt.Errorf("baseline snapshot_id %q does not match server status %q", metaVals["snapshot_id"], st.BaselineSnapshotID))
+	}
+	metaCursor, perr := strconv.ParseInt(metaVals["cursor_seq"], 10, 64)
+	if perr != nil || metaCursor != st.BaselineSeq {
+		return fail(fmt.Errorf("baseline snapshot cursor_seq %q does not match server baseline_seq %d", metaVals["cursor_seq"], st.BaselineSeq))
 	}
 	baseCounts, baseTotal, cerr := BusinessCounts(bdb)
 	bdb.Close()

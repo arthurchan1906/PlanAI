@@ -138,6 +138,12 @@ func TestCreateSnapshotStripsNonSharedData(t *testing.T) {
 	if n := countOn(t, sdb, `SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='fts5_index'`); n != 1 {
 		t.Fatal("fts5_index virtual table should be kept (empty)")
 	}
+	// Shadow tables must be freshly recreated (no content/segment tombstones).
+	for _, q := range []string{`SELECT COUNT(*) FROM fts5_index_content`, `SELECT COUNT(*) FROM fts5_index_idx`} {
+		if n := countOn(t, sdb, q); n != 0 {
+			t.Fatalf("FTS shadow table not clean (%s = %d)", q, n)
+		}
+	}
 
 	// The live database is untouched.
 	live, err := pmdb.OpenPath(dbPath)

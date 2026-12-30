@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -34,6 +36,81 @@ func credentialsPath(profile string) string {
 		profile = "default"
 	}
 	return filepath.Join(credentialsDir(), profile)
+}
+
+const maxProfileNameLen = 64
+
+var profileNamePattern = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
+
+// ValidateProfileName rejects profile names that could escape credentials.d
+// (path separators, "..", absolute paths, control characters) or produce
+// ambiguous/oversized filenames. Empty profile is rejected: callers that allow
+// a default must normalize it first.
+func ValidateProfileName(name string) error {
+	if name == "" {
+		return errors.New("profile name required")
+	}
+	if len(name) > maxProfileNameLen {
+		return fmt.Errorf("profile name is too long (max %d characters)", maxProfileNameLen)
+	}
+	if name == "." || name == ".." {
+		return fmt.Errorf("invalid profile name %q", name)
+	}
+	if !profileNamePattern.MatchString(name) {
+		return fmt.Errorf("invalid profile name %q: use only letters, digits, '_', '.', '-'", name)
+	}
+	return nil
+}
+
+func normalizeProfileName(profile string) string {
+	if profile == "" {
+		return "default"
+	}
+	return profile
+}
+
+// pathWithin reports whether target is inside root (or equal to it).
+func pathWithin(root, target string) bool {
+	rel, err := filepath.Rel(root, target)
+	if err != nil || filepath.IsAbs(rel) {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
+// credentialsFilePath validates a profile name and resolves its file path,
+// enforcing that the final path stays inside credentials.d and is not a
+// symlink. The dispatch layer uses this before handing the profile to the
+// encryption implementation.
+func credentialsFilePath(profile string) (string, error) {
+	name := normalizeProfileName(profile)
+	if err := ValidateProfileName(name); err != nil {
+		return "", err
+	}
+	dir := credentialsDir()
+	path := filepath.Join(dir, name)
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return "", err
+	}
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	if !pathWithin(absDir, absPath) {
+		return "", fmt.Errorf("profile path escapes credentials directory")
+	}
+	if fi, lerr := os.Lstat(path); lerr == nil {
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("profile %q must not be a symlink", name)
+		}
+		if !fi.Mode().IsRegular() {
+			return "", fmt.Errorf("profile %q is not a regular file", name)
+		}
+	} else if !os.IsNotExist(lerr) {
+		return "", lerr
+	}
+	return path, nil
 }
 
 // CredentialStore holds decrypted provider→API-key mappings in memory.
@@ -248,7 +325,11 @@ func (c *CredentialStore) List() []string {
 
 // CredentialsExistForProfile returns true if the profile file exists.
 func CredentialsExistForProfile(profile string) bool {
-	_, err := os.Stat(credentialsPath(profile))
+	path, err := credentialsFilePath(profile)
+	if err != nil {
+		return false
+	}
+	_, err = os.Stat(path)
 	return err == nil
 }
 
@@ -285,8 +366,9 @@ func LoadCredentials(password []byte) (*CredentialStore, error) {
 
 // LoadCredentialsProfile reads and decrypts a specific profile.
 func LoadCredentialsProfile(password []byte, profile string) (*CredentialStore, error) {
-	if profile == "" {
-		profile = "default"
+	profile = normalizeProfileName(profile)
+	if _, err := credentialsFilePath(profile); err != nil {
+		return nil, err
 	}
 	// Hand the implementation a private copy so it can wipe its buffer
 	// without destroying caller-owned slices (e.g. a password reused for
@@ -311,8 +393,9 @@ func SaveCredentials(store *CredentialStore, password []byte) error {
 
 // SaveCredentialsToProfile encrypts and writes to a specific profile.
 func SaveCredentialsToProfile(store *CredentialStore, password []byte, profile string) error {
-	if profile == "" {
-		profile = "default"
+	profile = normalizeProfileName(profile)
+	if _, err := credentialsFilePath(profile); err != nil {
+		return err
 	}
 	// Private copy again: CredentialStore.SaveToFile passes sessionKey in,
 	// and the CGO implementation wipes the buffer it receives. Without a
@@ -349,8 +432,9 @@ func ChangePassword(oldPass, newPass []byte) error {
 
 // ChangePasswordForProfile decrypts a specific profile with old password, re-encrypts with new password.
 func ChangePasswordForProfile(oldPass, newPass []byte, profile string) error {
-	if profile == "" {
-		profile = "default"
+	profile = normalizeProfileName(profile)
+	if err := ValidateProfileName(profile); err != nil {
+		return err
 	}
 	store, err := LoadCredentialsProfile(oldPass, profile)
 	if err != nil {
@@ -365,7 +449,7 @@ func ChangePasswordForProfile(oldPass, newPass []byte, profile string) error {
 
 // ── Profile management (no persistent "active" profile) ───────────────────
 
-// ListProfiles returns all profile names found in credentials.d/.
+// ListProfiles returns all valid profile names found in credentials.d/.
 func ListProfiles() []string {
 	dir := credentialsDir()
 	entries, err := os.ReadDir(dir)
@@ -374,7 +458,10 @@ func ListProfiles() []string {
 	}
 	var names []string
 	for _, e := range entries {
-		if e.IsDir() {
+		if e.IsDir() || e.Type()&os.ModeSymlink != 0 {
+			continue
+		}
+		if ValidateProfileName(e.Name()) != nil {
 			continue
 		}
 		names = append(names, e.Name())
@@ -388,7 +475,10 @@ func CreateProfile(name, password string) error {
 	if name == "" {
 		return fmt.Errorf("profile name required")
 	}
-	path := credentialsPath(name)
+	path, err := credentialsFilePath(name)
+	if err != nil {
+		return err
+	}
 	if _, err := os.Stat(path); err == nil {
 		return fmt.Errorf("profile %q already exists", name)
 	}
@@ -401,7 +491,10 @@ func DeleteProfile(name string) error {
 	if name == "" || name == "default" {
 		return fmt.Errorf("cannot delete built-in profile %q", name)
 	}
-	path := credentialsPath(name)
+	path, err := credentialsFilePath(name)
+	if err != nil {
+		return err
+	}
 	if _, err := os.Stat(path); os.IsNotExist(err) {
 		return fmt.Errorf("profile %q does not exist", name)
 	}
@@ -409,8 +502,13 @@ func DeleteProfile(name string) error {
 }
 
 // CredentialsPathForProfile returns the filesystem path for a named profile.
+// It returns "" for an invalid profile name.
 func CredentialsPathForProfile(name string) string {
-	return credentialsPath(name)
+	path, err := credentialsFilePath(name)
+	if err != nil {
+		return ""
+	}
+	return path
 }
 
 // legacyCredentialsExist checks for the old ~/.aipmc/credentials file.

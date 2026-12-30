@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"log"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 
@@ -262,10 +261,13 @@ func (s *Server) handlePostConfig(w http.ResponseWriter, body map[string]any) {
 
 	// Reload proxy config if proxy is running (best-effort, ignore errors)
 	go func() {
-		http.Post(
-			fmt.Sprintf("http://127.0.0.1:%d/__proxy/reload?token=%s", gcfg.ProxyPort, url.QueryEscape(proxy.LocalToken())),
-			"application/json", nil,
-		)
+		req, err := http.NewRequest("POST", fmt.Sprintf("http://127.0.0.1:%d/__proxy/reload", gcfg.ProxyPort), nil)
+		if err != nil {
+			return
+		}
+		req.Header.Set("Authorization", "Bearer "+proxy.LocalToken())
+		req.Header.Set("Content-Type", "application/json")
+		_, _ = http.DefaultClient.Do(req)
 	}()
 
 	web.SendJSON(w, map[string]any{"ok": true, "ai_enabled": cfg.AIEndpoint != ""})
@@ -293,9 +295,22 @@ func credentialKeyList() map[string]bool {
 // Actions: unlock, lock, init, set, delete, passwd, list-profiles, create-profile, delete-profile
 func (s *Server) handleCredentials(w http.ResponseWriter, body map[string]any) {
 	action, _ := body["action"].(string)
-	profile, _ := body["profile"].(string)
+	rawProfile, _ := body["profile"].(string)
+	profile := rawProfile
 	if profile == "" {
 		profile = "default"
+	}
+	// Profile names are used in credentials.d filenames: validate at the API
+	// boundary too so traversal attempts get a clear 400 instead of touching
+	// arbitrary files (the store layer also validates centrally).
+	switch action {
+	case "create-profile", "delete-profile", "list-profiles":
+		// These actions read the profile name separately below.
+	default:
+		if err := pmdb.ValidateProfileName(profile); err != nil {
+			web.SendError(w, 400, err.Error())
+			return
+		}
 	}
 
 	switch action {
@@ -438,6 +453,10 @@ func (s *Server) handleCredentials(w http.ResponseWriter, body map[string]any) {
 			web.SendError(w, 400, "profile name and password required")
 			return
 		}
+		if err := pmdb.ValidateProfileName(name); err != nil {
+			web.SendError(w, 400, err.Error())
+			return
+		}
 		if err := pmdb.CreateProfile(name, password); err != nil {
 			web.SendError(w, 409, err.Error())
 			return
@@ -448,6 +467,10 @@ func (s *Server) handleCredentials(w http.ResponseWriter, body map[string]any) {
 		name, _ := body["profile"].(string)
 		if name == "" {
 			web.SendError(w, 400, "profile name required")
+			return
+		}
+		if err := pmdb.ValidateProfileName(name); err != nil {
+			web.SendError(w, 400, err.Error())
 			return
 		}
 		if err := pmdb.DeleteProfile(name); err != nil {

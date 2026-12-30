@@ -1667,10 +1667,7 @@ func ResumeSyncCapture(d *sql.DB, cursor int64) error {
 	if n != 1 {
 		return errors.New("sync state changed during resume")
 	}
-	if err := enqueueV14History(tx); err != nil {
-		return err
-	}
-	if err := enqueueV16History(tx); err != nil {
+	if err := reconcilePausedLocalSync(tx); err != nil {
 		return err
 	}
 	return tx.Commit()

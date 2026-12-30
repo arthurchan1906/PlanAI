@@ -109,7 +109,21 @@ type Client struct {
 }
 
 func NewClient(baseURL, token string) *Client {
-	return &Client{BaseURL: strings.TrimRight(baseURL, "/"), Token: token, HTTP: &http.Client{Timeout: 30 * time.Second}}
+	return &Client{BaseURL: strings.TrimRight(baseURL, "/"), Token: token, HTTP: newSyncHTTPClient()}
+}
+
+// newSyncHTTPClient bounds connection setup and response-header wait, but not
+// the total request duration: baseline/backup transfers and large chunked
+// pushes can legitimately stream for minutes on a slow link or a large DB.
+func newSyncHTTPClient() *http.Client {
+	tr, ok := http.DefaultTransport.(*http.Transport)
+	if !ok {
+		tr = &http.Transport{}
+	} else {
+		tr = tr.Clone()
+	}
+	tr.ResponseHeaderTimeout = 120 * time.Second
+	return &http.Client{Transport: tr}
 }
 
 // SetExpectedInstance pins the server identity this client asserts on every

@@ -177,11 +177,17 @@ func copyUpstreamHeadersWithAuth(dst http.Header, src http.Header, apiKey string
 		dst.Set("X-Api-Key", apiKey)
 	} else {
 		// No route-resolved key — forward the agent's own auth headers as-is.
+		// Gemini clients authenticate with X-Goog-Api-Key (extractAPIKey reads
+		// it); dropping it here made unified/upstream Gemini requests lose
+		// authentication.
 		if auth := src.Get("Authorization"); auth != "" {
 			dst.Set("Authorization", auth)
 		}
 		if k := src.Get("X-Api-Key"); k != "" {
 			dst.Set("X-Api-Key", k)
+		}
+		if k := src.Get("X-Goog-Api-Key"); k != "" {
+			dst.Set("X-Goog-Api-Key", k)
 		}
 	}
 }
