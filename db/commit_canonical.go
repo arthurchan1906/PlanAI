@@ -507,8 +507,12 @@ func remapGraphCommitRefs(tx *sql.Tx, oldID, newID string) error {
 					return derr
 				}
 			case errors.Is(err, sql.ErrNoRows):
-				if _, uerr := tx.Exec(`UPDATE graph_edges SET source_type=?, source_id=?, target_type=?, target_id=? WHERE id=?`,
-					ns, nsi, nt, nti, e.id); uerr != nil {
+				var edgeKey string
+				if kerr := tx.QueryRow("SELECT json_array(?, ?, ?, ?, ?)", ns, nsi, e.et, nt, nti).Scan(&edgeKey); kerr != nil {
+					return kerr
+				}
+				if _, uerr := tx.Exec(`UPDATE graph_edges SET id=?, source_type=?, source_id=?, target_type=?, target_id=? WHERE id=?`,
+					CanonicalGraphEdgeID(edgeKey), ns, nsi, nt, nti, e.id); uerr != nil {
 					return uerr
 				}
 			default:

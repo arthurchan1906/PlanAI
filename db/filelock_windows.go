@@ -20,12 +20,19 @@ type registryLock struct {
 // acquireRegistryLockNonBlocking is the non-blocking variant: it returns
 // ErrLockHeld instead of waiting when another process (or handle) holds the lock.
 func acquireRegistryLockNonBlocking(path string) (*registryLock, error) {
+	return tryFileLock(path, true)
+}
+
+func tryFileLock(path string, exclusive bool) (*registryLock, error) {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0644)
 	if err != nil {
 		return nil, err
 	}
 	l := &registryLock{f: f}
-	flags := uint32(windows.LOCKFILE_EXCLUSIVE_LOCK | windows.LOCKFILE_FAIL_IMMEDIATELY)
+	flags := uint32(windows.LOCKFILE_FAIL_IMMEDIATELY)
+	if exclusive {
+		flags |= windows.LOCKFILE_EXCLUSIVE_LOCK
+	}
 	if err := windows.LockFileEx(windows.Handle(f.Fd()), flags, 0, 1, 0, &l.overlapped); err != nil {
 		f.Close()
 		if errors.Is(err, windows.ERROR_LOCK_VIOLATION) {

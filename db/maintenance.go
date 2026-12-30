@@ -32,12 +32,16 @@ type MaintenanceInfo struct {
 type MaintenanceError struct {
 	DBPath string
 	Info   *MaintenanceInfo
+	Busy   bool
 }
 
 func (e *MaintenanceError) Error() string {
 	if e.Info != nil && e.Info.PID != 0 {
 		return fmt.Sprintf("database %s is under maintenance (pid %d, since %s, reason %q); retry after maintenance finishes",
 			e.DBPath, e.Info.PID, e.Info.StartedAt, e.Info.Reason)
+	}
+	if e.Busy {
+		return fmt.Sprintf("database %s is in use; stop project clients before binding", e.DBPath)
 	}
 	return fmt.Sprintf("database %s is under maintenance; retry after maintenance finishes", e.DBPath)
 }
@@ -52,35 +56,10 @@ func MaintenanceLockPath(dbPath string) string {
 	return dbPath + maintenanceLockSuffix
 }
 
-// ownedMaintenance tracks database paths for which this process currently
-// holds the maintenance lock. The maintenance owner itself is allowed to open
-// the database during the operation (e.g. Bind upgrading/reopening the newly
-// installed baseline).
-var (
-	ownedMaintenanceMu sync.Mutex
-	ownedMaintenance   = map[string]int{}
-)
-
-func maintenanceOwnedByThisProcess(dbPath string) bool {
-	ownedMaintenanceMu.Lock()
-	defer ownedMaintenanceMu.Unlock()
-	return ownedMaintenance[dbPath] > 0
-}
-
-func markMaintenanceOwned(dbPath string) {
-	ownedMaintenanceMu.Lock()
-	ownedMaintenance[dbPath]++
-	ownedMaintenanceMu.Unlock()
-}
-
-func unmarkMaintenanceOwned(dbPath string) {
-	ownedMaintenanceMu.Lock()
-	if ownedMaintenance[dbPath] <= 1 {
-		delete(ownedMaintenance, dbPath)
-	} else {
-		ownedMaintenance[dbPath]--
-	}
-	ownedMaintenanceMu.Unlock()
+// IsMaintenance reports whether err is or wraps a *MaintenanceError.
+func IsMaintenance(err error) bool {
+	var me *MaintenanceError
+	return errors.As(err, &me)
 }
 
 func readMaintenanceInfo(marker string) *MaintenanceInfo {
@@ -103,9 +82,7 @@ func CheckNotInMaintenance(dbPath string) error {
 	if dbPath == "" || dbPath == ":memory:" {
 		return nil
 	}
-	if maintenanceOwnedByThisProcess(dbPath) {
-		return nil
-	}
+
 	marker := MaintenanceMarkerPath(dbPath)
 	if _, err := os.Stat(marker); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -138,6 +115,8 @@ func CheckNotInMaintenance(dbPath string) error {
 type MaintenanceLock struct {
 	dbPath   string
 	lock     *registryLock
+	mu       sync.Mutex
+	active   int
 	released bool
 }
 
@@ -151,10 +130,14 @@ func BeginMaintenance(dbPath, reason string) (*MaintenanceLock, error) {
 	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
 		return nil, err
 	}
+	if fi, err := os.Lstat(dbPath); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return nil, errors.New("maintenance requires the real database path, not a symlink")
+	}
+	// Close idle cached connections first. Checked-out ones keep their shared lock.
+	invalidateSharedPath(dbPath)
 	lock, err := acquireRegistryLockNonBlocking(MaintenanceLockPath(dbPath))
 	if errors.Is(err, ErrLockHeld) {
-		marker := MaintenanceMarkerPath(dbPath)
-		return nil, &MaintenanceError{DBPath: dbPath, Info: readMaintenanceInfo(marker)}
+		return nil, &MaintenanceError{DBPath: dbPath, Info: readMaintenanceInfo(MaintenanceMarkerPath(dbPath)), Busy: true}
 	}
 	if err != nil {
 		return nil, fmt.Errorf("acquire maintenance lock: %w", err)
@@ -176,24 +159,28 @@ func BeginMaintenance(dbPath, reason string) (*MaintenanceLock, error) {
 		lock.release()
 		return nil, fmt.Errorf("install maintenance marker: %w", err)
 	}
-	// Evict any in-process cached Shared connection so future opens go through
-	// the maintenance check and existing pool is closed before replacement.
-	invalidateSharedPath(dbPath)
-	markMaintenanceOwned(dbPath)
 	return &MaintenanceLock{dbPath: dbPath, lock: lock}, nil
 }
 
 // Release removes the marker and releases the OS lock. Safe to call twice.
 func (m *MaintenanceLock) Release() error {
-	if m == nil || m.released {
+	if m == nil {
 		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.released {
+		return nil
+	}
+	if m.active != 0 {
+		return errors.New("close maintenance connections before releasing lock")
 	}
 	m.released = true
 	var firstErr error
 	if err := os.Remove(MaintenanceMarkerPath(m.dbPath)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		firstErr = err
 	}
-	unmarkMaintenanceOwned(m.dbPath)
+
 	m.lock.release()
 	return firstErr
 }

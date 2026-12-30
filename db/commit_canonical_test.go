@@ -94,7 +94,14 @@ func TestMigrateCommitCanonicalIDsRewritesAllReferences(t *testing.T) {
 	assertSame("SELECT commit_id FROM bugs WHERE id='bug-1'", canonical)
 	assertSame("SELECT entity_id FROM events WHERE id='evt-1'", canonical)
 	assertSame("SELECT entity_id FROM thread_items WHERE thread_id='th-1'", canonical)
-	assertSame("SELECT target_id FROM graph_edges WHERE id='ge-1'", canonical)
+	assertSame("SELECT target_id FROM graph_edges WHERE source_type='session' AND source_id='s-1'", canonical)
+	var geKey, geID string
+	if err := d.QueryRow("SELECT json_array(source_type,source_id,edge_type,target_type,target_id), id FROM graph_edges WHERE source_type='session' AND source_id='s-1'").Scan(&geKey, &geID); err != nil {
+		t.Fatal(err)
+	}
+	if geID != CanonicalGraphEdgeID(geKey) {
+		t.Fatalf("graph edge id = %q, want canonical %q", geID, CanonicalGraphEdgeID(geKey))
+	}
 	assertSame("SELECT source_id FROM links WHERE source_type='commit'", canonical)
 	var linkKey, linkID string
 	if err := d.QueryRow("SELECT json_array(source_type,source_id,relation,target_type,target_id), id FROM links WHERE source_type='commit'").Scan(&linkKey, &linkID); err != nil {

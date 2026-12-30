@@ -2,7 +2,7 @@ package main
 
 import (
 	"bufio"
-	"database/sql"
+
 	"encoding/json"
 	"fmt"
 	"os"
@@ -336,7 +336,7 @@ func scanDiscussionDBs(dbPaths []string, sinceISO, untilISO string) (map[string]
 		if err := pmdb.CheckNotInMaintenance(dbPath); err != nil {
 			continue
 		}
-		d, err := sql.Open("sqlite", dbPath+"?mode=ro")
+		d, err := pmdb.OpenProjectSQL(dbPath, "?mode=ro")
 		if err != nil {
 			continue
 		}

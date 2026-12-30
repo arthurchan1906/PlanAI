@@ -29,11 +29,19 @@ func acquireRegistryLock(path string) (*registryLock, error) {
 // ErrLockHeld instead of waiting when another process (or another open file
 // description) holds the lock.
 func acquireRegistryLockNonBlocking(path string) (*registryLock, error) {
+	return tryFileLock(path, true)
+}
+
+func tryFileLock(path string, exclusive bool) (*registryLock, error) {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0644)
 	if err != nil {
 		return nil, err
 	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	mode := syscall.LOCK_SH
+	if exclusive {
+		mode = syscall.LOCK_EX
+	}
+	if err := syscall.Flock(int(f.Fd()), mode|syscall.LOCK_NB); err != nil {
 		f.Close()
 		if err == syscall.EWOULDBLOCK || err == syscall.EAGAIN {
 			return nil, ErrLockHeld

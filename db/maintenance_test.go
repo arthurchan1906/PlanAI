@@ -55,7 +55,7 @@ func makeSchemaCurrentDB(t *testing.T, path string) {
 	}
 }
 
-func TestMaintenanceOwnedProcessCanOpenAndReleases(t *testing.T) {
+func TestMaintenanceOwnerCanOpenAndReleases(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "pmai.db")
 	makeSchemaCurrentDB(t, dbPath)
 
@@ -66,11 +66,11 @@ func TestMaintenanceOwnedProcessCanOpenAndReleases(t *testing.T) {
 	if _, err := os.Stat(MaintenanceMarkerPath(dbPath)); err != nil {
 		t.Fatalf("marker missing while lock held: %v", err)
 	}
-	if err := CheckNotInMaintenance(dbPath); err != nil {
-		t.Fatalf("owner process should pass check, got %v", err)
+	if err := CheckNotInMaintenance(dbPath); !errors.As(err, new(*MaintenanceError)) {
+		t.Fatalf("same-process check = %v", err)
 	}
 	// Owner is allowed to open (Bind reopens the freshly installed baseline).
-	d, err := OpenPath(dbPath)
+	d, err := lock.Open()
 	if err != nil {
 		t.Fatalf("OpenPath as maintenance owner: %v", err)
 	}
@@ -131,30 +131,14 @@ func TestMaintenanceBlocksCachedSharedConnection(t *testing.T) {
 	}
 	cmd := exec.Command(exe, "-test.run=TestMaintenanceHelperProcess", "-test.v")
 	cmd.Env = append(os.Environ(), maintHelperEnv+"="+dbPath)
-	stdin, _ := cmd.StdinPipe()
-	stdout, _ := cmd.StdoutPipe()
-	cmd.Stderr = os.Stderr
-	if err := cmd.Start(); err != nil {
+	out, err := cmd.CombinedOutput()
+	if err == nil || !strings.Contains(string(out), "is in use") {
+		t.Fatalf("expected blocked maintenance, got %v %s", err, out)
+	}
+	if err := d.Ping(); err != nil {
 		t.Fatal(err)
 	}
-	sc := bufio.NewScanner(stdout)
-	ready := false
-	for sc.Scan() {
-		if sc.Text() == "MAINT_READY" {
-			ready = true
-			break
-		}
-	}
-	if !ready {
-		t.Fatal("helper did not become ready")
-	}
-	// Cached Shared connection must not be handed out during maintenance.
-	if _, err := SharedProject(root); !errors.As(err, new(*MaintenanceError)) {
-		t.Fatalf("SharedProject during maintenance = %v, want *MaintenanceError", err)
-	}
-	fmt.Fprintln(stdin, "release")
-	stdin.Close()
-	cmd.Wait()
+	invalidateSharedPath(dbPath)
 	// After release a fresh Shared connection works again.
 	d2, err := SharedProject(root)
 	if err != nil {
@@ -241,4 +225,82 @@ func TestMaintenanceBlocksOtherProcessOpen(t *testing.T) {
 		t.Fatalf("OpenPath after release: %v", err)
 	}
 	d.Close()
+}
+
+func TestMaintenanceWaitsForPhysicalClose(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "pmai.db")
+	makeSchemaCurrentDB(t, path)
+	pool, err := OpenPath(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := pool.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := pool.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if m, err := BeginMaintenance(path, "busy"); !errors.As(err, new(*MaintenanceError)) {
+		if m != nil {
+			m.Release()
+		}
+		t.Fatalf("maintenance admitted with a checked-out connection: %v", err)
+	}
+	if _, err := conn.ExecContext(t.Context(), "CREATE TABLE still_live(id INTEGER)"); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	m, err := BeginMaintenance(path, "retry")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Release()
+	if d, err := OpenPath(path); !errors.As(err, new(*MaintenanceError)) {
+		if d != nil {
+			d.Close()
+		}
+		t.Fatalf("unrelated same-process open allowed: %v", err)
+	}
+}
+
+func TestMaintenanceBlocksLazyConnect(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "pmai.db")
+	makeSchemaCurrentDB(t, path)
+	pool, err := OpenProjectSQL(path, projectOptions)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	lock, err := BeginMaintenance(path, "before first Ping")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Release()
+	if err := pool.Ping(); !errors.As(err, new(*MaintenanceError)) {
+		t.Fatalf("delayed open during maintenance: %v", err)
+	}
+	owner, err := lock.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := lock.Release(); err == nil {
+		t.Fatal("released lock with live owner connection")
+	}
+	if err := owner.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := lock.Release(); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.Ping(); err != nil {
+		t.Fatal(err)
+	}
+	if d, err := lock.Open(); err == nil {
+		d.Close()
+		t.Fatal("released owner could reopen")
+	}
 }
