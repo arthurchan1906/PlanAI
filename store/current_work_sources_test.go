@@ -84,8 +84,6 @@ func TestWorkSourcesResolveExternalRuntimeAndKeepVerifiedBaseline(t *testing.T) 
 
 func TestWorkSourcesRecognizeLegacyStateAndEnforceTotalBudget(t *testing.T) {
 	t.Setenv("PMAI_HOME", "")
-	t.Setenv("PLANAI_HOME", "")
-	t.Setenv("PROJECT_OS_HOME", "")
 	project := t.TempDir()
 	runtimeDir := filepath.Join(project, ".pmai")
 	if err := os.Mkdir(runtimeDir, 0700); err != nil {
@@ -141,9 +139,7 @@ func TestWorkSourcesRecognizeLegacyStateAndEnforceTotalBudget(t *testing.T) {
 }
 
 func TestWorkSourcesStopAtNestedGitRoot(t *testing.T) {
-	for _, name := range []string{"PMAI_HOME", "PLANAI_HOME", "PROJECT_OS_HOME"} {
-		t.Setenv(name, "")
-	}
+	t.Setenv("PMAI_HOME", "")
 	outer := t.TempDir()
 	nested := filepath.Join(outer, "nested")
 	for _, dir := range []string{filepath.Join(outer, ".pmai"), nested, filepath.Join(nested, ".git")} {

@@ -8,8 +8,8 @@ import (
 	"testing"
 )
 
-// An AI_API_KEY provided via the environment must never be written back into
-// .pmai/config.json when unrelated settings are saved.
+// The legacy AI_API_KEY environment override has been removed: it must not be
+// merged into config or written back into .pmai/config.json when settings are saved.
 func TestLoadConfigDoesNotPersistEnvAIKey(t *testing.T) {
 	root := t.TempDir()
 	pmaiHome := filepath.Join(root, ".pmai")

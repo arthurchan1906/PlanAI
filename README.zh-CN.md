@@ -209,7 +209,7 @@ aipmc search|doctor|info|daily|session|thread|link|canon|event
 
 运行新版 `aipmc proxy` 或 `aipmc serve` 后打开 [本机用量看板](http://127.0.0.1:19530/proxy-usage)。自定义端口时，把地址中的 19530 换成实际代理端口。也可以从本机诊断页或 Proxy Inspector 进入。
 
-输入本机代理管理令牌（默认在 `~/.aipmc/proxy.token`，设置了 `AIPMC_PROXY_TOKEN` 时使用环境变量值）。请勿使用上游模型 API Key。页面每 30 秒刷新，可按今天、近 7 天、近 30 天以及 Agent 和模型筛选。
+输入本机代理管理令牌（位于 `~/.aipmc/proxy.token`）。请勿使用上游模型 API Key。页面每 30 秒刷新，可按今天、近 7 天、近 30 天以及 Agent 和模型筛选。
 
 - 按本机时间和当前系统用户汇总所有项目。Agent 按代理协议路径识别，例如 Chat Completions 归入 opencode，不代表已验证的调用身份。
 - 总量为输入加输出。缓存读取和写入包含在输入内，命中率为明确报告缓存的请求中读取的 Token 数除以这些请求的输入 Token 数。无用量的响应计入未计量次数。

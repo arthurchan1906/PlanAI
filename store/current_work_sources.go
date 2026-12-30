@@ -45,14 +45,11 @@ func workLocationFor(projectDir string) (workLocation, error) {
 		}
 	}
 	runtimeDir := filepath.Join(root, ".pmai")
-	for _, name := range []string{"PMAI_HOME", "PLANAI_HOME", "PROJECT_OS_HOME"} {
-		if value := os.Getenv(name); value != "" {
-			if !filepath.IsAbs(value) {
-				value = filepath.Join(root, value)
-			}
-			runtimeDir = filepath.Clean(value)
-			break
+	if value := os.Getenv("PMAI_HOME"); value != "" {
+		if !filepath.IsAbs(value) {
+			value = filepath.Join(root, value)
 		}
+		runtimeDir = filepath.Clean(value)
 	}
 	return workLocation{root: root, runtime: runtimeDir}, nil
 }

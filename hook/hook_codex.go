@@ -27,18 +27,7 @@ func ProcessCodexHook() {
 	now := time.Now().Format("2006-01-02T15:04:05.000")
 	data, _ := io.ReadAll(os.Stdin)
 
-	if os.Getenv("AIPM_DEBUG_HOOK") != "" {
-		dumpRawHook("codex", now, data)
-	}
-
-	isDebug := os.Getenv("AIPM_DEBUG_HOOK") != ""
-	logf := func(format string, args ...any) {
-		if !isDebug {
-			return
-		}
-		fmt.Fprintf(os.Stderr, "[aipm-codex %s] ", now)
-		fmt.Fprintf(os.Stderr, format+"\n", args...)
-	}
+	logf := func(string, ...any) {}
 	errf := func(format string, args ...any) {
 		fmt.Fprintf(os.Stderr, "[aipm-codex %s] ", now)
 		fmt.Fprintf(os.Stderr, format+"\n", args...)
@@ -202,37 +191,6 @@ func stripThoughtBlock(s string) string {
 		s = s[:start] + s[start+end+len("</thought>"):]
 	}
 	return strings.TrimSpace(s)
-}
-
-// dumpRawHook persists the raw hook JSON to .pmai/logs/ for debugging.
-// Always writes — no env var gate. This is essential for diagnosing
-// field-name mismatches and format changes across Codex versions.
-func dumpRawHook(platform, timestamp string, data []byte) {
-	// Find the project's .pmai dir for log storage.
-	// Fall back to os.TempDir if .pmai is not found.
-	logDir := hookLogDir()
-	os.MkdirAll(logDir, 0755)
-	logPath := filepath.Join(logDir, platform+"-hook.log")
-
-	f, err := os.OpenFile(logPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
-	if err != nil {
-		return
-	}
-	defer f.Close()
-
-	fmt.Fprintf(f, "=== [%s] len=%d ===\n", timestamp, len(data))
-	f.Write(data)
-	f.WriteString("\n=== END ===\n\n")
-}
-
-// hookLogDir returns the .pmai/logs directory for the current project,
-// or os.TempDir() as a fallback.
-func hookLogDir() string {
-	dir, err := pmdb.RuntimeDir()
-	if err == nil && dir != "" {
-		return filepath.Join(dir, "logs")
-	}
-	return filepath.Join(os.TempDir(), "aipm-hooks")
 }
 
 // shellQuote wraps s in double quotes only when it contains spaces.
@@ -773,7 +731,7 @@ func parseBashFileOp(cmd string) *fileOp {
 	return nil
 }
 
-// sedInPlace 判断 sed 命令是否显式原地修改（-i / -i'' / -i.bak / -i's/..'）。
+// sedInPlace 判断 sed 命令是否显式原地修改（-i / -i” / -i.bak / -i's/..'）。
 // 无 -i 的 sed（-n/-e/地址打印）只是读取，文件 op 归类 read。
 func sedInPlace(cmd string) bool {
 	parts := strings.Fields(cmd)

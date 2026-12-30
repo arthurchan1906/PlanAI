@@ -18,14 +18,25 @@ const wslRouteFile = "/proc/net/route"
 var (
 	wslModeOnce sync.Once
 	wslMode     string
+	// wsl2DetectOverride is a test hook for SetWSL2DetectForTest (nil in production).
+	wsl2DetectOverride func() bool
 )
+
+// SetWSL2DetectForTest overrides WSL2 detection for tests and returns a
+// restore function. Production detection relies on WSL_DISTRO_NAME and the
+// kernel release instead of environment toggles.
+func SetWSL2DetectForTest(fn func() bool) func() {
+	prev := wsl2DetectOverride
+	wsl2DetectOverride = fn
+	return func() { wsl2DetectOverride = prev }
+}
 
 // IsWSL2 reports whether the process runs inside a WSL2 distro. WSL1 is
 // deliberately excluded: it shares the Windows network namespace, so
 // localhost already reaches the host.
 func IsWSL2() bool {
-	if os.Getenv("AIPMC_FORCE_WSL") == "1" {
-		return true
+	if wsl2DetectOverride != nil {
+		return wsl2DetectOverride()
 	}
 	if os.Getenv("WSL_DISTRO_NAME") != "" {
 		return true

@@ -14,10 +14,10 @@ import (
 // Run starts the interactive coding agent REPL.
 func Run(application *app.App) {
 	if application.AI() == nil || !application.AI().Enabled() {
-		fmt.Fprintln(os.Stderr, "AI 未配置。请设置以下环境变量:")
-		fmt.Fprintln(os.Stderr, "  AI_ENDPOINT   — LLM API 地址")
-		fmt.Fprintln(os.Stderr, "  AI_MODEL      — 模型名称（或 AI_CHAT_MODEL）")
-		fmt.Fprintln(os.Stderr, "  AI_API_KEY    — API 密钥（如需要）")
+		fmt.Fprintln(os.Stderr, "AI 未配置。请在 .pmai/config.json 或 Web 设置中配置:")
+		fmt.Fprintln(os.Stderr, "  ai_endpoint      — LLM API 地址")
+		fmt.Fprintln(os.Stderr, "  ai_model         — 模型名称（或 ai_chat_model）")
+		fmt.Fprintln(os.Stderr, "  ai_api_key       — API 密钥（如需要；或使用加密凭据库中的模型 key）")
 		os.Exit(1)
 	}
 

@@ -281,7 +281,7 @@ export default function SyncView() {
       message.success(
         d.storage === "credential"
           ? "Token 已加密保存到凭据库（aipmc-sync）"
-          : "服务端使用 AIPMC_SYNC_TOKEN 环境变量（未落盘；如需改 token 请更新环境变量或填写主密码加密保存）"
+          : "Token 已保存"
       );
       setNewToken("");
       setNewTokenPass("");
@@ -435,10 +435,10 @@ export default function SyncView() {
           message="远端状态未查询（不能据此判断是否已追平）"
           description={
             status.remote_check_reason === "credential_locked"
-              ? "凭据库已锁定：请在 Settings 解锁凭据库，或设置 AIPMC_SYNC_TOKEN 后刷新。"
+              ? "凭据库已锁定：请在 Settings 解锁凭据库后刷新。"
               : status.remote_check_reason === "legacy_plaintext_ignored"
                 ? "检测到 .pmai/sync.json 中的旧明文 token（已忽略，不再用于认证）：请运行 aipmc sync token set 加密保存后刷新。"
-                : "尚未配置同步 token：请运行 aipmc sync token set（或设置 AIPMC_SYNC_TOKEN）后刷新。"
+                : "尚未配置同步 token：请运行 aipmc sync token set 后刷新。"
           }
         />
       )}
@@ -643,16 +643,16 @@ export default function SyncView() {
 GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o aipmc-server .
 
 # 启动（自带 TLS；非 loopback 必须 TLS 或 --insecure-http）
-export AIPMC_SERVER_TOKEN='<强随机 token>'
 ./aipmc-server serve \\
   --data-dir /var/lib/aipmc-server/data \\
   --addr 0.0.0.0:8787 \\
+  --token '<强随机 token>' \\
   --tls-cert /etc/aipmc/tls/fullchain.pem \\
   --tls-key  /etc/aipmc/tls/privkey.pem \\
   --changes-warn-rows 50000
 
 # 或由 nginx/caddy 反代 https://sync.example.com → 127.0.0.1:8787，服务端监听回环
-./aipmc-server serve --data-dir /var/lib/aipmc-server/data --addr 127.0.0.1:8787 --token "$AIPMC_SERVER_TOKEN"
+./aipmc-server serve --data-dir /var/lib/aipmc-server/data --addr 127.0.0.1:8787 --token '<强随机 token>'
 
 # 健康检查
 curl -fsS https://sync.example.com/healthz   # {"ok":true}`)}
@@ -684,7 +684,7 @@ aipmc sync resolve <id> --discard-local
 aipmc sync disable
 
 # 服务端 changes 压缩（rebaseline，之后每台设备都需重新 bind）
-aipmc-server sync rebaseline --server https://sync.example.com --token "$AIPMC_SYNC_TOKEN" --project-id prj_xxx --yes
+aipmc-server sync rebaseline --server https://sync.example.com --token '<管理员 token>' --project-id prj_xxx --yes
 
 # 后台 worker 随 aipmc serve 启动
 aipmc serve`)}
@@ -696,8 +696,8 @@ aipmc serve`)}
               label: "同步了什么 / 冲突怎么处理",
               children: (
                 <div style={{ fontSize: 13, lineHeight: 1.8 }}>
-                  <div>• 同步表：<Text code>discussion_log</Text>、<Text code>links</Text>、<Text code>tasks</Text>、<Text code>task_notes</Text>、<Text code>commits</Text>、<Text code>commit_tasks</Text>。</div>
-                  <div>• 不同步：本机非同步表（decisions / bugs / plans / ideas …）以本机为准；短/空 hash commit 只留本地。</div>
+                  <div>• 共享内容包括讨论及其工具元数据、任务与备注、提交与任务关联、链接、决策、缺陷、计划、路线图、愿景、原则、想法与评论、验证记录、日报、主题、规范、项目文档登记、已确认发布的会话总结和实体知识关联边。</div>
+                  <div>• 仅共享通过 sync summaries publish 确认发布的总结。原始复盘、设备配置和凭据保留在本机。提交需有完整的 40 或 64 位小写十六进制哈希。请在确认前检查讨论和工具记录中的敏感信息。</div>
                   <div>• 自动合并：tasks / commits 按字段三方合并（review/test 状态严格者胜）；双端改同一字段不同值 → 落冲突。</div>
                   <div>• 冲突解决：<b>保留本地</b> = 重定基后下次推送覆盖远端；<b>接受远端</b> = 丢弃本地待推变更并应用远端；<b>逐字段选择</b> = 每个冲突字段选 local/remote；<b>丢弃毒丸</b> = 仅用于 err- 报错项。</div>
                   <div>• done-gate：任务标 done 需要至少一条通过验证（完整 40/64 位 hash）的 commit；跨端合并出 done 时也会重跑检查。</div>
@@ -718,14 +718,15 @@ aipmc serve`)}
         confirmLoading={busy === "enable-confirm"}
       >
         <Paragraph type="secondary">
-          将把本机以下行数上传为服务端基线（快照 VACUUM INTO）。之后其他设备绑定到这里。
+          以下是当前预计共享的记录数。确认后将生成快照，实际行数可能随本机编辑变化。讨论内容和工具元数据会随基线上传。
         </Paragraph>
         {enablePreview && (
           <Descriptions size="small" bordered column={2}>
             {enablePreviewEntries.map(([k, v]) => (
               <Descriptions.Item key={k} label={k}>{v}</Descriptions.Item>
             ))}
-            <Descriptions.Item label="全部业务行" span={2}>{enablePreview.preview?.total}</Descriptions.Item>
+            <Descriptions.Item label="预计共享行数" span={2}>{enablePreviewEntries.reduce((sum, [, count]) => sum + count, 0)}</Descriptions.Item>
+            <Descriptions.Item label="本机业务总行数（含非共享数据）" span={2}>{enablePreview.preview?.total}</Descriptions.Item>
           </Descriptions>
         )}
       </Modal>

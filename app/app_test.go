@@ -12,9 +12,6 @@ import (
 // TestSummarizerFor_PerProject verifies the pipeline builds each project's AI
 // summarizer from that project's own config, not the serve instance's home.
 func TestSummarizerFor_PerProject(t *testing.T) {
-	t.Setenv("AI_ENDPOINT", "")
-	t.Setenv("AI_CHAT_MODEL", "")
-
 	root := t.TempDir()
 	projA := filepath.Join(root, "projA")
 	if err := os.MkdirAll(filepath.Join(projA, ".pmai"), 0755); err != nil {

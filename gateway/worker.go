@@ -114,9 +114,7 @@ func (w *workerProcess) Close() error {
 
 func workerEnv(env []string) []string {
 	drop := map[string]bool{
-		"PMAI_HOME":       true,
-		"PLANAI_HOME":     true,
-		"PROJECT_OS_HOME": true,
+		"PMAI_HOME": true,
 	}
 	filtered := u.StripSensitiveEnv(env)
 	out := make([]string, 0, len(filtered))

@@ -72,7 +72,7 @@ func (a *Agent) runSession(s *Session, userInput string, cb *StreamCallbacks) (s
 
 	if a.llm == nil || !a.llm.Enabled() {
 
-		return "", fmt.Errorf("AI 未配置。请设置 AI_ENDPOINT 和 AI_MODEL 环境变量。")
+		return "", fmt.Errorf("AI 未配置。请在 .pmai/config.json 或 Web 设置中配置 ai_endpoint 和 ai_model。")
 
 	}
 

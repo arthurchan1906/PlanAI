@@ -63,9 +63,9 @@ func buildFullMeta(eventType string, rawJSON []byte) string {
 			// Still failed. Build a minimal metadata with just the event type
 			// and the raw payload so the entry is at least classified.
 			raw = map[string]any{
-				"_type":       eventType,
+				"_type":           eventType,
 				"hook_event_name": eventType,
-				"raw":         string(rawJSON),
+				"raw":             string(rawJSON),
 			}
 			b, _ := json.Marshal(raw)
 			return string(b)
@@ -86,20 +86,6 @@ func escapeJSON(s string) string {
 		return string(b[1 : len(b)-1])
 	}
 	return s
-}
-
-func dumpRawHook(platform, timestamp string, data []byte) {
-	logDir := hookLogDir()
-	os.MkdirAll(logDir, 0755)
-	logPath := filepath.Join(logDir, platform+"-hook.log")
-	f, err := os.OpenFile(logPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
-	if err != nil {
-		return
-	}
-	defer f.Close()
-	fmt.Fprintf(f, "=== [%s] len=%d ===\n", timestamp, len(data))
-	f.Write(data)
-	f.WriteString("\n=== END ===\n\n")
 }
 
 // AppendHookDiagnostic writes a one-line note to the hook log (always on).

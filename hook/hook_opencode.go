@@ -27,17 +27,7 @@ func ProcessOpencodeHook() {
 	now := time.Now().Format("2006-01-02T15:04:05.000")
 	data, _ := io.ReadAll(os.Stdin)
 
-	if os.Getenv("AIPM_DEBUG_HOOK") != "" {
-		dumpRawHook("opencode", now, data)
-	}
-
-	logf := func(format string, args ...any) {
-		if os.Getenv("AIPM_DEBUG_HOOK") == "" {
-			return
-		}
-		fmt.Fprintf(os.Stderr, "[aipm-opencode %s] ", now)
-		fmt.Fprintf(os.Stderr, format+"\n", args...)
-	}
+	logf := func(string, ...any) {}
 	errf := func(format string, args ...any) {
 		fmt.Fprintf(os.Stderr, "[aipm-opencode %s] ", now)
 		fmt.Fprintf(os.Stderr, format+"\n", args...)

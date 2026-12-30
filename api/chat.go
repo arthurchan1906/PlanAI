@@ -66,7 +66,7 @@ func (s *Server) handleChatGetSession(w http.ResponseWriter, sid string) {
 
 func (s *Server) handleChatSend(w http.ResponseWriter, body map[string]any) {
 	if s.deps.App.AI() == nil || !s.deps.App.AI().Enabled() {
-		web.SendError(w, 503, "AI 未配置。请设置 AI_ENDPOINT 环境变量。")
+		web.SendError(w, 503, "AI 未配置。请在 .pmai/config.json 或 Web 设置中配置 ai_endpoint。")
 		return
 	}
 	msg, _ := body["message"].(string)
@@ -91,7 +91,7 @@ func (s *Server) handleChatSend(w http.ResponseWriter, body map[string]any) {
 
 func (s *Server) handleChatSendStream(w http.ResponseWriter, r *http.Request, body map[string]any) {
 	if s.deps.App.AI() == nil || !s.deps.App.AI().Enabled() {
-		web.SendError(w, 503, "AI 未配置。请设置 AI_ENDPOINT 环境变量。")
+		web.SendError(w, 503, "AI 未配置。请在 .pmai/config.json 或 Web 设置中配置 ai_endpoint。")
 		return
 	}
 	msg, _ := body["message"].(string)

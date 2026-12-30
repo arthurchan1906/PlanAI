@@ -9,11 +9,6 @@ import (
 // TestLoadConfigFor verifies that per-project config loading reads each
 // project's own .pmai/config.json without depending on the process cwd.
 func TestLoadConfigFor(t *testing.T) {
-	t.Setenv("AI_ENDPOINT", "")
-	t.Setenv("AI_EMBEDDING_ENDPOINT", "")
-	t.Setenv("AI_MODEL", "")
-	t.Setenv("AI_CHAT_MODEL", "")
-	t.Setenv("AI_API_KEY", "")
 
 	root := t.TempDir()
 	projA := filepath.Join(root, "projA")
@@ -52,11 +47,6 @@ func TestLoadConfigFor(t *testing.T) {
 // back to RuntimeDir semantics (PMAI_HOME first), preserving the pre-change
 // LoadConfig behavior instead of hard-coding the process cwd.
 func TestLoadConfigForEmptyUsesRuntimeDir(t *testing.T) {
-	t.Setenv("AI_ENDPOINT", "")
-	t.Setenv("AI_EMBEDDING_ENDPOINT", "")
-	t.Setenv("AI_MODEL", "")
-	t.Setenv("AI_CHAT_MODEL", "")
-	t.Setenv("AI_API_KEY", "")
 
 	home := t.TempDir()
 	if err := os.WriteFile(filepath.Join(home, "config.json"),

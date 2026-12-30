@@ -71,7 +71,7 @@ func (c *ChatService) SendStream(sessionID, message string, emit StreamEmit) (*S
 
 func (c *ChatService) send(sessionID, message string, cb *StreamCallbacks) (*SendResult, error) {
 	if c.LLM == nil || !c.LLM.Enabled() {
-		return nil, fmt.Errorf("AI 未配置。请设置 AI_ENDPOINT 环境变量。")
+		return nil, fmt.Errorf("AI 未配置。请在 .pmai/config.json 或 Web 设置中配置 ai_endpoint。")
 	}
 	if message == "" {
 		return nil, fmt.Errorf("缺少 message")

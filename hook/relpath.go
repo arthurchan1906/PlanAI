@@ -19,10 +19,6 @@ func projectRoot() string {
 		projectRootCache = filepath.Dir(dir)
 		return projectRootCache
 	}
-	if dir := os.Getenv("PLANAI_HOME"); dir != "" {
-		projectRootCache = filepath.Dir(dir)
-		return projectRootCache
-	}
 	cwd, _ := os.Getwd()
 	for dir := cwd; dir != "/" && dir != "."; {
 		pmaiDir := filepath.Join(dir, ".pmai")

@@ -505,8 +505,6 @@ func TestWorkerEnvDropsProjectHomeOverrides(t *testing.T) {
 	env := workerEnv([]string{
 		"PATH=/bin",
 		"PMAI_HOME=/proj/.pmai",
-		"PLANAI_HOME=/x",
-		"PROJECT_OS_HOME=/y",
 		"HOME=/h",
 		"AIPMC_MASTER_PASSWORD=secret",
 		"AIPMC_SYNC_TOKEN=sync-secret",
@@ -515,7 +513,7 @@ func TestWorkerEnvDropsProjectHomeOverrides(t *testing.T) {
 	})
 	joined := strings.Join(env, "\n")
 	for _, dropped := range []string{
-		"PMAI_HOME=", "PLANAI_HOME=", "PROJECT_OS_HOME=",
+		"PMAI_HOME=",
 		"AIPMC_MASTER_PASSWORD=", "AIPMC_SYNC_TOKEN=", "AI_API_KEY=", "ANTHROPIC_API_KEY=",
 	} {
 		if strings.Contains(joined, dropped) {

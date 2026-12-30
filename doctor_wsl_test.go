@@ -1,13 +1,38 @@
 package main
 
 import (
+	"encoding/json"
 	"net"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
+
+	"aipmc/u"
 )
+
+func writeTestGlobalConfig(t *testing.T, home string, cfg map[string]any) {
+	t.Helper()
+	dir := filepath.Join(home, ".aipmc")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	b, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func forceWSL2ForTest(t *testing.T) {
+	t.Helper()
+	restore := u.SetWSL2DetectForTest(func() bool { return true })
+	t.Cleanup(restore)
+}
 
 func TestIsDrvFSPath(t *testing.T) {
 	cases := map[string]bool{
@@ -43,7 +68,7 @@ func TestBinaryShadowWarning(t *testing.T) {
 }
 
 func TestWSLDoctorInfo(t *testing.T) {
-	t.Setenv("AIPMC_FORCE_WSL", "1")
+	forceWSL2ForTest(t)
 	t.Setenv("AIPMC_WSL_HOST", "172.20.0.1")
 	t.Setenv("AIPMC_WSL_HOST_FALLBACK", "")
 	info := wslDoctorInfo()
@@ -65,8 +90,9 @@ func TestUpstreamDoctorChecksLocalReachable(t *testing.T) {
 	}
 	defer ln.Close()
 	_, port, _ := net.SplitHostPort(ln.Addr().String())
-	t.Setenv("HOME", t.TempDir())
-	t.Setenv("UPSTREAM_URL", "http://127.0.0.1:"+port+"/v1")
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	writeTestGlobalConfig(t, home, map[string]any{"upstream_url": "http://127.0.0.1:" + port + "/v1"})
 	t.Setenv("AIPMC_WSL_HOST", "")
 	t.Setenv("AIPMC_WSL_HOST_FALLBACK", "0")
 
@@ -83,9 +109,10 @@ func TestUpstreamDoctorChecksLocalReachable(t *testing.T) {
 }
 
 func TestUpstreamDoctorHintsWhenUnreachable(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	t.Setenv("AIPMC_FORCE_WSL", "1")
-	t.Setenv("UPSTREAM_URL", "http://127.0.0.1:1/v1")
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	forceWSL2ForTest(t)
+	writeTestGlobalConfig(t, home, map[string]any{"upstream_url": "http://127.0.0.1:1/v1"})
 	t.Setenv("AIPMC_WSL_HOST", "127.0.0.1")
 	t.Setenv("AIPMC_WSL_HOST_FALLBACK", "")
 
@@ -105,8 +132,9 @@ func TestUpstreamDoctorHintsWhenUnreachable(t *testing.T) {
 }
 
 func TestUpstreamDoctorSkipsNonLoopback(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	t.Setenv("UPSTREAM_URL", "https://api.example.com/v1")
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	writeTestGlobalConfig(t, home, map[string]any{"upstream_url": "https://api.example.com/v1"})
 	t.Setenv("AIPMC_WSL_HOST_FALLBACK", "0")
 
 	checks, _ := upstreamDoctorChecks()
@@ -138,7 +166,13 @@ func TestProxyDoctorStatus(t *testing.T) {
 	}
 	defer ln.Close()
 	_, port, _ := net.SplitHostPort(ln.Addr().String())
-	t.Setenv("PROXY_PORT", port)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	portNum, err := strconv.Atoi(port)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestGlobalConfig(t, home, map[string]any{"proxy_port": portNum})
 	got := proxyDoctorStatus()
 	if got["reachable"] != true {
 		t.Fatalf("reachable = %v", got["reachable"])
@@ -151,9 +185,9 @@ func TestRunDoctorAddsWSLSections(t *testing.T) {
 	}
 	dir := t.TempDir()
 	t.Setenv("HOME", dir)
-	t.Setenv("AIPMC_FORCE_WSL", "1")
+	forceWSL2ForTest(t)
 	t.Setenv("AIPMC_WSL_HOST", "127.0.0.1")
-	t.Setenv("UPSTREAM_URL", "http://127.0.0.1:1/v1")
+	writeTestGlobalConfig(t, dir, map[string]any{"upstream_url": "http://127.0.0.1:1/v1"})
 	report := runDoctor("")
 	if _, ok := report["wsl"]; !ok {
 		t.Fatal("missing wsl section")

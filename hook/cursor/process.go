@@ -32,17 +32,7 @@ func ProcessHook() {
 		}
 	}
 
-	if os.Getenv("AIPM_DEBUG_HOOK") != "" {
-		dumpRawHook("cursor", now, data)
-	}
-
-	logf := func(format string, args ...any) {
-		if os.Getenv("AIPM_DEBUG_HOOK") == "" {
-			return
-		}
-		fmt.Fprintf(os.Stderr, "[aipm-cursor %s] ", now)
-		fmt.Fprintf(os.Stderr, format+"\n", args...)
-	}
+	logf := func(string, ...any) {}
 	note := func(format string, args ...any) {
 		AppendHookDiagnostic("cursor", now, fmt.Sprintf(format, args...))
 	}

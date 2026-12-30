@@ -26,18 +26,7 @@ func ProcessGeminiHook() {
 	now := time.Now().Format("2006-01-02T15:04:05.000")
 	data, _ := io.ReadAll(os.Stdin)
 
-	if os.Getenv("AIPM_DEBUG_HOOK") != "" {
-		dumpRawHook("gemini", now, data)
-	}
-
-	isDebug := os.Getenv("AIPM_DEBUG_HOOK") != ""
-	logf := func(format string, args ...any) {
-		if !isDebug {
-			return
-		}
-		fmt.Fprintf(os.Stderr, "[aipm-gemini %s] ", now)
-		fmt.Fprintf(os.Stderr, format+"\n", args...)
-	}
+	logf := func(string, ...any) {}
 	errf := func(format string, args ...any) {
 		fmt.Fprintf(os.Stderr, "[aipm-gemini %s] ", now)
 		fmt.Fprintf(os.Stderr, format+"\n", args...)

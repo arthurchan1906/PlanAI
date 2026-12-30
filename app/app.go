@@ -1,7 +1,6 @@
 package app
 
 import (
-	"os"
 	"sync"
 
 	"aipmc/ai"
@@ -31,37 +30,22 @@ func (a *App) AI() *ai.Client {
 	return a.ai
 }
 
-// ReloadAI reads config/env and (re)initializes the AI client.
+// ReloadAI reads config and (re)initializes the AI client.
 func (a *App) ReloadAI() {
 	cfg := pmdb.LoadConfig()
 	endpoint := cfg.AIEndpoint
-	if endpoint == "" {
-		endpoint = os.Getenv("AI_ENDPOINT")
-	}
-	model := cfg.AIModel
-	if model == "" {
-		model = os.Getenv("AI_MODEL")
-	}
-	chatModel := cfg.AIChatModel
-	if chatModel == "" {
-		chatModel = os.Getenv("AI_CHAT_MODEL")
-	}
 	if endpoint == "" {
 		a.mu.Lock()
 		a.ai = nil
 		a.mu.Unlock()
 		return
 	}
-	apiKey := os.Getenv("AI_API_KEY")
+	apiKey := cfg.AIApiKey
 	if apiKey == "" {
-		apiKey = cfg.AIApiKey
-	}
-	embEndpoint := cfg.AIEmbeddingEndpoint
-	if embEndpoint == "" {
-		embEndpoint = os.Getenv("AI_EMBEDDING_ENDPOINT")
+		apiKey = summarizerKeyFromCredentialStore(cfg.AIChatModel)
 	}
 	a.mu.Lock()
-	a.ai = ai.NewClient(endpoint, embEndpoint, model, chatModel, apiKey)
+	a.ai = ai.NewClient(endpoint, cfg.AIEmbeddingEndpoint, cfg.AIModel, cfg.AIChatModel, apiKey)
 	a.mu.Unlock()
 }
 
@@ -75,12 +59,8 @@ func (a *App) SummarizerFor(projectPath string) ai.Summarizer {
 		u.LogShared("PIPELINE", "summarizer project=%s none (no ai_endpoint)", projectPath)
 		return nil
 	}
-	apiKey := os.Getenv("AI_API_KEY")
-	keySrc := "env"
-	if apiKey == "" {
-		apiKey = cfg.AIApiKey
-		keySrc = "config"
-	}
+	apiKey := cfg.AIApiKey
+	keySrc := "config"
 	if apiKey == "" {
 		apiKey = summarizerKeyFromCredentialStore(cfg.AIChatModel)
 		if apiKey != "" {

@@ -20,7 +20,7 @@ type streamToolAcc struct {
 // onContent is invoked for each text delta; may be nil.
 func (c *Client) ChatStream(messages []ChatMessage, tools []ToolDef, onContent func(string)) (*ChatResponse, error) {
 	if !c.Enabled() {
-		return nil, fmt.Errorf("AI not configured: set AI_ENDPOINT")
+		return nil, fmt.Errorf("AI not configured: set ai_endpoint in .pmai/config.json")
 	}
 
 	body := map[string]any{

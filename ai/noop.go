@@ -27,5 +27,5 @@ var errNoConfig = &NoConfigError{}
 type NoConfigError struct{}
 
 func (e *NoConfigError) Error() string {
-	return "AI not configured: set AI_ENDPOINT environment variable or ai_endpoint in config.json"
+	return "AI not configured: set ai_endpoint in .pmai/config.json"
 }
