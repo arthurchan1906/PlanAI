@@ -8,47 +8,58 @@
 
 | 同步 | 表 | 语义 |
 |---|---|---|
-| ✅ | `discussion_log` | 追加；INSERT + metadata/session_id UPDATE；DELETE 不传播 |
+| ✅ | `discussion_log` | 追加；INSERT + metadata/session_id UPDATE；**v17 起 DELETE 传播且为硬删除**（服务端清 payload/历史/基线，仅留 sync tombstone；客户端清 FTS/向量） |
 | ✅ | `links` | 语义键（5 元组）归并，canonical id `link-<sha256(json_array(key))[:16]>` |
 | ✅ | `tasks` | 字段级三方合并（`updated_at` 取较新 / `created_at` 取较早；合并后校验 title/priority/status） |
-| ✅ | `task_notes` | append-only（仅 INSERT，删除不传播） |
+| ✅ | `task_notes` | 更新不捕获（append-only）；**v17 起 DELETE 传播且为硬删除** |
 | ✅ | `commits` | 一 commit_hash 一行；canonical id `commit-<sha256(json_array(commit_hash))[:16]>`；field3 + review/test 严格者胜；仅完整 40/64 位 SHA 进入同步 |
 | ✅ | `commit_tasks` | commit↔task 多对多关系（替代 `commits.task_id` 作为权威关系；`commits.task_id` 仅兼容镜像） |
 | ✅ | `decisions` | R5 / schema v14：full capture + field3（`date` 取较早等通用规则），整行含背景/决策/影响/备选/关联任务；支持删除（tombstone） |
 | ✅ | `bugs` | R5 / schema v14：full capture + field3，整行含描述/严重度/状态/根因/修复/标签/关联 commit/task；支持删除（tombstone） |
 | ✅ | `plans` / `roadmap` / `visions` / `principles` | R5 / schema v14：规划与长期记忆表，full capture + field3，整行同步，支持删除 |
 | ✅ | `ideas` / `verification_log` | R5 / schema v14：想法与验证记录，full capture + field3，整行同步，支持删除 |
-| 📜 | `_aipmc_server_history`（服务端） | 每次 accepted 变更按 (table,key,version) 记录独立历史行（op_id/actor/时间/完整 payload），rebaseline 清理 changes 日志时**不会删除**历史 |
+| ✅ | `shared_session_summaries` | v15 仅同步明确发布的四个字段，按会话 ID 做字段级三方合并，支持撤回；**v17 起撤回为硬删除** |
+| ✅ | `idea_comments` | v16：想法评论（full capture + field3，整行同步）；**v17 起硬删除** |
+| ✅ | `daily_notes` | v16：项目日报（主键 `note_date`，四段 JSON，full + field3）；**v17 起硬删除** |
+| ✅ | `threads` / `thread_items` | v16：主题及其条目（`thread_items` 复合主键 `thread_id/entity_type/entity_id`，支持删除） |
+| ✅ | `canon` / `canon_items` | v16：项目规范单行表（整数主键 `id=1`）与条目（复合主键含整数 `position`）；**v17 起两者均支持删除（软删除保留历史）** |
+| ✅ | `doc_records` | v16：项目文档登记（主键 `path`，full + field3，支持删除） |
+| ✅ | `graph_edges` | v16：实体关系边（规范化 id `gedge-<sha256(json_array(源类型,源id,边类型,目标类型,目标id))[:16]>`，full + field3，支持删除；link 双写/会话分析/Agent 声明均用同一确定性 id） |
+| 📜 | `_aipmc_server_history`（服务端） | 软删除表的每次 accepted 变更按 (table,key,version) 记录独立历史行（op_id/actor/时间/完整 payload），rebaseline 清理 changes 日志时**不会删除**历史；硬删除表删除时会删光该 key 的历史行 |
 
-> R5 起同步 schema 为 **v14**（新增 decisions/bugs 共享表与触发器）。旧 v13 设备需与
-> 服务端一起升级；已同步库首次打开 v14 会执行迁移前自动备份、补装触发器并回填基线 revisions。
+> 当前协议为 **v17**（23 张共享表），服务端和各设备需要一起升级。v14/v15/v16 新增表的
+> 迁移规则保留。升级到 v16 时 8 张记忆/关系表会把本地已有行以 base 0 排队上传
+> （`graph_edges` 先把旧的随机 id 规范化为确定性 id）（启用中的绑定；暂停中的库在恢复同步时补入）。
+> 升级到 v17 时新增 `discussion_log`/`task_notes`/`canon` 的 DELETE 触发器与删除策略
+> （见 §14）；升级前已发生的删除不会追溯补发，升级后的删除会正常同步。
+> 原始复盘（`session_summaries` 的 review_json 等）继续保留在本机，共享总结仍走显式发布。
 
-不同步：`_aipmc_*` 系统表、FTS 派生索引、`vectors`、`inject_log`、`agent_status` 等
-设备本地/派生数据。
+不同步：`_aipmc_*` 系统表、FTS 派生索引、`vectors`、`inject_log`、`events`、
+`agent_profiles`、`agent_status`、`audit_log` 与 `session_summaries` 原表等设备本地/派生数据。
 
 ## 2. 服务端
 
 ```sh
 cd ../aipmc-server
 CGO_ENABLED=0 go build -o aipmc-server .
-./aipmc-server serve --data-dir ./data --token "$AIPMC_SYNC_TOKEN" --addr 127.0.0.1:8787
+./aipmc-server serve --data-dir ./data --token '<强随机 token>' --addr 127.0.0.1:8787
 ```
 
 - 非 loopback 地址必须配 `--tls-cert/--tls-key`（或显式 `--insecure-http`）。
-- 服务端支持**多 token 并存与热轮换**：`--token` 可重复（或逗号分隔，env
-  `AIPMC_SERVER_TOKEN`/`AIPMC_SERVER_TOKENS`），`--tokens-file FILE` 为每行一个 token
+- 服务端支持**多 token 并存与热轮换**：`--token` 可重复（或逗号分隔），`--tokens-file FILE` 为每行一个 token
   （`#` 注释），**每次鉴权都重读该文件**——增删 token 无需重启服务端。
 - 数据布局：`<data-dir>/projects/<project_id>/sync/{state.db,baseline.db,baseline.json}`。
 - 健康检查：`GET /healthz`。
 
 ## 3. Token
 
-**客户端解析顺序**：`AIPMC_SYNC_TOKEN` 环境变量 → aipmc 凭据库 `aipmc-sync`
-（AES-256-GCM 加密，主密码保护）。**`.pmai/sync.json` 永远不保存明文 token**
+**客户端 token 来源**：只使用 aipmc 凭据库 `aipmc-sync`（AES-256-GCM 加密，主密码保护）；不再支持任何环境变量 token（`AIPMC_SYNC_TOKEN` 等已移除）。**`.pmai/sync.json` 永远不保存明文 token**
 （`SaveConfig` 强制清空 token 字段；旧版本留下的明文 token 会被忽略，可在解锁凭据库后
 自动迁移并清除，或运行 `aipmc sync token set` 手动迁移）。
 
-### 3.1 推荐：加密保存（不用每次设环境变量）
+> 完整环境变量清单与冗余说明见 [`docs/ENV.md`](ENV.md)；token 不再支持任何环境变量。
+
+### 3.1 加密保存（唯一持久化方式）
 
 ```sh
 aipmc sync token set            # 交互输入 token 与主密码（首次会创建 profile）
@@ -59,12 +70,12 @@ aipmc sync token clear          # 清除凭据库 + sync.json 里的 token
 
 - `set` 会把 token 写入凭据库 `aipmc-sync`（主密码 → PBKDF2 → AES-256-GCM），并清除
   `.pmai/sync.json` 中的旧明文 `token`。
-- `aipmc serve` 启动时，如果同步已启用且没有环境变量 token、但凭据库 profile 存在，
+- `aipmc serve` 启动时，如果同步已启用且凭据库 profile 存在，
   会**提示输入一次主密码**来解锁（脚本/systemd 可用 `AIPMC_MASTER_PASSWORD` 环境变量）；
   Web UI 的 Settings 解锁凭据库同样生效（worker 每轮请求动态取 token）。
 - Web UI 的启用/绑定表单与「更新同步 Token」**不会**把 token 写入 sync.json：凭据库已解锁时
   直接加密保存，否则表单里的「凭据库主密码」必填（首次会自动创建 profile）。未提供主密码且
-  凭据库未解锁时，后端会拒绝（或仅在设置了 `AIPMC_SYNC_TOKEN` 环境变量时放行，不落盘）。
+  凭据库未解锁时，后端会拒绝；token 只能加密保存到凭据库。
 - CLI `aipmc sync enable/bind --token ...` 也不会落盘明文：凭据库已解锁（如带
   `AIPMC_MASTER_PASSWORD`）时自动加密保存，否则提示运行 `aipmc sync token set`。
 
@@ -107,8 +118,8 @@ aipmc sync token clear          # 清除凭据库 + sync.json 里的 token
   拦截的情况下加该自定义头）——阻止任意网页/其他源调用 `enable`（整库上传到指定 URL）、
   `bind`、`rebaseline` 等副作用接口。
 - `/pmai/sync/*` 不向跨源发放 CORS 读取权限（状态含本机路径/配置）。
-- 同步控制 API 之间由服务器内互斥锁串行；绑定/重绑前会自动停掉本进程 sync worker 并重置共享
-  DB 连接，完成后重启 worker（仍应先停掉**其他终端**里的 `aipmc agent`/MCP 进程）。
+- 同步控制 API 之间由服务器内互斥锁串行；绑定/重绑前会自动停掉本进程 sync worker 并清理目标项目的缓存连接，
+  完成后重启 worker（仍应先停掉**其他终端**里的 `aipmc agent`/MCP 进程）。
 
 ## 4. 选主（第一台设备）
 
@@ -116,15 +127,39 @@ aipmc sync token clear          # 清除凭据库 + sync.json 里的 token
 aipmc sync enable --server http://127.0.0.1:8787 --yes
 ```
 
-- `--server` 默认取 `AIPMC_SYNC_SERVER`，`--token` 默认取 `AIPMC_SYNC_TOKEN`（均可显式传参覆盖）。
-- 无 `--yes` 只打印 preview（tasks/task_notes/discussion_log/commits/commit_tasks/links
-  + 全业务行数）后退出。
-- 流程：检查 outbox 为空 → commit/link id 迁移 → 注册项目 → 快照（`VACUUM INTO`）→ 上传 → bootstrap →
-  本地 InitLocal → 写 `.pmai/sync.json`（0600）。
+- `--server` 默认取 `AIPMC_SYNC_SERVER`，`--token` 默认取已解锁凭据库里的 `aipmc-sync`（也可显式 `--token` 传参；不再读取环境变量 token）。
+- 未指定 `--yes` 时只预览。CLI 和 Web 按当前共享规则统计 23 张表，排除不符合条件的提交和关联。本机业务总行数还包含设备本地数据。确认前请检查讨论与工具元数据中的敏感内容。
+- 客户端先查询项目状态。已注册项目可以使用获得该项目 `sync.exchange` 和 `sync.bootstrap` 权限的设备凭据初始化。项目不存在时会尝试注册，需要管理员令牌。
+- 新建基线前读取 `GET /device/v1/manifest`，核对 schema v17、共享表清单及摘要。客户端裁剪快照后上传至 `/device/v1/projects/{id}/seeds`，核对响应中的项目、快照、操作标识、文件长度和 SHA-256，然后以 `seed_id` 创建基线。
+- 仅清单接口返回 404 时兼容旧版 `snapshots` 和 `snapshot_id`。权限不足、清单不兼容、上传失败或回执不符会停止初始化。修复后可重新运行启用命令。
 - 幂等：若服务器已有 baseline，仅当本设备创建过该 baseline（cfg 匹配或 pending 快照 id
   匹配服务端 `baseline_snapshot_id`）才续跑；其他设备会报错并提示用 `sync bind`。
-- schema preflight：`sync enable` / `sync bind` 在注册后的 `GET /sync/status` 先校验
-  `server_schema == client v13`；不匹配直接报错，不上传快照、不下载/替换本地库。
+- schema preflight：`sync enable` / `sync bind` 通过 `GET /sync/status` 校验
+  `server_schema == client v17`；不匹配直接报错，不上传快照、不下载/替换本地库。
+
+### 首次上传期间的编辑与中断恢复
+
+客户端在上传前将已裁剪的共享快照另存到项目的 `.pmai/sync/snap_<id>.db`，权限为 0600。
+`.pmai/sync.json` 保存快照 ID 和 SHA-256。首次启用时请为临时快照和恢复副本预留空间。
+恢复副本含讨论内容和工具元数据，按项目数据保护，请勿提交到 Git。
+
+- 上传期间仍可编辑。服务器确认基线后，客户端核验恢复副本，以该副本建立本地版本记录，在同一事务内比较当前共享行、登记差异并开启后续捕获。网络请求期间不持有 SQLite 写锁。
+- 对账按最终行状态生成待推送记录。支持删除的表会补发删除。讨论补发新增、会话归属、元数据更新和删除，任务备注补发新增和删除。多次编辑同一条记录不会重建中间版本。
+- 若成功响应丢失，请在原项目对原服务器重新执行 `sync enable --yes`。客户端先核对服务器基线快照 ID。若本地事务已完成但配置写入失败，则沿用已有队列。完成后清理恢复副本。恢复期间避免切换项目或执行绑定替换。
+- 若副本丢失或摘要不符，保留本地库、同步配置和现有副本，先从备份恢复匹配的副本。不要直接删除同步配置或丢弃本地数据。旧版未保存副本和摘要的未完成启用无法据此还原差异。
+- 若无法恢复（例如本地库属于旧绑定、服务器又是新的空基线），可在确认本地数据已备份后执行 `aipmc sync disable --abort-pending`：只清除 pending 标记与快照副本、停止捕获，不动本地数据；之后再决定重新 `sync enable` 还是 `sync bind`。旧版仅保存 `pending_snapshot_id`、没有 SHA 的 pending 标记同样可直接 abort（普通 `sync disable` 会拒绝并提示改用 `--abort-pending`）。
+- 本地库已有同步历史（cursor>0 或存在冲突）而服务器没有基线时，`sync enable` 会在上传前直接拒绝并提示改用 `sync bind`，不再先上传快照后卡在 pending。
+
+### 服务器实例绑定（server_id / instance_generation）
+
+- 首次 `sync enable` / `sync bind` 会把服务器报告的 `server_id` 和 `instance_generation` 写入 `.pmai/sync.json`；之后每个请求携带 `X-Aipmc-Expected-Server-Id` / `X-Aipmc-Expected-Instance-Generation`。
+- 服务器（`aipmc-server`）对设备凭据请求比对当前实例身份，不符返回 **409 `instance_mismatch`**；客户端也会在 `status` / `enable` / `bind` / `audit` 核对响应里的身份。
+- 同址换服、从旧备份恢复、`admin rotate-instance` 等导致身份变化时，`sync status` 会把 `rebind_required` 置真并给出原因；`push`/`pull` 收到 409 `instance_mismatch` 时 worker 视同 `ErrRebindRequired` 停止重试（不再退避空转），核对服务器后执行 `aipmc sync bind --project-id <id> --yes` 重新固定。
+- 设备凭据默认只授予 `sync.exchange`；新设备加入/重绑需要管理员显式签发 `sync.baseline`（用完可 `device revoke` 或换发凭据）。
+
+## 4.1 完整加密备份通道
+
+共享同步只覆盖 23 张共享表；本机私有表（原始会话总结 `session_summaries`、`inject_log`、`events` 等）不会上传。设备损坏/换机需要整库恢复时使用独立的加密备份通道（`aipmc backup create|list|restore|delete`，需要 `backup.manage` 动作，客户端上传前加密，服务端只存密文，永不作为 bind/bootstrap 输入）：详见 [`docs/BACKUP.md`](BACKUP.md)。
 
 ## 5. 其他设备接入
 
@@ -134,9 +169,12 @@ aipmc sync bind --server http://127.0.0.1:8787 --project-id <主设备 project_i
 
 - `<主设备 project_id>` 从主设备 `aipmc sync status` 的 `config.project_id` 获取，或查
   `~/.aipmc/projects.json` 中对应路径的 `project_id`。
-- 本机无数据：直接下载并校验 baseline（sha256 + integrity_check + schema v10–v13 + cursor）后安装。
-- 安装后自动 `EnsureSchema` 升级到 v13、归并迁移 commits/links，并 `InitLocal` 重建
+- 本机无数据：直接下载并校验 baseline（sha256 + integrity_check + schema v10–v17 + cursor）后安装。
+- 安装后自动 `EnsureSchema` 升级到 v17、归并迁移 commits/links，并 `InitLocal` 重建
   revisions（不依赖下载基线的本地 revisions 是否涵盖新注册表）。
+- 重绑保留：旧库共享表中在捕获关闭（`sync disable`）期间产生的本地编辑没有 outbox 记录；
+  rebind 会用旧 `revisions.base_json` 对比旧行识别这些编辑并走同样的合并/冲突重放，不会
+  被新基线静默覆盖；本地未改而远端已推进（或远端已删除）的行保持远端结果。
 - 本机有数据：先报 `ConfirmError`（本地 vs 基线计数）且不改任何文件；加 `--yes` 才继续：
   - 默认**软丢弃**：`pmai.db`（含 `-wal/-shm`）改名归档为 `pmai.db.discarded-<ts>`；
   - `--yes --discard-local` 才硬删。
@@ -148,16 +186,58 @@ aipmc sync bind --server http://127.0.0.1:8787 --project-id <主设备 project_i
 `aipmc serve` 在 `.pmai/sync.json` enabled 且有 token 时自动启停 worker：
 - push 排空：200 ops/批；pull 追平：50 行/批 + 10ms pause（见 SPIKE-ATTRIBUTION）；
 - 失败指数退避（≤5×poll interval，±20% jitter）。
+- `aipmc daemon` 启动时解锁凭据库（`--profile` / `AIPMC_CREDENTIALS_PROFILE`；密码来自
+  `AIPMC_MASTER_PASSWORD_FD` / `AIPMC_MASTER_PASSWORD` / 终端输入）。无交互且无密码来源时
+  会直接报错，避免全部同步/心跳请求 401。
 
 ```sh
 aipmc sync status                 # 本地 + 远端状态（不显示 token）
+aipmc sync audit                  # 逐行核对共享内容，输出 JSON
 aipmc sync disable                # 停止捕获（保留数据与 outbox）
+aipmc sync disable --abort-pending  # 取消无法完成的 pending enable（保留本地数据，清 pending 标记/副本）
 aipmc sync conflicts              # 列出未解决冲突（fields_json 为冲突字段）
 aipmc sync resolve <id> --keep-local
 aipmc sync resolve <id> --accept-remote
 aipmc sync resolve <id> --select title=remote,status=local
 aipmc sync resolve <id> --discard-local   # 仅 err-* 毒丸
 ```
+
+### 只读对账
+
+对已绑定的 v17 项目执行 `aipmc sync audit`。设备需要该项目的 `sync.exchange` 和 `sync.baseline` 权限。
+命令只发送 GET 请求，将基线下载到私有临时目录，校验摘要、项目和基线代次，再按序读取全部后续变更。
+本机数据库以只读模式打开（`file:` URI + `mode=ro`，并设置 `PRAGMA query_only`；缺失库不会创建，只读目录不写维护锁文件）。对账不会推送编辑、写入业务数据、迁移数据库或调整游标。
+
+| 退出码 | 含义 | 建议操作 |
+|---|---|---|
+| 0 | 23 张共享表内容一致，游标追平，本机捕获启用，待推送、冲突和暂存远端变更均为空 | 保留报告作为本次验收记录 |
+| 2 | 对账完成，存在内容差异、进度差异、捕获已停用或未处理记录 | 先查 `sync status` 和 `sync conflicts`，待正常同步结束后复查 |
+| 1 | 无法得出可靠结论，例如未绑定、权限不足、服务器实例身份不符、增量缺失或对账期间远端有写入 | 核对错误提示，选择写入较少的时段重试 |
+
+`tables` 逐表给出两端行数。`local_only` 和 `remote_only` 按共享键统计单端独有的行，`different` 统计同键内容不同的行。
+`local_enabled` 表示本机捕获是否处于启用状态；捕获停用（`sync disable`）时即使内容一致也返回不匹配。
+同一张表即使两端行数相同，也可能存在以上三类差异。对账不会自动修复，不要仅凭退出码 2 执行覆盖式绑定。
+
+`local_session_coverage` 单独列出本机有效讨论会话数、有非空总结的会话数、总结总行数、带原始复盘的行数和找不到对应讨论的总结行数。
+统计时排除空会话 ID 和 `unknown`。本机原始复盘独立统计，这组指标不参与 `match` 判定。
+JSON 报告不包含正文、会话 ID、原始复盘、凭据或逐行摘要。对账会消耗一次基线和后续变更的下载流量，内存占用随共享键数量增长。
+普通退出时会清理临时基线。
+
+### 共享会话总结
+
+绑定并启用同步后，在本地终端检查预览。预览和列表逐行输出 JSON，包含会话 ID、来源、总结原文和创建时间。正文可能含有敏感信息，发布前请检查。服务端和其他有权限的设备能读取已发布内容。
+
+```bash
+aipmc sync summaries publish --session-id ID
+aipmc sync summaries publish --session-id ID --yes
+aipmc sync summaries list
+aipmc sync summaries list --session-id ID
+aipmc sync summaries withdraw --session-id ID --yes
+```
+
+- 批量回填先用 `aipmc sync summaries publish --all` 预览。加 `--yes` 将执行时符合条件的记录加入同步队列。批量操作跳过已有共享副本、已有版本或待发操作的会话，包含本机仍保有撤回记录的会话。
+- 本机后续修订需再次按 ID 发布。冲突期间跳过该会话，用 `sync conflicts` 和 `sync resolve` 处理。原始复盘 JSON、意图、实体引用和评分不复制。
+- 撤回删除共享副本，服务端当前状态、历史与基线中的共享副本会被清除（v17 起为硬删除）；已创建的完整加密备份不会追溯修改，本机原始复盘仍保留。列表读取本机共享副本，跨设备生效需等待同步完成。用 `sync audit` 核对结果。
 
 ### 暂停同步后升级到 v14
 
@@ -177,7 +257,7 @@ aipmc sync resolve <id> --discard-local   # 仅 err-* 毒丸
   - `updated_at` 取较新、`created_at` 取较早非空；
   - 自动合并后校验 `title` 非空 / `priority∈{P0,P1,P2}` / `status` 非空，不合规转字段冲突；
   - `field_select` 必须对**每个冲突字段**显式选 `local` 或 `remote`。
-- `task_notes`：append-only，无冲突。
+- `task_notes`：更新不捕获（append-only），DELETE 按 LWW 传播（硬删除）；插入无字段冲突。
 - `commits`：field3；`review_status` 严格者胜（approved > pending > rejected > auto），
   `test_status` 严格者胜（passed > failed > auto > not_run）；`task_id` 兼容镜像差异
   不阻塞同步（权威关系在 `commit_tasks`）；相同 payload 的 base-version 冲突自动收敛。
@@ -190,8 +270,9 @@ aipmc sync resolve <id> --discard-local   # 仅 err-* 毒丸
 
 ## 8. 排障与升级
 
-- schema 版本两端必须一致（当前 **v13**）；不一致时 push 返回 `schema_mismatch`。
-  升级 M3 时必须 **server + 所有设备一起升级到 v13**；v12 客户端会被服务端拒绝，
+- schema 版本两端必须一致（当前 **v17**）；不一致时 push 返回 `schema_mismatch`。
+  升级时请将服务端与所有设备一起升级到同一 schema 版本（v17 起共享表删除全部同步，
+  其中硬删除表会在服务端清除正文；见 §14）。
   旧设备完成升级后首次 `sync enable/status` 会触发本地迁移与服务端 registry/基线迁移。
 - 本机 `aipmc` 二进制升级（重建 `dist/aipmc` + 重启 serve/MCP + 首次 schema 迁移 +
   回滚）的固定步骤见 **§10**；迁移前会自动备份旧库。
@@ -204,10 +285,12 @@ aipmc sync resolve <id> --discard-local   # 仅 err-* 毒丸
   `AIPMC_REAL_E2E=1` 的 `TestRealServerUpgradeBackfillE2E` / `TestRealServerV12BaselineMigrationE2E` /
   `TestRealServerCommitsSyncE2E` / `TestRealServerRebaselineE2E` 覆盖新旧路径（v12 baseline 上触发
   commit canonical 化、commit_tasks/links 迁移、sidecar digest 刷新，并验证新设备 Bind 成功）。
-- `sync enable` 前 outbox 必须为空。`bind` 只做尽力检测（`pmai.db-wal` 非空或 `BEGIN IMMEDIATE`
-  冲突才拒绝）：**空闲但持有连接的 serve / agent / MCP 进程可能检测不到**，随后 rename 换
-  inode 会让旧进程继续写已归档的库（编辑从活动库“消失”）。因此 `sync bind`（含 rebind）前
-  **务必先停掉 `aipmc serve` 与各 `aipmc agent ...`/MCP 进程**。
+- 首次 `sync enable` 前 outbox 必须为空。已启用项目重复执行时会核对原项目与基线，保留待推送记录。首次绑定和重新绑定会先获取项目同步锁与数据库独占维护锁，
+  持有至本地配置保存完毕。新版客户端的每条 SQLite 物理连接从打开前到关闭后持有共享锁。
+  连接池关闭后，已借出的连接仍会阻止替换。Web 绑定遇到占用时返回 HTTP 409。
+- 绑定前请停止该项目的 daemon、serve、agent 和 MCP 进程，关闭 SQLite 编辑器。
+  旧版客户端和直接访问 SQLite 的外部程序不遵守维护锁，可能在空闲检查通过后写入已归档的库。
+  请使用真实数据库路径，避免文件别名。不要删除正在使用的锁文件。
 - 日志：`aipmc serve` / `sync` 的同步事件经 `u.LogShared("SYNC", ...)` 写入
   `<项目>/.pmai/logs/aipmc.log`（`grep '\[SYNC\]'`）。
 - 回归：
@@ -291,7 +374,7 @@ baseline（**rebaseline**）：`baseline_seq = 旧 head_seq`、`baseline_epoch +
 
 ```sh
 # 主设备/管理员执行（无 --yes 只打印预览）
-aipmc-server sync rebaseline --server http://127.0.0.1:8787 --token "$AIPMC_SYNC_TOKEN" --project-id prj_... --yes
+aipmc-server sync rebaseline --server http://127.0.0.1:8787 --token '<管理员 token>' --project-id prj_... --yes
 ```
 
 推荐流程：
@@ -308,14 +391,13 @@ rebaseline 崩溃恢复：staging + `rebaseline.pending.json` 标记 + `Store.Op
 自动收敛（提交前崩=清理回滚；提交后崩=完成换文件/写 sidecar）；`GET /sync/baseline`
 也会先触发恢复。仅支持单进程 `aipmc-server serve`（多进程共享 data-dir 不在支持面）。
 
-### 11.2 协议（schema 仍为 v13）
+### 11.2 基线代次协议
 
 - `POST /sync/push` body 增 `baseline_epoch`；`GET /sync/pull` query 增 `epoch`。
 - 服务端校验：`effective = 传入值（0 视为 1）`；`effective != server.baseline_epoch` →
   **409** `{"error":"baseline_epoch_mismatch","baseline_seq":N,"baseline_epoch":E,"client_epoch":C}`
   （在任何 op/change 生效前拒绝）。响应 `PushResult`/`PullResult` 回传 `baseline_epoch`。
-- 0→1 归一化两端对称：新客户端连旧 v13 服务端（响应无 `baseline_epoch`→0→视为 1）不会
-  误报。旧的未升级客户端在 rebaseline 后收到 409（需升级并 rebind）。
+- 0→1 归一化两端对称：缺少 `baseline_epoch` 时按 1 处理。schema 版本仍需一致。
 - `POST /api/v1/projects/{pid}/sync/rebaseline` body `{"confirm":true}` → 200
   `{baseline_seq, head_seq, baseline_epoch, changes_cleared, counts, sha256, size_bytes}`；
   缺 `confirm` → 400 `confirm_required`；无 baseline → 409 `baseline_required`。
@@ -324,27 +406,29 @@ rebaseline 崩溃恢复：staging + `rebaseline.pending.json` 标记 + `Store.Op
 
 ### 11.3 客户端行为
 
-- worker 收到 epoch 失配 → 返回 `ErrRebindRequired`（文案含
+- worker 收到 epoch 失配或 409 `instance_mismatch` → 返回 `ErrRebindRequired`（文案含
   `stop AIPMC and run: aipmc sync bind --project-id <pid> --yes`），**停止重试**（阻塞至
   进程退出）；本地捕获不关，编辑继续进 outbox。
 - `aipmc sync status` 增顶层字段：`remote_check`（四态：`not_checked` / `error` /
   `rebind_required` / `ok`；`not_checked` 时附 `remote_check_reason`：`token_missing` /
   `credential_locked` / `legacy_plaintext_ignored` / `not_configured`）与 `rebind_required`；
   **`rebind_required=false` 只有在 `remote_check=ok` 时才表示已确认不需重绑**；为 true 时附
-  `rebind_reason`（`server baseline_epoch X != local Y` 或 `local cursor N behind server baseline_seq M`）
+  `rebind_reason`（`server baseline_epoch X != local Y`、`server instance changed ...` 或
+  `local cursor N behind server baseline_seq M`）
   与 `rebind_hint`；`remote` 块含 `changes_count/changes_bytes/changes_warn/changes_warn_rows`。
 - `.pmai/sync.json` 中的旧明文 token 不再用于认证：`sync bind` 在仅剩 legacy 明文 token 时会
-  直接报错并提示 `aipmc sync token set` / `AIPMC_SYNC_TOKEN`，不会静默以空 token 继续。
+  直接报错并提示 `aipmc sync token set`，不会静默以空 token 继续。
 - `aipmc sync enable` 的 ownBaseline/AlreadyReady 判定也要求 epoch 一致（失配报错指向 bind）。
-- **rebind 本地数据保留**（仅 `cfg` 匹配同 server/project、`BaselineEpoch>0` 且 epoch
-  失配时启用；首次 bind 仍按 §5 确认丢弃；`--discard-local` 显式硬删、不保留）：
-  - 非同步表本机权威整体保留：`canon, canon_items, visions, roadmap, plans, principles,
-    decisions, ideas, idea_comments, doc_records, daily_notes, bugs, events, threads,
-    thread_items, inject_log, verification_log, agent_profiles, agent_status, audit_log,
-    graph_edges, session_summaries`。
+- **rebind 本地数据保留**（仅 `cfg` 匹配同 server/project、且 epoch 失配/服务器身份变化
+  时启用；首次 bind 仍按 §5 确认丢弃；`--discard-local` 显式硬删、不保留）：
+  - 整表保留本机的 `events, inject_log, agent_profiles, agent_status, audit_log, session_summaries`。
+    v14 的 8 张共享表、v15 共享总结表、v16 的 8 张记忆/关系表与 v17 的删除语义按新基线和本机待推变更合并。
+  - 捕获关闭期间的共享表本地编辑（无 outbox）按旧 `revisions.base_json` 识别并重放（计入
+    `rebind.local_edits_preserved`），不会被新基线静默覆盖；本地未改的远端变化/远端删除
+    保持远端结果。
   - 同步表 local-only 行保留：短/空/非法 hash 的 `commits` 及引用它们的 `commit_tasks`。
   - 未推 outbox 重放（按新基线 `N = baseline_seq`）：
-    - `discussion_log`/`task_notes`（append-only）：按远端是否存在——远端无行 → 拷本地行 +
+    - `discussion_log`/`task_notes`（更新/新增按行；DELETE 同样按删除重放）：按远端是否存在——远端无行 → 拷本地行 +
       outbox `insert base=0`（离线新行后改 metadata 合并成 update 也走这）；远端有行：
       `task_notes` 丢弃；`discussion_log` 本地≠远端 → 拷本地行 + `update base=N`。
     - `tasks`/`commits`/`commit_tasks`（field3）：远端无行 → 拷行 + `insert base=0`；
@@ -437,9 +521,8 @@ rebaseline 崩溃恢复：staging + `rebaseline.pending.json` 标记 + `Store.Op
 
 ## 13. 共享基线边界与数据分类（R0-C）
 
-- **上传快照/共享基线只含六个同步表的数据**（`tasks` / `task_notes` / `commits` / `commit_tasks` /
-  `links` / `discussion_log`，commits 仅 40/64 位小写 hex 及对应 commit_tasks）。其他业务表
-  （bugs/decisions/session_summaries/inject_log/…）在客户端 `CreateSnapshot` 导出时清空数据、
+- **共享基线包含第 1 节列出的 23 张共享表的业务数据**。提交仅包含完整 40/64 位小写十六进制哈希及对应的任务关联。
+  客户端 `CreateSnapshot` 导出时清空其他业务表（包括原始复盘与注入日志），
   保留空 schema；FTS 索引清空（虚表/触发器保留）；未知用户表删除；`secure_delete + VACUUM`
   去除空闲页残留；主设备本地库不被修改。
 - 服务端 `Bootstrap` 会再裁剪一次（旧客户端上传未过滤快照也不会把设备本地行带进基线），
@@ -448,3 +531,21 @@ rebaseline 崩溃恢复：staging + `rebaseline.pending.json` 标记 + `Store.Op
   discussion_log 按 source/role 统计，不含正文），用于 R5 大记录/回填决策。
 - 全量数据分类（shared/local/derived/secret/internal）见 `docs/DATA-CLASSIFICATION.md`，
   首次真实库统计见 `docs/DATA-STATS-2026-12-29.json`。
+
+
+## 14. 删除与保留策略（schema v17）
+
+原则：**删除必须同步到服务器；真删除（清除正文）还是软删除（保留版本历史）按数据类型选择。**
+
+| 类型 | 表 | 语义 |
+|---|---|---|
+| 软删除（保留历史） | `tasks` `links` `commits` `commit_tasks` `decisions` `bugs` `plans` `roadmap` `visions` `principles` `ideas` `verification_log` `threads` `thread_items` `canon` `canon_items` `doc_records` `graph_edges` | 本地删除后经 outbox 推送 `delete`；服务端写 payload-less tombstone（revisions/current/changes），`_aipmc_server_history` 保留基线/历史版本行用于审计与恢复；rebaseline 后从基线移除，但历史仍保留 |
+| 硬删除（清除正文） | `discussion_log` `task_notes` `shared_session_summaries` `idea_comments` `daily_notes` | 本地删除后经 outbox 推送 `delete`；服务端在同一事务内：写 delete tombstone、把该 key 在 `_aipmc_server_changes` 的所有旧 insert/update 行改写为 payload-less delete（保持 seq 连续，供离线设备收敛与 audit）、删除 `_aipmc_server_history` 中该 key 的全部行、把 `_aipmc_server_current` 置为 deleted/payload NULL，并记录 `_aipmc_server_purges`；随后（push 响应前，持 `syncMu`）从 `baseline.db` 删除该行并连同 `_aipmc_sync_revisions.base_json` 一并清除，`secure_delete + VACUUM` 去除空闲页，同时刷新 `baseline.json` 摘要；WAL 尽量 `wal_checkpoint(TRUNCATE)`。待清理项落盘在 `_aipmc_server_purges`，崩溃/失败后下次打开同步时重试；`rebaseline` 重建基线时同样 `secure_delete + VACUUM` 并清空待清理项 |
+| 本地派生清理 | 同上表 | 拉取/推送接受删除后、以及 `store.DeleteTask/Plan/Bug/Thread` 本地删除后，best-effort 清理 `fts5_index`（discussion/plan/bug/decision/idea/roadmap/principle/thread/vision）、重建 task/commit 搜索队列（`task_notes` 删除触发 task 索引全量刷新）、删除 `pmai_vectors.db` 中对应 discussion 向量；`sync bind` 重建 FTS 并清理孤立向量。派生清理失败不会阻塞删除/同步 |
+
+时机与边界：
+
+- 时间点：删除在原事务内由触发器写入 outbox；下次 `sync` push 即增量传播（不需要 rebaseline）；服务端状态/历史/payload 清理与删除 op **同一事务**完成，基线文件清理在 push 响应前串行执行；无法完成时保留 durable marker 重试，且打开同步失败会以错误暴露，避免“已删除”假象。
+- 软/硬区别：软删除仅在服务端保留版本历史，不保留当前行；硬删除后服务端只保留 key + 版本/删除时间 tombstone（用于离线设备收敛与 seq 审计），不再保留任何正文（changes/history/current/baseline）；历史备份文件（完整加密备份通道）不会被追溯修改，需管理员按保留期自行 `backup delete`。
+- 硬删除表在升级到 v17 之前已发生的本地删除无法追溯（当时没有 DELETE 触发器/outbox）。
+- `delete` 仍需该 key 在服务端有 revision；本地新建后未推送即删除会收敛为无操作。

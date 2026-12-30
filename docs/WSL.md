@@ -66,7 +66,7 @@ New-NetFirewallRule -DisplayName "aipmc model upstream (WSL)" `
 
 只在本机使用时，也可以用 `-RemoteAddress 172.16.0.0/12` 限制来源网段。
 
-其他模型服务：Ollama 设 `OLLAMA_HOST=0.0.0.0:11434`；LM Studio 开启 “Serve on Local Network”。端口对应改 `UPSTREAM_URL` 或 provider 的 `openai_url` 即可。
+其他模型服务：Ollama 设 `OLLAMA_HOST=0.0.0.0:11434`；LM Studio 开启 “Serve on Local Network”。端口对应改 `~/.aipmc/config.json` 的 `upstream_url`（或 Web 设置）或 provider 的 `openai_url` 即可。
 
 ## 4. 在 WSL 内启动 AIPMC
 
@@ -89,7 +89,7 @@ Windows 浏览器访问 `http://localhost:8720` 即可；WSL2 的 localhostForwa
 
 ## 5. 上游地址
 
-默认 `UPSTREAM_URL=http://localhost:8080/v1`。WSL 内本地端口未监听时，aipmc 会自动回退到宿主网关的同一端口，并打印：
+默认上游地址为 `http://localhost:8080/v1`（配置键 `upstream_url`）。WSL 内本地端口未监听时，aipmc 会自动回退到宿主网关的同一端口，并打印：
 
 ```
 [WSL] 127.0.0.1:8080 unreachable locally, falling back to host 172.x.x.1:8080
@@ -101,7 +101,7 @@ Windows 浏览器访问 `http://localhost:8720` 即可；WSL2 的 localhostForwa
 AIPMC_WSL_HOST=172.x.x.1 aipmc proxy   # 显式指定宿主地址
 AIPMC_WSL_HOST=off aipmc proxy         # 关闭自动探测
 AIPMC_WSL_HOST_FALLBACK=0 aipmc proxy  # 完全关闭回退
-UPSTREAM_URL=http://172.x.x.1:8080/v1 aipmc proxy  # 直接指定，不走回退
+# 或在 ~/.aipmc/config.json 设置 "upstream_url":"http://172.x.x.1:8080/v1" 后启动 aipmc proxy（直接指定，不走回退）
 ```
 
 `models.json` 里的 provider URL 同样适用回退。
@@ -124,11 +124,11 @@ networkingMode=mirrored
 |---|---|
 | `aipmc: error: argument command: invalid choice` | PATH 里是旧 PyPI 版；`which -a aipmc`，卸载 `aipm-cli`，`hash -r` |
 | `connection refused` 到宿主 | 模型是否 `--host 0.0.0.0`；防火墙是否放行；`aipmc doctor` 看 `host_reachable` |
-| 企业代理环境仍不通 | 把宿主网关加入 `NO_PROXY`；或直接 `UPSTREAM_URL=http://<网关>:8080/v1` |
+| 企业代理环境仍不通 | 把宿主网关加入 `NO_PROXY`；或在 `~/.aipmc/config.json` 设置 `upstream_url` 为 `http://<网关>:8080/v1` |
 | Web UI 打不开 | Windows 用 `http://localhost:8720`，不要用 WSL 的 IP |
 | Web UI 的 Launch Agent 没反应 | WSL 通常没有图形终端；在 WSL 终端用 `aipmc agent claude`，或页面上的 Copy Command |
 | doctor 告警 `/mnt/` | 项目移到 `~/` 下 |
-| 回退到了错误服务 | `AIPMC_WSL_HOST_FALLBACK=0` 关闭，或显式 `UPSTREAM_URL` |
+| 回退到了错误服务 | `AIPMC_WSL_HOST_FALLBACK=0` 关闭，或在 `~/.aipmc/config.json` 显式设置 `upstream_url` |
 
 ## 8. 验收清单
 
