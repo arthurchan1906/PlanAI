@@ -49,6 +49,12 @@ var uiFS embed.FS
 var application = app.New()
 
 func main() {
+	// Hidden launcher entry point used by api/agent.go's terminal launcher:
+	// runs an agent from a 0600 spec file so environment values (credentials)
+	// never appear in shell/AppleScript/batch text, argv or process lists.
+	if len(os.Args) >= 2 && os.Args[1] == "__run" {
+		os.Exit(runLaunchHelper(os.Args[2:]))
+	}
 	application.ReloadAI()
 
 	if len(os.Args) < 2 {

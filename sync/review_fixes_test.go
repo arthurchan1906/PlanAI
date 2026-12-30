@@ -382,7 +382,7 @@ func TestPushSplitsOversizedTxnGroup(t *testing.T) {
 	seed := func(txn string, n int) {
 		for i := 0; i < n; i++ {
 			execT(t, d, `INSERT INTO _aipmc_sync_outbox (op_id, table_name, record_key, op, base_version, payload_json, txn_id, created_at) VALUES (?, 'discussion_log', ?, 'insert', 0, ?, ?, '2026-01-01')`,
-				fmt.Sprintf("op-%s-%d", txn, i), fmt.Sprintf(`["d-%s-%d"]`, txn, i), fmt.Sprintf(`{"id":"d-%s-%d","session_id":"s1","role":"user","source":"claude-code","content":"x","metadata":"{}","created_at":"2026-01-01"}`, txn, i), txn)
+				fmt.Sprintf("op-%s-%d", txn, i), fmt.Sprintf(`["d-%s-%d"]`, txn, i), fmt.Sprintf(`{"id":"d-%s-%d","session_id":"s1","role":"user","source":"claude-code","content":"x","embedding_json":"","metadata":"{}","thread_id":"","created_at":"2026-01-01"}`, txn, i), txn)
 		}
 	}
 	seed("txn-big", 700)

@@ -598,6 +598,11 @@ func Bind(ctx context.Context, opts BindOptions) (BindResult, error) {
 		bdb.Close()
 		return res, err
 	}
+	// Validate executable/structural schema objects and the registry column
+	// contract before installing the downloaded baseline (untrusted input).
+	if err := validateBaselineSchema(bdb, baseVersion); err != nil {
+		return fail(fmt.Errorf("baseline schema validation failed: %w", err))
+	}
 	var baseCursor int64
 	if err := bdb.QueryRow("SELECT cursor FROM _aipmc_sync_state WHERE id=1").Scan(&baseCursor); err != nil {
 		return fail(fmt.Errorf("baseline sync state: %w", err))
@@ -790,18 +795,28 @@ func Bind(ctx context.Context, opts BindOptions) (BindResult, error) {
 			return res, err
 		}
 		res.ArchivedTo = archived
+		var movedSuffixes []string
+		restoreArchived := func() {
+			_ = os.Rename(archived, opts.DBPath)
+			for _, suf := range movedSuffixes {
+				_ = os.Rename(archived+suf, opts.DBPath+suf)
+			}
+		}
 		for _, suf := range []string{"-wal", "-shm"} {
 			if _, err := os.Stat(opts.DBPath + suf); err == nil {
 				if err := os.Rename(opts.DBPath+suf, archived+suf); err != nil {
-					// Best effort: put the main DB back so nothing is lost.
-					_ = os.Rename(archived, opts.DBPath)
+					// Best effort: put the main DB (and any already-moved
+					// sidecar files) back so nothing is lost.
+					restoreArchived()
 					return res, err
 				}
+				movedSuffixes = append(movedSuffixes, suf)
 			}
 		}
 		if err := os.Rename(staging, opts.DBPath); err != nil {
-			// Restore the archived DB rather than leaving the destination empty.
-			_ = os.Rename(archived, opts.DBPath)
+			// Restore the archived DB + WAL/SHM sidecars rather than leaving
+			// the destination empty.
+			restoreArchived()
 			return res, err
 		}
 	} else {

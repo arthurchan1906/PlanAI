@@ -1012,8 +1012,10 @@ func TestRealServerCommitsSyncE2E(t *testing.T) {
 	assertCount(t, dbB, "SELECT COUNT(*) FROM commit_tasks WHERE commit_id='"+cid+"'", 1)
 
 	// A approves/passes, B rejects/fails and attaches a second task. B pushes
-	// first; A's push conflicts and strictest-wins auto-merges review/test
-	// before retrying, so no manual conflict resolution is required.
+	// first; A's push then sees a contradictory remote verdict (approved vs
+	// rejected, passed vs failed). The merge must NOT auto-pick the pass-like
+	// value (that would bypass the review/done gate): it surfaces a field
+	// conflict that A resolves explicitly.
 	if _, err := store.UpdateCommitFor(rootA, cid, map[string]any{
 		"review_status": "approved", "test_status": "passed",
 	}); err != nil {
@@ -1030,15 +1032,30 @@ func TestRealServerCommitsSyncE2E(t *testing.T) {
 	if st, err := SyncOnce(ctx, workerOpts(dbB)); err != nil || st.Accepted != 2 {
 		t.Fatalf("B review push: %+v %v", st, err)
 	}
-	if st, err := SyncOnce(ctx, workerOpts(dbA)); err != nil || st.Merged != 1 || st.Accepted != 1 {
-		t.Fatalf("A strict merge push: %+v %v", st, err)
+	if st, err := SyncOnce(ctx, workerOpts(dbA)); err != nil || st.Conflicts != 1 {
+		t.Fatalf("A conflicting push: %+v %v", st, err)
+	}
+	conflicts, err := ListConflicts(dbA)
+	if err != nil || len(conflicts) != 1 {
+		t.Fatalf("A conflicts = %+v err=%v", conflicts, err)
+	}
+	if !strings.Contains(conflicts[0].Note, "review_status") || !strings.Contains(conflicts[0].Note, "test_status") {
+		t.Fatalf("conflict fields = %q, want review_status+test_status", conflicts[0].Note)
+	}
+	if err := ResolveConflictSelect(dbA, conflicts[0].ID, map[string]string{
+		"review_status": "local", "test_status": "local",
+	}); err != nil {
+		t.Fatalf("A ResolveConflictSelect: %v", err)
+	}
+	if st, err := SyncOnce(ctx, workerOpts(dbA)); err != nil || st.Accepted != 1 {
+		t.Fatalf("A resolved push: %+v %v", st, err)
 	}
 	assertRow(t, dbA, "SELECT review_status FROM commits WHERE id='"+cid+"'", "approved")
 	assertRow(t, dbA, "SELECT test_status FROM commits WHERE id='"+cid+"'", "passed")
 	assertCount(t, dbA, "SELECT COUNT(*) FROM commit_tasks WHERE commit_id='"+cid+"'", 2)
-	// B pulls A's merged result and converges on the strictest statuses.
+	// B pulls A's resolved result and converges.
 	if st, err := SyncOnce(ctx, workerOpts(dbB)); err != nil || st.Applied != 1 {
-		t.Fatalf("B strict merge pull: %+v %v", st, err)
+		t.Fatalf("B resolved pull: %+v %v", st, err)
 	}
 	assertRow(t, dbB, "SELECT review_status FROM commits WHERE id='"+cid+"'", "approved")
 	assertRow(t, dbB, "SELECT test_status FROM commits WHERE id='"+cid+"'", "passed")

@@ -19,6 +19,8 @@ type ServerIdentity struct {
 // reports and future pairing/instance checks).
 func (c *Client) Identity(ctx context.Context) (ServerIdentity, error) {
 	var id ServerIdentity
+	ctx, cancel := withSyncTimeout(ctx, syncJSONTimeout)
+	defer cancel()
 	resp, err := c.do(ctx, http.MethodGet, "/device/v1/identity", nil)
 	if err != nil {
 		return id, err
@@ -27,7 +29,7 @@ func (c *Client) Identity(ctx context.Context) (ServerIdentity, error) {
 		return id, apiError(resp)
 	}
 	defer resp.Body.Close()
-	if err := json.NewDecoder(resp.Body).Decode(&id); err != nil {
+	if err := decodeJSONBounded(resp.Body, syncSmallResponseLimit, &id); err != nil {
 		return id, err
 	}
 	return id, nil
@@ -53,6 +55,8 @@ func (c *Client) Report(ctx context.Context, projectID string, rep DeviceReport)
 	if err != nil {
 		return "", err
 	}
+	ctx, cancel := withSyncTimeout(ctx, syncJSONTimeout)
+	defer cancel()
 	resp, err := c.do(ctx, http.MethodPost, "/api/v1/projects/"+url.PathEscape(projectID)+"/sync/report", bytes.NewReader(body))
 	if err != nil {
 		return "", err
@@ -65,7 +69,7 @@ func (c *Client) Report(ctx context.Context, projectID string, rep DeviceReport)
 		OK         bool   `json:"ok"`
 		ReceivedAt string `json:"received_at"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+	if err := decodeJSONBounded(resp.Body, syncSmallResponseLimit, &out); err != nil {
 		return "", err
 	}
 	return out.ReceivedAt, nil
@@ -90,6 +94,8 @@ type ModelCatalog struct {
 // Models fetches the server-issued model catalog authorized for this device.
 func (c *Client) Models(ctx context.Context) (ModelCatalog, error) {
 	var cat ModelCatalog
+	ctx, cancel := withSyncTimeout(ctx, syncJSONTimeout)
+	defer cancel()
 	resp, err := c.do(ctx, http.MethodGet, "/device/v1/models", nil)
 	if err != nil {
 		return cat, err
@@ -98,7 +104,7 @@ func (c *Client) Models(ctx context.Context) (ModelCatalog, error) {
 		return cat, apiError(resp)
 	}
 	defer resp.Body.Close()
-	if err := json.NewDecoder(resp.Body).Decode(&cat); err != nil {
+	if err := decodeJSONBounded(resp.Body, syncSmallResponseLimit, &cat); err != nil {
 		return cat, err
 	}
 	return cat, nil

@@ -74,7 +74,7 @@ func handleAnthropicPassthrough(w http.ResponseWriter, r *http.Request) {
 			apiKey = route.APIKey
 		}
 	}
-	proxyReq, err := http.NewRequest(r.Method, targetURL, bytes.NewReader(body))
+	proxyReq, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL, bytes.NewReader(body))
 	if err != nil {
 		finishCapture(capID, http.StatusInternalServerError, time.Since(startTime), nil, err.Error(), "")
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -120,7 +120,8 @@ func handleAnthropicPassthrough(w http.ResponseWriter, r *http.Request) {
 
 	// 10. Stream SSE lines directly to Claude Code, capturing for inspector
 	flusher, _ := w.(http.Flusher)
-	var captureBuf bytes.Buffer
+	var captureBuf cappedBuffer
+	captureBuf.limit = captureMaxEventsBytes
 	tee := io.TeeReader(resp.Body, &captureBuf)
 	buf := make([]byte, 4096)
 	var totalBytes int

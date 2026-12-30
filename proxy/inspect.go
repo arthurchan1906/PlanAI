@@ -89,14 +89,29 @@ func startCapture(agent, method, path, model string, reqBody []byte, reqHeaders 
 		Model:      model,
 		ReqSize:    len(reqBody),
 		ReqHeaders: reqHeaders,
-		ReqBody:    string(reqBody),
-		ReqUnified: reqUnified,
+		ReqBody:    truncateCapture(string(reqBody), captureMaxBodyBytes),
+		ReqUnified: truncateCapture(reqUnified, captureMaxBodyBytes),
 	}
 	captureLog = append(captureLog, entry)
-	if len(captureLog) > maxCapture {
-		captureLog = captureLog[len(captureLog)-maxCapture:]
-	}
+	trimCaptureLocked()
 	return id
+}
+
+// trimCaptureLocked enforces the entry-count and total-byte caps of the
+// in-memory inspector ring by dropping the oldest entries first.
+func trimCaptureLocked() {
+	total := 0
+	for i := range captureLog {
+		total += captureEntryBytes(captureLog[i])
+	}
+	drop := 0
+	for len(captureLog)-drop > maxCapture || (total > captureMaxTotalBytes && drop < len(captureLog)) {
+		total -= captureEntryBytes(captureLog[drop])
+		drop++
+	}
+	if drop > 0 {
+		captureLog = append([]captureEntry(nil), captureLog[drop:]...)
+	}
 }
 
 // Update the counters together so polling cannot see a partial result.
@@ -128,8 +143,9 @@ func finishCapture(id string, status int, duration time.Duration, respHeaders ma
 			captureLog[i].Duration = duration.Truncate(time.Millisecond).String()
 			captureLog[i].RespSize = len(respBody)
 			captureLog[i].RespHeaders = respHeaders
-			captureLog[i].RespBody = respBody
-			captureLog[i].RespEvents = respEvents
+			captureLog[i].RespBody = truncateCapture(respBody, captureMaxBodyBytes)
+			captureLog[i].RespEvents = truncateCapture(respEvents, captureMaxEventsBytes)
+			trimCaptureLocked()
 			return
 		}
 	}

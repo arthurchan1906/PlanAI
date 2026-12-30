@@ -1,0 +1,120 @@
+package proxy
+
+import (
+	"bytes"
+	"fmt"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+)
+
+// Resource bounds for the local proxy: inbound bodies, non-streaming upstream
+// responses/timeouts and the in-memory inspector capture ring.
+const (
+	// proxyMaxRequestBody bounds an inbound agent request body.
+	proxyMaxRequestBody = 64 << 20
+	// proxyMaxResponseBytes bounds a non-streaming upstream response read.
+	proxyMaxResponseBytes = 64 << 20
+	// proxyNonStreamUpstreamTimeout caps a non-streaming upstream call.
+	proxyNonStreamUpstreamTimeout = 5 * time.Minute
+	// captureMaxBodyBytes bounds one captured request/response body.
+	captureMaxBodyBytes = 128 << 10
+	// captureMaxEventsBytes bounds a captured SSE event stream.
+	captureMaxEventsBytes = 256 << 10
+	// captureMaxTotalBytes bounds total in-memory capture storage.
+	captureMaxTotalBytes = 64 << 20
+)
+
+// cappedBuffer buffers up to limit bytes and discards the rest while still
+// reporting a full write, so streaming relays keep working with a bounded
+// capture copy.
+type cappedBuffer struct {
+	buf       bytes.Buffer
+	limit     int
+	truncated int
+}
+
+func (c *cappedBuffer) Write(p []byte) (int, error) {
+	if c.limit <= 0 {
+		c.limit = captureMaxBodyBytes
+	}
+	rem := c.limit - c.buf.Len()
+	if rem > 0 {
+		if len(p) <= rem {
+			c.buf.Write(p)
+		} else {
+			c.buf.Write(p[:rem])
+			c.truncated += len(p) - rem
+		}
+	} else {
+		c.truncated += len(p)
+	}
+	return len(p), nil
+}
+
+func (c *cappedBuffer) String() string {
+	s := c.buf.String()
+	if c.truncated > 0 {
+		s += fmt.Sprintf("\n…[truncated %d bytes]", c.truncated)
+	}
+	return s
+}
+
+// truncateCapture bounds a captured string, appending a truncation marker.
+func truncateCapture(s string, limit int) string {
+	if limit <= 0 || len(s) <= limit {
+		return s
+	}
+	return s[:limit] + fmt.Sprintf("…[truncated %d bytes]", len(s)-limit)
+}
+
+func captureEntryBytes(e captureEntry) int {
+	return len(e.ReqBody) + len(e.ReqUnified) + len(e.RespBody) + len(e.RespEvents)
+}
+
+// isLoopbackRequestHost reports whether a Host header / URL host is loopback.
+func isLoopbackRequestHost(hostport string) bool {
+	host := hostOnly(hostport)
+	if host == "localhost" {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.IsLoopback()
+	}
+	return false
+}
+
+// allowLocalModelRequest blocks browser-originated requests that do not come
+// from a loopback origin/host (CSRF / DNS-rebinding defense). CLI and agent
+// requests send no Origin/Referer/Sec-Fetch-Site headers and are unaffected.
+func allowLocalModelRequest(r *http.Request) bool {
+	browser := false
+	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+		browser = true
+		u, err := url.Parse(origin)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || !isLoopbackRequestHost(u.Host) {
+			return false
+		}
+	}
+	if ref := strings.TrimSpace(r.Header.Get("Referer")); ref != "" {
+		browser = true
+		u, err := url.Parse(ref)
+		if err != nil || !isLoopbackRequestHost(u.Host) {
+			return false
+		}
+	}
+	if sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); sfs != "" {
+		browser = true
+		switch sfs {
+		case "same-origin", "same-site", "none":
+		default:
+			return false
+		}
+	}
+	if browser && !isLoopbackRequestHost(r.Host) {
+		return false
+	}
+	return true
+}

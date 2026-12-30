@@ -9,7 +9,6 @@ import (
 	"database/sql"
 	"encoding/binary"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -426,8 +425,11 @@ func (c *Client) ListBackups(ctx context.Context, projectID string) ([]BackupRec
 }
 
 // DownloadBackup streams the encrypted backup to destPath and verifies it
-// against the X-Backup-SHA256 response header.
+// against the X-Backup-SHA256 response header. The stream is bounded by
+// X-Backup-Size when present (absolute cap otherwise) with a total deadline.
 func (c *Client) DownloadBackup(ctx context.Context, projectID, backupID, destPath string) (string, int64, error) {
+	ctx, cancel := withSyncTimeout(ctx, syncDownloadTimeout)
+	defer cancel()
 	resp, err := c.do(ctx, http.MethodGet, backupProjectPath(projectID, "/"+url.PathEscape(backupID)), nil)
 	if err != nil {
 		return "", 0, err
@@ -443,18 +445,34 @@ func (c *Client) DownloadBackup(ctx context.Context, projectID, backupID, destPa
 	if id := resp.Header.Get("X-Backup-ID"); id != "" && id != backupID {
 		return "", 0, fmt.Errorf("backup id mismatch: requested %s got %s", backupID, id)
 	}
+	sizeLimit := syncDownloadMaxBytes
+	haveSize := false
+	if n, ok, perr := parseSizeHeader(resp.Header.Get("X-Backup-Size")); perr != nil {
+		return "", 0, perr
+	} else if ok {
+		sizeLimit = n
+		haveSize = true
+	}
 	f, err := os.OpenFile(destPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return "", 0, err
 	}
 	h := sha256.New()
 	cw := &countingWriter{w: io.MultiWriter(f, h)}
-	_, copyErr := io.Copy(cw, resp.Body)
+	_, copyErr := io.Copy(cw, io.LimitReader(resp.Body, sizeLimit+1))
 	syncErr := f.Sync()
 	closeErr := f.Close()
 	if copyErr != nil {
 		_ = os.Remove(destPath)
 		return "", 0, copyErr
+	}
+	if cw.n > sizeLimit {
+		_ = os.Remove(destPath)
+		return "", 0, fmt.Errorf("backup download exceeds expected size %d", sizeLimit)
+	}
+	if haveSize && cw.n != sizeLimit {
+		_ = os.Remove(destPath)
+		return "", 0, fmt.Errorf("backup download size mismatch: got %d want %d", cw.n, sizeLimit)
 	}
 	if syncErr != nil {
 		_ = os.Remove(destPath)
@@ -485,7 +503,8 @@ func (c *Client) DeleteBackup(ctx context.Context, projectID, backupID string) e
 	return nil
 }
 
-// decodeLimitedJSON decodes JSON from r with a byte limit.
+// decodeLimitedJSON decodes JSON from r with a hard byte limit; oversized
+// responses return an error instead of being silently truncated.
 func decodeLimitedJSON(r io.Reader, limit int64, v any) error {
-	return json.NewDecoder(io.LimitReader(r, limit)).Decode(v)
+	return decodeJSONBounded(r, limit, v)
 }

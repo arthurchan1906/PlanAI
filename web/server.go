@@ -4,6 +4,7 @@ package web
 import (
 	"encoding/json"
 	"fmt"
+	"html"
 	"io/fs"
 	"net"
 	"net/http"
@@ -107,7 +108,7 @@ func (s *Server) Listen() error {
 
 		if s.diagnostic && (path == "index.html" || !strings.Contains(path, ".")) {
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			fmt.Fprintf(w, `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>AIPMC 诊断页</title></head><body style="font-family:sans-serif;padding:2rem"><h1>AIPMC 本机诊断页</h1><p>本地完整 Web 已退役；项目管理请使用 aipmc-server 管理端 <code>/admin/</code>。</p><ul><li>项目: %s</li><li>路径: %s</li><li><a href="/proxy-usage">Proxy Token 用量</a></li><li><a href="/health">/health</a></li><li><a href="/__proxy/inspect">/__proxy/inspect</a>（需 proxy token）</li></ul></body></html>`, s.projectName, s.projectPath)
+			fmt.Fprintf(w, `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>AIPMC 诊断页</title></head><body style="font-family:sans-serif;padding:2rem"><h1>AIPMC 本机诊断页</h1><p>本地完整 Web 已退役；项目管理请使用 aipmc-server 管理端 <code>/admin/</code>。</p><ul><li>项目: %s</li><li>路径: %s</li><li><a href="/proxy-usage">Proxy Token 用量</a></li><li><a href="/health">/health</a></li><li><a href="/__proxy/inspect">/__proxy/inspect</a>（需 proxy token）</li></ul></body></html>`, html.EscapeString(s.projectName), html.EscapeString(s.projectPath))
 			return
 		}
 

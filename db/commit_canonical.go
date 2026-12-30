@@ -259,6 +259,13 @@ func testRank(s string) int {
 }
 
 func strictestReviewStatus(a, b string) string {
+	sa, sb := strings.ToLower(strings.TrimSpace(a)), strings.ToLower(strings.TrimSpace(b))
+	if (sa == "approved" && sb == "rejected") || (sa == "rejected" && sb == "approved") {
+		// Contradictory duplicate rows for the same commit must not silently
+		// collapse to "approved" (would bypass the review gate); prefer the
+		// safe-fail verdict.
+		return "rejected"
+	}
 	if reviewRank(b) > reviewRank(a) {
 		return b
 	}
@@ -266,6 +273,10 @@ func strictestReviewStatus(a, b string) string {
 }
 
 func strictestTestStatus(a, b string) string {
+	sa, sb := strings.ToLower(strings.TrimSpace(a)), strings.ToLower(strings.TrimSpace(b))
+	if (sa == "passed" && sb == "failed") || (sa == "failed" && sb == "passed") {
+		return "failed"
+	}
 	if testRank(b) > testRank(a) {
 		return b
 	}

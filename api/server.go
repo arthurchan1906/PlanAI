@@ -1,14 +1,19 @@
 package api
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
-	"strings"
 	"sync"
 
 	"aipmc/web"
 )
+
+// maxAPIBodyBytes bounds /pmai/* request bodies so a local caller cannot
+// force an unbounded in-memory read.
+const maxAPIBodyBytes = 8 << 20
 
 // Server is the HTTP API handler for /pmai/* routes.
 type Server struct {
@@ -51,8 +56,17 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
-	rawBody, _ := io.ReadAll(r.Body)
-	r.Body = io.NopCloser(strings.NewReader(string(rawBody))) // rewind for readBody
+	rawBody, rerr := io.ReadAll(http.MaxBytesReader(w, r.Body, maxAPIBodyBytes))
+	if rerr != nil {
+		var mbe *http.MaxBytesError
+		if errors.As(rerr, &mbe) {
+			web.SendError(w, http.StatusRequestEntityTooLarge, "request body too large")
+		} else {
+			web.SendError(w, http.StatusBadRequest, "read request body failed")
+		}
+		return
+	}
+	r.Body = io.NopCloser(bytes.NewReader(rawBody)) // rewind for readBody (single copy)
 	body := readBody(r)
 
 	if s.handleChatRoutes(w, r, method, path, q, body) {

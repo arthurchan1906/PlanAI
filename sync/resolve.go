@@ -407,6 +407,15 @@ func ResolveConflictSelect(db *sql.DB, conflictID string, choices map[string]str
 			}
 		}
 	}
+	// Re-check the done-gate AFTER applying explicit choices and folding newer
+	// outbox edits: either can introduce status=done (previously the gate was
+	// only evaluated on the pre-choice merge), which must still be backed by a
+	// verified commit.
+	if gate, gerr := doneGateConflict(tx, c.Table, localMap, mergedMap); gerr != nil {
+		return gerr
+	} else if len(gate) > 0 {
+		return fmt.Errorf("field_select result would set task status to done without a verified commit; verify a commit for the task first or choose a non-done status")
+	}
 	// Same lightweight business-constraint check as auto-merge: an explicit
 	// field_select must not land an invalid task row (empty title, violating
 	// priority, empty status). Legacy priorities unchanged from the base row

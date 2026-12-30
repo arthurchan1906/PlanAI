@@ -89,8 +89,8 @@ func TestCommitField3MergeStrictStatusesAndLegacyTaskID(t *testing.T) {
 	local["task_id"], remote["task_id"] = "task-2", "task-3"
 
 	mergedJSON, conflicts, err := field3MergeTable("commits", base, local, remote, commitCols())
-	if err != nil || len(conflicts) != 0 {
-		t.Fatalf("commit merge: conflicts=%v err=%v", conflicts, err)
+	if err != nil || len(conflicts) != 1 || conflicts[0] != "review_status" {
+		t.Fatalf("commit merge: conflicts=%v err=%v (approved vs rejected must be a manual conflict)", conflicts, err)
 	}
 	m, err := parseJSONObject(mergedJSON)
 	if err != nil {
@@ -98,6 +98,15 @@ func TestCommitField3MergeStrictStatusesAndLegacyTaskID(t *testing.T) {
 	}
 	if m["review_status"] != "approved" || m["test_status"] != "passed" || m["task_id"] != "task-2" {
 		t.Fatalf("merged commit = %v", m)
+	}
+	// approved vs rejected and passed vs failed are contradictory: both
+	// columns must surface as conflicts instead of auto-picking a pass value.
+	base["review_status"], base["test_status"] = "pending", "not_run"
+	local["review_status"], remote["review_status"] = "approved", "rejected"
+	local["test_status"], remote["test_status"] = "passed", "failed"
+	_, conflicts, err = field3MergeTable("commits", base, local, remote, commitCols())
+	if err != nil || len(conflicts) != 2 || conflicts[0] != "review_status" || conflicts[1] != "test_status" {
+		t.Fatalf("contradictory commit merge: conflicts=%v err=%v", conflicts, err)
 	}
 	// Base-aware regression (Claude 09:32 P0): local unchanged from base,
 	// remote explicitly downgraded to rejected/failed. The remote edit must

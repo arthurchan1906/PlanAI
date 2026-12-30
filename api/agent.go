@@ -605,72 +605,159 @@ func essentialSystemEnv() []string {
 	return out
 }
 
+// launchSpecJSON is the 0600 JSON spec consumed by the hidden `aipmc __run`
+// helper (main package). It carries cwd, argv and the full child environment,
+// so environment values (possibly decrypted credentials) and arguments never
+// appear inside shell/AppleScript/batch command text, argv, or process lists.
+type launchSpecJSON struct {
+	Dir  string   `json:"dir"`
+	Args []string `json:"args"`
+	Env  []string `json:"env"`
+}
+
+// writeLaunchSpec writes the agent launch spec to a 0700 temp dir as 0600 JSON
+// and returns its path.
+func writeLaunchSpec(dir string, args, env []string) (string, error) {
+	tmpDir, err := os.MkdirTemp("", "aipmc-launch-")
+	if err != nil {
+		return "", err
+	}
+	if err := os.Chmod(tmpDir, 0o700); err != nil {
+		_ = os.RemoveAll(tmpDir)
+		return "", err
+	}
+	raw, err := json.Marshal(launchSpecJSON{Dir: dir, Args: args, Env: env})
+	if err != nil {
+		_ = os.RemoveAll(tmpDir)
+		return "", err
+	}
+	specPath := filepath.Join(tmpDir, "spec.json")
+	if err := os.WriteFile(specPath, raw, 0o600); err != nil {
+		_ = os.RemoveAll(tmpDir)
+		return "", err
+	}
+	return specPath, nil
+}
+
+// shellQuote quotes a single shell word for POSIX sh.
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// appleScriptQuote escapes a string for use inside an AppleScript string
+// literal (double-quoted). Backslashes and double quotes are escaped; CR/LF
+// are dropped (they cannot appear in a single-line shell command safely).
+func appleScriptQuote(s string) string {
+	s = strings.ReplaceAll(s, "\r", "")
+	s = strings.ReplaceAll(s, "\n", "")
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	s = strings.ReplaceAll(s, `"`, `\"`)
+	return s
+}
+
+// batchEscape escapes a path for a quoted Windows batch argument: percent
+// signs are doubled. Double quotes/CR/LF in paths are rejected by the caller.
+func batchEscape(s string) string {
+	return strings.ReplaceAll(s, "%", "%%")
+}
+
+func batchSafeTitle(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '.' || r == '_' || r == '-' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	if b.Len() == 0 {
+		return "agent"
+	}
+	return b.String()
+}
+
 func launchInTerminal(cmd *exec.Cmd, envOverrides []string) error {
+	workDir := cmd.Dir
+	if workDir == "" {
+		workDir, _ = os.Getwd()
+	}
+	env := cmd.Env
+	if len(env) == 0 {
+		env = append(essentialSystemEnv(), envOverrides...)
+	}
+	self, err := os.Executable()
+	if err != nil {
+		return fmt.Errorf("resolve aipmc executable: %w", err)
+	}
+	specPath, err := writeLaunchSpec(workDir, cmd.Args, env)
+	if err != nil {
+		return fmt.Errorf("write launch spec: %w", err)
+	}
+	fail := func(err error) error {
+		_ = os.RemoveAll(filepath.Dir(specPath))
+		return err
+	}
+	name := batchSafeTitle(filepath.Base(cmd.Args[0]))
+	agentLabel := batchSafeTitle(cmd.Args[0])
+
 	switch runtime.GOOS {
 	case "windows":
-		exePath, err := exec.LookPath(cmd.Args[0])
-		if err != nil {
-			return fmt.Errorf("未找到 %s，请确认已安装并在 PATH 中", cmd.Args[0])
+		if strings.ContainsAny(self+specPath, "\"\r\n") {
+			return fail(errors.New("unsupported characters in launch path"))
 		}
-
-		workDir := cmd.Dir
-		if workDir == "" {
-			workDir, _ = os.Getwd()
-		}
-
 		var sb strings.Builder
 		sb.WriteString("@echo off\r\n")
 		sb.WriteString("chcp 65001 >nul 2>&1\r\n")
-		fmt.Fprintf(&sb, "cd /d \"%s\"\r\n", workDir)
-		sb.WriteString("title AIPM Agent - " + cmd.Args[0] + "\r\n")
-		for _, e := range envOverrides {
-			sb.WriteString("set " + e + "\r\n")
-		}
-		fmt.Fprintf(&sb, "echo Starting AIPM Agent - %s\r\n", cmd.Args[0])
-		sb.WriteString("echo.\r\n")
-		sb.WriteString(`"` + exePath + `"`)
-		for i := 1; i < len(cmd.Args); i++ {
-			sb.WriteString(" " + cmd.Args[i])
-		}
-		sb.WriteString("\r\n")
+		sb.WriteString("title AIPM Agent - " + agentLabel + "\r\n")
+		sb.WriteString(`"` + batchEscape(self) + `" __run "` + batchEscape(specPath) + "\"\r\n")
 		sb.WriteString("if %ERRORLEVEL% NEQ 0 (\r\n")
 		sb.WriteString("  echo.\r\n")
-		fmt.Fprintf(&sb, "  echo Error: %s exited with code %%ERRORLEVEL%%\r\n", cmd.Args[0])
+		sb.WriteString("  echo Error: AIPM Agent exited with code %ERRORLEVEL%\r\n")
 		sb.WriteString("  pause\r\n")
 		sb.WriteString(")\r\n")
 		sb.WriteString("del \"%~f0\"\r\n")
 
-		tmpFile, _ := os.CreateTemp("", "aipmc-launch-*.bat")
+		tmpFile, err := os.CreateTemp("", "aipmc-launch-*.bat")
+		if err != nil {
+			return fail(err)
+		}
 		tmpPath := tmpFile.Name()
-		tmpFile.WriteString(sb.String())
-		tmpFile.Close()
-
-		return exec.Command("cmd", "/c", "start",
-			fmt.Sprintf("AIPMC Agent - %s", cmd.Args[0]), "cmd", "/c", tmpPath).Start()
+		if _, err := tmpFile.WriteString(sb.String()); err != nil {
+			tmpFile.Close()
+			_ = os.Remove(tmpPath)
+			return fail(err)
+		}
+		if err := tmpFile.Close(); err != nil {
+			_ = os.Remove(tmpPath)
+			return fail(err)
+		}
+		if err := exec.Command("cmd", "/c", "start",
+			"AIPM Agent - "+name, "cmd", "/c", tmpPath).Start(); err != nil {
+			_ = os.Remove(tmpPath)
+			return fail(err)
+		}
+		return nil
 	case "darwin":
-		cdDir := cmd.Dir
-		if cdDir == "" {
-			cdDir, _ = os.Getwd()
+		command := "clear && printf '\\033[3J' && exec " + shellQuote(self) + " __run " + shellQuote(specPath)
+		script := `tell app "Terminal" to do script "` + appleScriptQuote(command) + `"`
+		if err := exec.Command("osascript", "-e", script).Start(); err != nil {
+			return fail(err)
 		}
-		var exports string
-		for _, e := range envOverrides {
-			exports += "export " + e + "; "
-		}
-		script := fmt.Sprintf(`tell app "Terminal" to do script "clear && printf '\\033[3J' && cd '%s' && %s %s"`,
-			cdDir, exports, strings.Join(cmd.Args, " "))
-		return exec.Command("osascript", "-e", script).Start()
+		return nil
 	default:
-		var exports string
-		for _, e := range envOverrides {
-			exports += "export " + e + "; "
-		}
-		fullCmd := exports + strings.Join(cmd.Args, " ")
+		fullCmd := "exec " + shellQuote(self) + " __run " + shellQuote(specPath)
 		terms := []string{"x-terminal-emulator", "gnome-terminal", "konsole", "xfce4-terminal"}
 		for _, term := range terms {
 			if _, err := exec.LookPath(term); err == nil {
-				return exec.Command(term, "-e", fullCmd).Start()
+				if err := exec.Command(term, "-e", fullCmd).Start(); err != nil {
+					return fail(err)
+				}
+				return nil
 			}
 		}
-		return cmd.Start()
+		if err := exec.Command(self, "__run", specPath).Start(); err != nil {
+			return fail(err)
+		}
+		return nil
 	}
 }

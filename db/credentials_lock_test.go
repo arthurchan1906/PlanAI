@@ -1,6 +1,36 @@
 package db
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
+
+// The credential session timeout must apply to every GetCredentialStore()
+// consumer (proxy routing, sync, agent launch, API handlers), not just the
+// Web UI's IsUnlocked check.
+func TestCredentialSessionExpiresForAllConsumers(t *testing.T) {
+	oldTimeout := sessionTimeout
+	sessionTimeout = 20 * time.Millisecond
+	t.Cleanup(func() {
+		sessionTimeout = oldTimeout
+		Lock()
+	})
+	cs := &CredentialStore{Keys: map[string]string{"anthropic": "sk-secret"}, Profile: "default"}
+	SetCredentialStore(cs)
+	if !IsUnlocked() || GetCredentialStore() == nil {
+		t.Fatal("fresh session should be unlocked")
+	}
+	time.Sleep(50 * time.Millisecond)
+	if IsUnlocked() {
+		t.Fatal("session should have expired")
+	}
+	if GetCredentialStore() != nil {
+		t.Fatal("expired session must return nil from GetCredentialStore")
+	}
+	if got := cs.Get("anthropic"); got != "" {
+		t.Fatalf("expired store handle still returns %q", got)
+	}
+}
 
 // Lock() must make old *CredentialStore handles unusable, not just clear the
 // global pointer.

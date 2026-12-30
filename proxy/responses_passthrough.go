@@ -3,6 +3,7 @@ package proxy
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -89,7 +90,9 @@ func handleResponsesPassthrough(w http.ResponseWriter, r *http.Request, block st
 		return
 	}
 
-	proxyReq, err := http.NewRequest(r.Method, targetURL, bytes.NewReader(body))
+	reqCtx, cancel := context.WithTimeout(r.Context(), proxyNonStreamUpstreamTimeout)
+	defer cancel()
+	proxyReq, err := http.NewRequestWithContext(reqCtx, r.Method, targetURL, bytes.NewReader(body))
 	if err != nil {
 		finishCapture(capID, http.StatusInternalServerError, time.Since(startTime), nil, err.Error(), "")
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -112,7 +115,16 @@ func handleResponsesPassthrough(w http.ResponseWriter, r *http.Request, block st
 	}
 	defer resp.Body.Close()
 
-	respBody, _ := io.ReadAll(resp.Body)
+	respBody, rerr := io.ReadAll(io.LimitReader(resp.Body, proxyMaxResponseBytes+1))
+	if rerr != nil || len(respBody) > proxyMaxResponseBytes {
+		msg := "upstream response read failed"
+		if rerr == nil {
+			msg = "upstream response too large"
+		}
+		finishCapture(capID, http.StatusBadGateway, time.Since(startTime), nil, msg, "")
+		http.Error(w, msg, http.StatusBadGateway)
+		return
+	}
 	if resp.StatusCode >= 400 {
 		finishCapture(capID, resp.StatusCode, time.Since(startTime), nil, string(respBody), "")
 		w.WriteHeader(resp.StatusCode)
@@ -149,7 +161,7 @@ func isStreamingResponses(body []byte) bool {
 // handleResponsesPassthroughStream 字节级 SSE 透传 streaming 响应。
 func handleResponsesPassthroughStream(w http.ResponseWriter, r *http.Request, body []byte, targetURL, apiKey, auth, capID string, model string, startTime time.Time, agent string, aliases codexToolAliases) {
 	sessionID := extractSessionID(body, r.Header)
-	proxyReq, err := http.NewRequest(r.Method, targetURL, bytes.NewReader(body))
+	proxyReq, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL, bytes.NewReader(body))
 	if err != nil {
 		finishCapture(capID, http.StatusInternalServerError, time.Since(startTime), nil, err.Error(), "")
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -183,7 +195,8 @@ func handleResponsesPassthroughStream(w http.ResponseWriter, r *http.Request, bo
 	w.WriteHeader(resp.StatusCode)
 
 	flusher, _ := w.(http.Flusher)
-	var captureBuf bytes.Buffer
+	var captureBuf cappedBuffer
+	captureBuf.limit = captureMaxEventsBytes
 	if len(aliases) > 0 && strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream") {
 		reader := bufio.NewReader(resp.Body)
 		for {

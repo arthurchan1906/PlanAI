@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -205,24 +206,40 @@ func prepareChatUpstream(virtualModel, endpoint, agent string, body any, apiKey 
 }
 
 // forwardToUpstream sends a non-streaming POST request to the upstream endpoint.
-// origReq is the original agent request, used to copy relevant headers.
+// origReq is the original agent request, used to copy relevant headers and
+// carry its context/cancellation. A bounded timeout prevents a hung upstream
+// from pinning the handler goroutine forever.
 func forwardToUpstream(endpoint string, body any, apiKey string, virtualModel, agent string, origReq *http.Request) ([]byte, error) {
 	url, bodyJSON, auth, routeKey, err := prepareChatUpstream(virtualModel, endpoint, agent, body, &apiKey)
 	if err != nil {
 		return nil, err
 	}
+	ctx := context.Background()
+	var srcHeader http.Header
+	if origReq != nil {
+		ctx = origReq.Context()
+		srcHeader = origReq.Header
+	}
+	ctx, cancel := context.WithTimeout(ctx, proxyNonStreamUpstreamTimeout)
+	defer cancel()
 
-	req, _ := http.NewRequest("POST", url, strings.NewReader(string(bodyJSON)))
-	copyUpstreamHeadersWithAuth(req.Header, origReq.Header, apiKey, auth == "none", routeKey)
+	req, err := http.NewRequestWithContext(ctx, "POST", url, strings.NewReader(string(bodyJSON)))
+	if err != nil {
+		return nil, err
+	}
+	copyUpstreamHeadersWithAuth(req.Header, srcHeader, apiKey, auth == "none", routeKey)
 	resp, err := upstreamHTTPClient.Do(req)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
 
-	respBody, err := io.ReadAll(resp.Body)
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, proxyMaxResponseBytes+1))
 	if err != nil {
 		return nil, err
+	}
+	if len(respBody) > proxyMaxResponseBytes {
+		return nil, fmt.Errorf("upstream response exceeds %d bytes", proxyMaxResponseBytes)
 	}
 
 	if resp.StatusCode >= 400 {

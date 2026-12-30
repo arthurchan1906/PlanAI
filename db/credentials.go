@@ -141,23 +141,48 @@ func clearBytes(b []byte) {
 // session state
 var (
 	globalStore    atomic.Value // stores *CredentialStore
+	sessionMu      sync.Mutex   // guards unlockedAt + globalStore transitions
 	unlockedAt     time.Time
 	sessionTimeout = 30 * time.Minute
 )
 
-// SetCredentialStore sets the global in-memory credential store and starts the session timer.
+// SetCredentialStore sets the global in-memory credential store and starts the
+// session timer. A nil store clears the session.
 func SetCredentialStore(cs *CredentialStore) {
+	sessionMu.Lock()
+	if cs == nil {
+		unlockedAt = time.Time{}
+	} else {
+		unlockedAt = time.Now()
+	}
 	globalStore.Store(cs)
-	unlockedAt = time.Now()
+	sessionMu.Unlock()
 }
 
-// GetCredentialStore returns the global store. Never expires – used by proxy routing.
+// GetCredentialStore returns the global store, enforcing the credential
+// session timeout for EVERY consumer (proxy routing, sync worker, agent
+// launch, API handlers). An expired session is locked (keys zeroed) and nil
+// is returned, so no code path can keep reading secrets past the timeout.
 func GetCredentialStore() *CredentialStore {
+	sessionMu.Lock()
 	v := globalStore.Load()
-	if v == nil {
+	var cs *CredentialStore
+	if v != nil {
+		cs = v.(*CredentialStore)
+	}
+	if cs == nil {
+		sessionMu.Unlock()
 		return nil
 	}
-	return v.(*CredentialStore)
+	if !unlockedAt.IsZero() && time.Since(unlockedAt) > sessionTimeout {
+		globalStore.Store((*CredentialStore)(nil))
+		unlockedAt = time.Time{}
+		sessionMu.Unlock()
+		cs.Lock()
+		return nil
+	}
+	sessionMu.Unlock()
+	return cs
 }
 
 // CurrentProfile returns the profile name of the currently loaded store, or empty.
@@ -168,21 +193,25 @@ func CurrentProfile() string {
 	return ""
 }
 
-// IsUnlocked returns true if store is set AND within session timeout. Used by Web UI.
+// IsUnlocked returns true if store is set AND within session timeout.
 func IsUnlocked() bool {
-	if time.Since(unlockedAt) > sessionTimeout {
-		return false
-	}
 	return GetCredentialStore() != nil
 }
 
 // Lock clears the session and zeroes the stored password.
 func Lock() {
-	if cs := GetCredentialStore(); cs != nil {
-		cs.Lock()
+	sessionMu.Lock()
+	v := globalStore.Load()
+	var cs *CredentialStore
+	if v != nil {
+		cs = v.(*CredentialStore)
 	}
 	globalStore.Store((*CredentialStore)(nil))
 	unlockedAt = time.Time{}
+	sessionMu.Unlock()
+	if cs != nil {
+		cs.Lock()
+	}
 }
 
 // Lock zeroes the session key and clears keys, so previously handed-out

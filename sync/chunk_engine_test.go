@@ -68,7 +68,7 @@ func TestEnginePullChunkedChange(t *testing.T) {
 	if err := InitLocal(d, 1); err != nil {
 		t.Fatalf("InitLocal: %v", err)
 	}
-	payload := `{"id":"d-remote","session_id":"s1","role":"user","source":"claude-code","content":"` + strings.Repeat("C", 600*1024) + `","metadata":"{}","created_at":"2026-12-28T00:00:02Z"}`
+	payload := `{"id":"d-remote","session_id":"s1","role":"user","source":"claude-code","content":"` + strings.Repeat("C", 600*1024) + `","embedding_json":"","metadata":"{}","thread_id":"","created_at":"2026-12-28T00:00:02Z"}`
 	half := len(payload) / 2
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {

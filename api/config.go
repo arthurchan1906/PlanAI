@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 
 	pmdb "aipmc/db"
 	"aipmc/proxy"
@@ -54,6 +55,35 @@ func mapProfile[T any](m map[string]any) T {
 	var p T
 	json.Unmarshal(data, &p)
 	return p
+}
+
+// validateExtraEnv restricts ExtraEnv keys to valid environment variable names
+// and rejects control characters in values (NUL/CR/LF) that would corrupt the
+// child environment or launcher data.
+func validateExtraEnv(m map[string]string) error {
+	for k, v := range m {
+		if !validEnvKey(k) {
+			return fmt.Errorf("invalid extra_env key %q", k)
+		}
+		if strings.ContainsAny(v, "\x00\r\n") {
+			return fmt.Errorf("invalid extra_env value for %q: control characters are not allowed", k)
+		}
+	}
+	return nil
+}
+
+func validEnvKey(k string) bool {
+	if k == "" || len(k) > 128 {
+		return false
+	}
+	for i := 0; i < len(k); i++ {
+		c := k[i]
+		if c == '_' || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (i > 0 && c >= '0' && c <= '9') {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 func (s *Server) handlePostConfig(w http.ResponseWriter, body map[string]any) {
@@ -116,6 +146,16 @@ func (s *Server) handlePostConfig(w http.ResponseWriter, body map[string]any) {
 		}
 	} else {
 		gcfg.ExtraEnv = nil
+	}
+	if err := validateExtraEnv(gcfg.ExtraEnv); err != nil {
+		web.SendError(w, 400, err.Error())
+		return
+	}
+	for _, m := range []map[string]string{gcfg.Claude.ExtraEnv, gcfg.Codex.ExtraEnv, gcfg.Gemini.ExtraEnv, gcfg.OpenCode.ExtraEnv} {
+		if err := validateExtraEnv(m); err != nil {
+			web.SendError(w, 400, err.Error())
+			return
+		}
 	}
 	// Handle new fields: default_model, project_model, agent_overrides
 	if v := u.Str(body["project_model"]); v != "" {
@@ -326,6 +366,9 @@ func (s *Server) handleCredentials(w http.ResponseWriter, body map[string]any) {
 			return
 		}
 		store.UnlockSession([]byte(password))
+		if old := pmdb.GetCredentialStore(); old != nil && old != store {
+			old.Lock()
+		}
 		pmdb.SetCredentialStore(store)
 		pmdb.MigrateSensitiveExtraEnv()
 		web.SendJSON(w, map[string]any{"ok": true, "unlocked": len(store.List()), "timeout": 1800, "profile": profile})
@@ -361,13 +404,16 @@ func (s *Server) handleCredentials(w http.ResponseWriter, body map[string]any) {
 		// password 为空时允许使用已解锁会话的会话密钥保存（UI 在解锁状态下不提示密码）
 		password, _ := body["password"].(string)
 		if password == "" {
-			if !pmdb.IsUnlocked() || pmdb.GetCredentialStore() == nil {
+			cs := pmdb.GetCredentialStore()
+			if cs == nil {
 				web.SendError(w, 401, "credential session locked or expired — unlock first or provide password")
 				return
 			}
-			cs := pmdb.GetCredentialStore()
+			if cs.Profile != profile {
+				web.SendError(w, 400, "profile mismatch: the unlocked session is for profile "+cs.Profile+"; provide the password for profile "+profile)
+				return
+			}
 			cs.Set(provider, key)
-			cs.Profile = profile
 			if err := cs.SaveToFile(); err != nil {
 				web.SendError(w, 500, err.Error())
 				return
@@ -383,7 +429,10 @@ func (s *Server) handleCredentials(w http.ResponseWriter, body map[string]any) {
 		}
 		store.Set(provider, key)
 		store.Profile = profile
-		pmdb.SaveCredentialsToProfile(store, []byte(password), profile)
+		if err := pmdb.SaveCredentialsToProfile(store, []byte(password), profile); err != nil {
+			web.SendError(w, 500, err.Error())
+			return
+		}
 		if old := pmdb.GetCredentialStore(); old != nil && old != store {
 			old.Lock()
 		}
@@ -400,13 +449,16 @@ func (s *Server) handleCredentials(w http.ResponseWriter, body map[string]any) {
 		// password 为空时允许使用已解锁会话的会话密钥保存（UI 在解锁状态下不提示密码）
 		password, _ := body["password"].(string)
 		if password == "" {
-			if !pmdb.IsUnlocked() || pmdb.GetCredentialStore() == nil {
+			cs := pmdb.GetCredentialStore()
+			if cs == nil {
 				web.SendError(w, 401, "credential session locked or expired — unlock first or provide password")
 				return
 			}
-			cs := pmdb.GetCredentialStore()
+			if cs.Profile != profile {
+				web.SendError(w, 400, "profile mismatch: the unlocked session is for profile "+cs.Profile+"; provide the password for profile "+profile)
+				return
+			}
 			cs.Remove(provider)
-			cs.Profile = profile
 			if err := cs.SaveToFile(); err != nil {
 				web.SendError(w, 500, err.Error())
 				return
@@ -421,7 +473,10 @@ func (s *Server) handleCredentials(w http.ResponseWriter, body map[string]any) {
 		}
 		store.Remove(provider)
 		store.Profile = profile
-		pmdb.SaveCredentialsToProfile(store, []byte(password), profile)
+		if err := pmdb.SaveCredentialsToProfile(store, []byte(password), profile); err != nil {
+			web.SendError(w, 500, err.Error())
+			return
+		}
 		if old := pmdb.GetCredentialStore(); old != nil && old != store {
 			old.Lock()
 		}
@@ -438,6 +493,12 @@ func (s *Server) handleCredentials(w http.ResponseWriter, body map[string]any) {
 		if err := pmdb.ChangePasswordForProfile([]byte(oldPass), []byte(newPass), profile); err != nil {
 			web.SendError(w, 401, err.Error())
 			return
+		}
+		// Invalidate any in-memory session for this profile: its cached
+		// sessionKey still holds the OLD password and a later SaveToFile would
+		// re-encrypt (and effectively revert) the profile with it.
+		if cur := pmdb.GetCredentialStore(); cur != nil && cur.Profile == profile {
+			pmdb.Lock()
 		}
 		web.SendJSON(w, map[string]any{"ok": true})
 
@@ -476,6 +537,11 @@ func (s *Server) handleCredentials(w http.ResponseWriter, body map[string]any) {
 		if err := pmdb.DeleteProfile(name); err != nil {
 			web.SendError(w, 400, err.Error())
 			return
+		}
+		// Drop any in-memory session for the deleted profile so stale keys /
+		// session password cannot be reused.
+		if cur := pmdb.GetCredentialStore(); cur != nil && cur.Profile == name {
+			pmdb.Lock()
 		}
 		web.SendJSON(w, map[string]any{"ok": true})
 

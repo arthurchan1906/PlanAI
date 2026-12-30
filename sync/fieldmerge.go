@@ -42,10 +42,23 @@ func field3MergeTable(table string, base, local, remote map[string]any, cols []s
 			if table == "commits" {
 				switch c {
 				case "review_status":
-					merged[c] = strictestReviewStatus(l, r)
+					if contradictoryReviewStatus(l, r) {
+						// approved vs rejected is a real disagreement that must
+						// not auto-resolve to "approved" (would bypass the
+						// review/done gate); surface it as a field conflict.
+						conflicts = append(conflicts, c)
+						merged[c] = l
+					} else {
+						merged[c] = strictestReviewStatus(l, r)
+					}
 					continue
 				case "test_status":
-					merged[c] = strictestTestStatus(l, r)
+					if contradictoryTestStatus(l, r) {
+						conflicts = append(conflicts, c)
+						merged[c] = l
+					} else {
+						merged[c] = strictestTestStatus(l, r)
+					}
 					continue
 				case "task_id":
 					// commits.task_id is legacy display-only metadata now that
@@ -144,6 +157,21 @@ func strictestReviewStatus(a, b any) any {
 		return b
 	}
 	return a
+}
+
+// contradictoryReviewStatus reports whether two review outcomes directly
+// contradict each other (approved vs rejected). Such a pair must become a
+// manual conflict instead of auto-picking the pass-like value.
+func contradictoryReviewStatus(a, b any) bool {
+	sa, sb := strings.ToLower(strings.TrimSpace(asString(a))), strings.ToLower(strings.TrimSpace(asString(b)))
+	return (sa == "approved" && sb == "rejected") || (sa == "rejected" && sb == "approved")
+}
+
+// contradictoryTestStatus reports whether two test outcomes directly
+// contradict each other (passed vs failed).
+func contradictoryTestStatus(a, b any) bool {
+	sa, sb := strings.ToLower(strings.TrimSpace(asString(a))), strings.ToLower(strings.TrimSpace(asString(b)))
+	return (sa == "passed" && sb == "failed") || (sa == "failed" && sb == "passed")
 }
 
 func strictestTestStatus(a, b any) any {

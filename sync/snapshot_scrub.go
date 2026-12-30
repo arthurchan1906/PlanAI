@@ -139,6 +139,9 @@ func scrubSnapshotDB(d *sql.DB) error {
 	if err := scrubSharedRowFilters(d); err != nil {
 		return err
 	}
+	if err := scrubDerivedColumns(d); err != nil {
+		return err
+	}
 	// Filtering shared rows (e.g. dropping local short-hash commits) fires the
 	// normal search triggers on the snapshot copy, which re-enqueue IDs into
 	// commit_search_pending after the table loop cleared it. Clear the derived
@@ -173,6 +176,24 @@ func scrubSharedRowFilters(d *sql.DB) error {
 		if _, err := d.Exec("DELETE FROM " + quoteIdent(spec.name) + " WHERE NOT COALESCE((" + spec.where + "),0)"); err != nil {
 			return fmt.Errorf("filter %s: %w", spec.name, err)
 		}
+	}
+	return nil
+}
+
+// scrubDerivedColumns clears derived (device-local) columns inside shared
+// tables before upload. discussion_log.embedding_json holds locally computed
+// vectors (DATA-CLASSIFICATION.md: derived, must not propagate to the shared
+// baseline or other devices).
+func scrubDerivedColumns(d *sql.DB) error {
+	var n int
+	if err := d.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('discussion_log') WHERE name='embedding_json'`).Scan(&n); err != nil {
+		return err
+	}
+	if n == 0 {
+		return nil
+	}
+	if _, err := d.Exec(`UPDATE discussion_log SET embedding_json='' WHERE embedding_json IS NOT NULL AND embedding_json <> ''`); err != nil {
+		return fmt.Errorf("clear discussion_log.embedding_json: %w", err)
 	}
 	return nil
 }

@@ -115,6 +115,8 @@ func NewClient(baseURL, token string) *Client {
 // newSyncHTTPClient bounds connection setup and response-header wait, but not
 // the total request duration: baseline/backup transfers and large chunked
 // pushes can legitimately stream for minutes on a slow link or a large DB.
+// Per-call context deadlines and response size caps are applied by the
+// individual client methods.
 func newSyncHTTPClient() *http.Client {
 	tr, ok := http.DefaultTransport.(*http.Transport)
 	if !ok {
@@ -124,6 +126,56 @@ func newSyncHTTPClient() *http.Client {
 	}
 	tr.ResponseHeaderTimeout = 120 * time.Second
 	return &http.Client{Transport: tr}
+}
+
+// Bounds for sync HTTP calls: JSON APIs get a total timeout and response size
+// cap; large file transfers get a generous streaming timeout and must match
+// the server-reported size header (or an absolute cap when absent).
+const (
+	syncJSONTimeout        = 2 * time.Minute
+	syncDownloadTimeout    = 30 * time.Minute
+	syncSmallResponseLimit = 4 << 20
+	syncPullResponseLimit  = 64 << 20
+	syncChunkResponseLimit = 4 << 20
+	// chunked pull reassembly bounds
+	syncPullChunkTotalMax = 4096
+	syncPullChunkBytesMax = 128 << 20
+	// absolute download cap when the server omits the size header
+	syncDownloadMaxBytes = int64(8) << 30
+)
+
+func withSyncTimeout(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(ctx, d)
+}
+
+// decodeJSONBounded decodes JSON from r with a hard size limit; oversized
+// responses return an error instead of being silently truncated or buffered
+// without bound. Empty bodies return io.EOF (decoder-compatible).
+func decodeJSONBounded(r io.Reader, limit int64, v any) error {
+	raw, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
+		return err
+	}
+	if int64(len(raw)) > limit {
+		return fmt.Errorf("server response exceeds %d bytes", limit)
+	}
+	if len(raw) == 0 {
+		return io.EOF
+	}
+	return json.NewDecoder(bytes.NewReader(raw)).Decode(v)
+}
+
+// parseSizeHeader parses an optional decimal size header, returning (limit,
+// true, nil) when valid.
+func parseSizeHeader(header string) (int64, bool, error) {
+	if strings.TrimSpace(header) == "" {
+		return 0, false, nil
+	}
+	n, err := strconv.ParseInt(strings.TrimSpace(header), 10, 64)
+	if err != nil || n < 0 {
+		return 0, false, fmt.Errorf("invalid size header %q", header)
+	}
+	return n, true, nil
 }
 
 // SetExpectedInstance pins the server identity this client asserts on every
@@ -248,6 +300,8 @@ func apiError(resp *http.Response) error {
 
 func (c *Client) Status(ctx context.Context, projectID string) (RemoteStatus, error) {
 	var st RemoteStatus
+	ctx, cancel := withSyncTimeout(ctx, syncJSONTimeout)
+	defer cancel()
 	resp, err := c.do(ctx, http.MethodGet, "/api/v1/projects/"+url.PathEscape(projectID)+"/sync/status", nil)
 	if err != nil {
 		return st, err
@@ -256,7 +310,7 @@ func (c *Client) Status(ctx context.Context, projectID string) (RemoteStatus, er
 		return st, apiError(resp)
 	}
 	defer resp.Body.Close()
-	if err := json.NewDecoder(resp.Body).Decode(&st); err != nil {
+	if err := decodeJSONBounded(resp.Body, syncSmallResponseLimit, &st); err != nil {
 		return st, err
 	}
 	return st, nil
@@ -298,6 +352,8 @@ func (c *Client) Push(ctx context.Context, projectID string, schemaVersion int, 
 	if err != nil {
 		return res, err
 	}
+	ctx, cancel := withSyncTimeout(ctx, syncJSONTimeout)
+	defer cancel()
 	resp, err := c.postJSON(ctx, "/api/v1/projects/"+url.PathEscape(projectID)+"/sync/push", body)
 	if err != nil {
 		return res, err
@@ -306,7 +362,7 @@ func (c *Client) Push(ctx context.Context, projectID string, schemaVersion int, 
 		return res, apiError(resp)
 	}
 	defer resp.Body.Close()
-	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
+	if err := decodeJSONBounded(resp.Body, syncSmallResponseLimit, &res); err != nil {
 		return res, err
 	}
 	return res, nil
@@ -318,6 +374,8 @@ func (c *Client) Pull(ctx context.Context, projectID string, since int64, limit 
 	if limit > 0 {
 		path += fmt.Sprintf("&limit=%d", limit)
 	}
+	ctx, cancel := withSyncTimeout(ctx, syncJSONTimeout)
+	defer cancel()
 	resp, err := c.do(ctx, http.MethodGet, path, nil)
 	if err != nil {
 		return res, err
@@ -326,7 +384,7 @@ func (c *Client) Pull(ctx context.Context, projectID string, since int64, limit 
 		return res, apiError(resp)
 	}
 	defer resp.Body.Close()
-	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
+	if err := decodeJSONBounded(resp.Body, syncPullResponseLimit, &res); err != nil {
 		return res, err
 	}
 	return res, nil
@@ -338,6 +396,8 @@ func (c *Client) RegisterProject(ctx context.Context, projectID, name string) er
 	if err != nil {
 		return err
 	}
+	ctx, cancel := withSyncTimeout(ctx, syncJSONTimeout)
+	defer cancel()
 	resp, err := c.do(ctx, http.MethodPost, "/api/v1/projects", bytes.NewReader(body))
 	if err != nil {
 		return err
@@ -361,6 +421,8 @@ func (c *Client) UploadSnapshot(ctx context.Context, projectID string, meta Snap
 }
 
 func (c *Client) uploadDB(ctx context.Context, endpoint string, meta any, snapshotID, filePath string, receipt any) error {
+	ctx, cancel := withSyncTimeout(ctx, syncDownloadTimeout)
+	defer cancel()
 	f, err := os.Open(filePath)
 	if err != nil {
 		return err
@@ -399,7 +461,7 @@ func (c *Client) uploadDB(ctx context.Context, endpoint string, meta any, snapsh
 	}
 	defer resp.Body.Close()
 	if receipt != nil {
-		return json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(receipt)
+		return decodeJSONBounded(resp.Body, syncSmallResponseLimit, receipt)
 	}
 	return nil
 }
@@ -415,6 +477,8 @@ func (c *Client) bootstrap(ctx context.Context, projectID, key, id string) (Boot
 	if err != nil {
 		return res, err
 	}
+	ctx, cancel := withSyncTimeout(ctx, syncJSONTimeout)
+	defer cancel()
 	resp, err := c.do(ctx, http.MethodPost,
 		"/api/v1/projects/"+url.PathEscape(projectID)+"/sync/bootstrap", bytes.NewReader(body))
 	if err != nil {
@@ -424,15 +488,19 @@ func (c *Client) bootstrap(ctx context.Context, projectID, key, id string) (Boot
 		return res, apiError(resp)
 	}
 	defer resp.Body.Close()
-	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
+	if err := decodeJSONBounded(resp.Body, syncSmallResponseLimit, &res); err != nil {
 		return res, err
 	}
 	return res, nil
 }
 
 // DownloadBaseline streams the clean baseline snapshot to destPath and
-// verifies it against X-Snapshot-SHA256.
+// verifies it against X-Snapshot-SHA256. The stream is bounded by
+// X-Snapshot-Size when present (absolute cap otherwise) and has a total
+// deadline so a hung/malicious server cannot fill the disk or block forever.
 func (c *Client) DownloadBaseline(ctx context.Context, projectID, destPath string) (string, int64, error) {
+	ctx, cancel := withSyncTimeout(ctx, syncDownloadTimeout)
+	defer cancel()
 	resp, err := c.do(ctx, http.MethodGet,
 		"/api/v1/projects/"+url.PathEscape(projectID)+"/sync/baseline", nil)
 	if err != nil {
@@ -446,6 +514,14 @@ func (c *Client) DownloadBaseline(ctx context.Context, projectID, destPath strin
 	if expected == "" {
 		return "", 0, errors.New("baseline response missing X-Snapshot-SHA256")
 	}
+	sizeLimit := syncDownloadMaxBytes
+	haveSize := false
+	if n, ok, perr := parseSizeHeader(resp.Header.Get("X-Snapshot-Size")); perr != nil {
+		return "", 0, perr
+	} else if ok {
+		sizeLimit = n
+		haveSize = true
+	}
 	var epoch int64
 	if es := resp.Header.Get("X-Baseline-Epoch"); es != "" {
 		if n, perr := strconv.ParseInt(es, 10, 64); perr == nil {
@@ -457,12 +533,20 @@ func (c *Client) DownloadBaseline(ctx context.Context, projectID, destPath strin
 		return "", 0, err
 	}
 	h := sha256.New()
-	_, copyErr := io.Copy(io.MultiWriter(f, h), resp.Body)
+	written, copyErr := io.Copy(io.MultiWriter(f, h), io.LimitReader(resp.Body, sizeLimit+1))
 	syncErr := f.Sync()
 	closeErr := f.Close()
 	if copyErr != nil {
 		_ = os.Remove(destPath)
 		return "", 0, copyErr
+	}
+	if written > sizeLimit {
+		_ = os.Remove(destPath)
+		return "", 0, fmt.Errorf("baseline download exceeds expected size %d", sizeLimit)
+	}
+	if haveSize && written != sizeLimit {
+		_ = os.Remove(destPath)
+		return "", 0, fmt.Errorf("baseline download size mismatch: got %d want %d", written, sizeLimit)
 	}
 	if syncErr != nil {
 		_ = os.Remove(destPath)

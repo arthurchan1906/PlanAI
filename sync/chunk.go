@@ -55,6 +55,8 @@ func (c *Client) PushChunk(ctx context.Context, projectID string, schemaVersion 
 	if err != nil {
 		return res, err
 	}
+	ctx, cancel := withSyncTimeout(ctx, syncJSONTimeout)
+	defer cancel()
 	resp, err := c.do(ctx, http.MethodPost, "/api/v1/projects/"+url.PathEscape(projectID)+"/sync/chunk", bytes.NewReader(body))
 	if err != nil {
 		return res, err
@@ -63,7 +65,7 @@ func (c *Client) PushChunk(ctx context.Context, projectID string, schemaVersion 
 		return res, apiError(resp)
 	}
 	defer resp.Body.Close()
-	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
+	if err := decodeJSONBounded(resp.Body, syncChunkResponseLimit, &res); err != nil {
 		return res, err
 	}
 	return res, nil
@@ -74,6 +76,8 @@ func (c *Client) PushChunk(ctx context.Context, projectID string, schemaVersion 
 func (c *Client) PullChunk(ctx context.Context, projectID string, seq int64, index int, epoch int64) ([]byte, int, error) {
 	path := fmt.Sprintf("/api/v1/projects/%s/sync/chunk?seq=%d&index=%d&epoch=%d",
 		url.PathEscape(projectID), seq, index, epoch)
+	ctx, cancel := withSyncTimeout(ctx, syncJSONTimeout)
+	defer cancel()
 	resp, err := c.do(ctx, http.MethodGet, path, nil)
 	if err != nil {
 		return nil, 0, err
@@ -87,7 +91,7 @@ func (c *Client) PullChunk(ctx context.Context, projectID string, seq int64, ind
 		Total int    `json:"total"`
 		Data  string `json:"data"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+	if err := decodeJSONBounded(resp.Body, syncChunkResponseLimit, &out); err != nil {
 		return nil, 0, err
 	}
 	raw, err := base64.StdEncoding.DecodeString(out.Data)

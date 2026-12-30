@@ -11,6 +11,7 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -392,8 +393,31 @@ func handler(w http.ResponseWriter, r *http.Request) {
 
 	rw := &responseWrapper{ResponseWriter: w, status: 200}
 
+	// Browser-originated model calls must come from a loopback origin/host:
+	// the local proxy holds provider and server-gateway credentials, so a
+	// cross-origin page must not be able to drive /v1/* (CSRF / DNS
+	// rebinding). CLI/agent requests carry no Origin/Sec-Fetch headers and are
+	// unaffected.
+	if !allowLocalModelRequest(r) {
+		writeJSON(rw, http.StatusForbidden, map[string]any{"error": "cross-origin model requests are not allowed"})
+		recordTraffic(agent, r.Method, path, rw.status, rw.size)
+		return
+	}
+	// Bound inbound request bodies.
+	r.Body = http.MaxBytesReader(w, r.Body, proxyMaxRequestBody)
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		var mbe *http.MaxBytesError
+		if errors.As(err, &mbe) {
+			writeJSON(rw, http.StatusRequestEntityTooLarge, map[string]any{"error": "request body too large"})
+		} else {
+			http.Error(rw, "read request body failed", http.StatusBadRequest)
+		}
+		recordTraffic(agent, r.Method, path, rw.status, rw.size)
+		return
+	}
+
 	// Model command interception (&aipmc-model switch/auto/current/list)
-	body, _ := io.ReadAll(r.Body)
 	r.Body = io.NopCloser(bytes.NewReader(body))
 	if path == "/v1/alpha/search" || path == "/alpha/search" {
 		handleAlphaSearch(rw, r, body)
@@ -779,7 +803,7 @@ func handleModelsList(w http.ResponseWriter, r *http.Request) {
 		url += "?" + r.URL.RawQuery
 	}
 
-	proxyReq, err := http.NewRequest("GET", url, nil)
+	proxyReq, err := http.NewRequestWithContext(r.Context(), "GET", url, nil)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -1277,14 +1301,15 @@ func handleOpenAIChatPassthrough(w http.ResponseWriter, r *http.Request) {
 	flusher, _ := w.(http.Flusher)
 
 	var lastUsage *OpenAIUsage
-	var sseBuf strings.Builder
+	var sseBuf cappedBuffer
+	sseBuf.limit = captureMaxEventsBytes
 	scanner := bufio.NewScanner(respBody)
 	scanner.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
 
 	for scanner.Scan() {
 		line := scanner.Text()
 		fmt.Fprintln(w, line)
-		sseBuf.WriteString(line + "\n")
+		_, _ = sseBuf.Write([]byte(line + "\n"))
 		if flusher != nil {
 			flusher.Flush()
 		}

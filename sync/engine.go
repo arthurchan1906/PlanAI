@@ -1079,6 +1079,9 @@ func (e *Engine) fetchChanges(ctx context.Context, cursor int64, limit int) (Pul
 		if ch.ChunkTotal <= 0 {
 			continue
 		}
+		if ch.ChunkTotal > syncPullChunkTotalMax {
+			return PullResult{}, fmt.Errorf("pull chunk count %d for seq %d exceeds limit %d", ch.ChunkTotal, ch.Seq, syncPullChunkTotalMax)
+		}
 		var buf bytes.Buffer
 		for idx := 0; idx < ch.ChunkTotal; idx++ {
 			part, total, err := e.Client.PullChunk(ctx, e.ProjectID, ch.Seq, idx, e.BaselineEpoch)
@@ -1090,6 +1093,9 @@ func (e *Engine) fetchChanges(ctx context.Context, cursor int64, limit int) (Pul
 			}
 			if total != ch.ChunkTotal {
 				return PullResult{}, fmt.Errorf("pull chunk total changed for seq %d: %d != %d", ch.Seq, total, ch.ChunkTotal)
+			}
+			if buf.Len()+len(part) > syncPullChunkBytesMax {
+				return PullResult{}, fmt.Errorf("pull payload for seq %d exceeds %d bytes", ch.Seq, syncPullChunkBytesMax)
 			}
 			buf.Write(part)
 		}
@@ -1223,6 +1229,36 @@ func applyChange(tx *sql.Tx, spec tableSpec, ch Change) error {
 		if cerr != nil {
 			return cerr
 		}
+		// Remote payloads are untrusted input: require a JSON object with
+		// exactly this table's columns and a primary key matching ch.Key, so a
+		// malformed or forged change can never silently update the wrong row or
+		// null out columns (the old code ignored INSERT ... DO NOTHING's 0 rows).
+		var obj map[string]json.RawMessage
+		if jerr := json.Unmarshal([]byte(*ch.Payload), &obj); jerr != nil || obj == nil {
+			return fmt.Errorf("invalid payload json for %s: %v", spec.name, jerr)
+		}
+		if len(obj) != len(cols) {
+			return fmt.Errorf("payload for %s has %d columns, want %d", spec.name, len(obj), len(cols))
+		}
+		for _, c := range cols {
+			if _, ok := obj[c]; !ok {
+				return fmt.Errorf("payload for %s missing column %s", spec.name, c)
+			}
+		}
+		pkExprs := make([]string, len(spec.pk))
+		pkArgs := make([]any, 0, len(spec.pk)*2+1)
+		for i, c := range spec.pk {
+			pkExprs[i] = "json_extract(?, ?)"
+			pkArgs = append(pkArgs, *ch.Payload, jsonPathForColumn(c))
+		}
+		pkArgs = append(pkArgs, ch.Key)
+		var pkMatch int
+		if qerr := tx.QueryRow("SELECT json_array("+strings.Join(pkExprs, ", ")+") = ?", pkArgs...).Scan(&pkMatch); qerr != nil {
+			return fmt.Errorf("payload primary key check for %s: %w", spec.name, qerr)
+		}
+		if pkMatch != 1 {
+			return fmt.Errorf("payload primary key for %s does not match record key %s", spec.name, ch.Key)
+		}
 		// UPDATE first, INSERT only if absent: SQLite's INSERT ... ON CONFLICT DO
 		// UPDATE combined with a trigger that runs INSERT OR IGNORE (the task
 		// search queue) raises a spurious UNIQUE constraint error on the ignored
@@ -1234,6 +1270,11 @@ func applyChange(tx *sql.Tx, spec tableSpec, ch Change) error {
 			if isPK(spec, c) {
 				whereParts = append(whereParts, quoteIdent(c)+"=json_extract(?, ?)")
 				whereArgs = append(whereArgs, *ch.Payload, path)
+				continue
+			}
+			if spec.name == "discussion_log" && c == "embedding_json" {
+				// Derived device-local column (DATA-CLASSIFICATION.md): remote
+				// rows must not overwrite the local vector.
 				continue
 			}
 			setParts = append(setParts, quoteIdent(c)+"=json_extract(?, ?)")
@@ -1257,12 +1298,27 @@ func applyChange(tx *sql.Tx, spec tableSpec, ch Change) error {
 			vals := make([]string, len(cols))
 			args := make([]any, 0, len(cols)*2)
 			for i, c := range cols {
+				if spec.name == "discussion_log" && c == "embedding_json" {
+					// Never seed a local derived column from a synced payload.
+					vals[i] = "''"
+					continue
+				}
 				vals[i] = "json_extract(?, ?)"
 				args = append(args, *ch.Payload, jsonPathForColumn(c))
 			}
 			q := "INSERT INTO " + quoteIdent(spec.name) + " (" + joinIdents(cols) + ") VALUES (" + strings.Join(vals, ", ") +
 				") ON CONFLICT(" + joinIdents(spec.pk) + ") DO NOTHING"
-			_, err = tx.Exec(q, args...)
+			res, xerr := tx.Exec(q, args...)
+			if xerr != nil {
+				return xerr
+			}
+			n, rerr := res.RowsAffected()
+			if rerr != nil {
+				return rerr
+			}
+			if n != 1 {
+				return fmt.Errorf("apply %s key %s: insert affected %d rows (conflicting primary key)", spec.name, ch.Key, n)
+			}
 		}
 	}
 	if err != nil {
@@ -1377,6 +1433,20 @@ func jsonObjectSQL(cols []string) string {
 	return "json_object(" + strings.Join(pairs, ", ") + ")"
 }
 
+// jsonObjectSQLBlankColumn is jsonObjectSQL but emits '' for the named column
+// (when present), so a derived local column is never copied into a payload.
+func jsonObjectSQLBlankColumn(cols []string, blank string) string {
+	pairs := make([]string, len(cols))
+	for i, c := range cols {
+		v := quoteIdent(c)
+		if c == blank {
+			v = "''"
+		}
+		pairs[i] = quoteLit(c) + ", " + v
+	}
+	return "json_object(" + strings.Join(pairs, ", ") + ")"
+}
+
 func joinIdents(cols []string) string {
 	out := make([]string, len(cols))
 	for i, c := range cols {
@@ -1386,12 +1456,20 @@ func joinIdents(cols []string) string {
 }
 
 // rowJSONByKey returns json_object(row) for the row whose record_key is key.
+// For discussion_log the derived local vector column embedding_json is
+// emitted as an empty string so it never enters the synced payload.
 func rowJSONByKey(db *sql.DB, spec tableSpec, key string) (*string, error) {
 	cols, err := tableColumns(db, spec.name)
 	if err != nil {
 		return nil, err
 	}
-	q := "SELECT " + jsonObjectSQL(cols) + " FROM " + quoteIdent(spec.name) + " WHERE " + keySQL(spec) + " = ?"
+	keyQ := quoteIdent(spec.name) + " WHERE " + keySQL(spec) + " = ?"
+	var q string
+	if spec.name == "discussion_log" {
+		q = "SELECT " + jsonObjectSQLBlankColumn(cols, "embedding_json") + " FROM " + keyQ
+	} else {
+		q = "SELECT " + jsonObjectSQL(cols) + " FROM " + keyQ
+	}
 	var ns sql.NullString
 	if err := db.QueryRow(q, key).Scan(&ns); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {

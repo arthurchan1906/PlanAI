@@ -78,7 +78,10 @@ func TestMigrateCommitCanonicalIDsRewritesAllReferences(t *testing.T) {
 		Scan(&title, &review, &testStatus, &files); err != nil {
 		t.Fatal(err)
 	}
-	if title != "newer" || review != "approved" || testStatus != "passed" || files != `["a.go"]` {
+	// Duplicate rows disagree on review/test (approved/passed vs
+	// rejected/failed). Contradictory verdicts must not collapse to a
+	// pass-like value during migration: safe-fail wins.
+	if title != "newer" || review != "rejected" || testStatus != "failed" || files != `["a.go"]` {
 		t.Fatalf("merged row = %q/%q/%q/%q", title, review, testStatus, files)
 	}
 	if err := d.QueryRow("SELECT COUNT(*) FROM commit_tasks WHERE commit_id=?", canonical).Scan(&n); err != nil || n != 2 {
@@ -244,7 +247,9 @@ func TestMergeCommitRowsIncludesCanonicalRowWhenNotLatest(t *testing.T) {
 		{ID: "commit-legacy", UpdatedAt: "2026-01-02", ReviewStatus: "rejected", TestStatus: "failed", Title: "newest"},
 	}
 	m := mergeCommitRows(rows, canonical, strings.Repeat("a", 40), nil)
-	if m.ID != canonical || m.Title != "newest" || m.ReviewStatus != "approved" || m.TestStatus != "passed" {
+	// Contradictory duplicate rows (approved vs rejected, passed vs failed)
+	// must not collapse to a pass-like verdict: safe-fail wins.
+	if m.ID != canonical || m.Title != "newest" || m.ReviewStatus != "rejected" || m.TestStatus != "failed" {
 		t.Fatalf("merged = %+v", m)
 	}
 }
