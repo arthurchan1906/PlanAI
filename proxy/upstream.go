@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
 )
 
@@ -87,7 +89,7 @@ func unifiedToOpenAI(req *UnifiedReq) *OpenAIRequest {
 // or the model is unknown, the parameters are left unchanged.
 // keyFromRoute reports whether apiKey was replaced by a route-resolved key
 // (callers must not treat the agent's inbound placeholder key as authoritative).
-func resolveVirtualRoute(virtualModel, endpoint, agent string, bodyJSON []byte, apiKey *string) (url string, body []byte, auth string, keyFromRoute bool, err error) {
+func resolveVirtualRoute(virtualModel, endpoint, agent string, bodyJSON []byte, apiKey *string) (url string, body []byte, auth string, keyFromRoute bool, gateway *Route, err error) {
 	url = loadCfg().upstreamURL + "/" + endpoint
 	body = bodyJSON
 
@@ -111,6 +113,11 @@ func resolveVirtualRoute(virtualModel, endpoint, agent string, bodyJSON []byte, 
 		return
 	}
 	if route == nil {
+		return
+	}
+	if route.Gateway {
+		gateway = route
+		body = replaceModelInBody(bodyJSON, route.GatewayModel)
 		return
 	}
 	url = strings.TrimRight(route.BaseURL, "/") + "/" + endpoint
@@ -139,7 +146,71 @@ func upstreamErrorStatus(err error) int {
 	if errors.As(err, &re) {
 		return http.StatusServiceUnavailable
 	}
+	var ge *GatewayHTTPError
+	if errors.As(err, &ge) && ge.Status >= 400 && ge.Status <= 599 {
+		return ge.Status
+	}
 	return http.StatusBadGateway
+}
+
+// GatewayHTTPError is a non-2xx response from aipmc-server's model gateway.
+// Its HTTP status is surfaced to the calling agent (401/403/404/429/...),
+// with the sanitized error envelope from the server as the message.
+type GatewayHTTPError struct {
+	Status  int
+	Message string
+}
+
+func (e *GatewayHTTPError) Error() string {
+	msg := e.Message
+	if msg == "" {
+		msg = http.StatusText(e.Status)
+	}
+	return fmt.Sprintf("aipmc-server gateway returned %d: %s", e.Status, msg)
+}
+
+func readGatewayError(status int, body []byte) error {
+	msg := strings.TrimSpace(string(body))
+	var envelope struct {
+		Error  string `json:"error"`
+		Detail string `json:"detail"`
+	}
+	if json.Unmarshal(body, &envelope) == nil {
+		if envelope.Error != "" {
+			msg = envelope.Error
+		}
+		if envelope.Detail != "" {
+			msg += ": " + envelope.Detail
+		}
+	}
+	if len(msg) > 512 {
+		msg = msg[:512]
+	}
+	return &GatewayHTTPError{Status: status, Message: msg}
+}
+
+// newGatewayRequest builds the POST to aipmc-server's model gateway invoke
+// endpoint. Only gateway credentials are attached — never the agent's
+// placeholder auth or cookies.
+func newGatewayRequest(ctx context.Context, route *Route, agent string, body []byte) (*http.Request, error) {
+	endpoint := strings.TrimRight(route.GatewayServer, "/") + "/device/v1/models/" + url.PathEscape(route.GatewayModel) + "/invoke"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+route.GatewayToken)
+	req.Header.Set("X-Aipmc-Project-Id", route.GatewayProject)
+	if agent != "" {
+		req.Header.Set("X-Aipmc-Agent", agent)
+	}
+	if route.GatewayServerID != "" {
+		req.Header.Set("X-Aipmc-Expected-Server-Id", route.GatewayServerID)
+	}
+	if route.GatewayGen > 0 {
+		req.Header.Set("X-Aipmc-Expected-Instance-Generation", strconv.FormatInt(route.GatewayGen, 10))
+	}
+	return req, nil
 }
 
 // copyUpstreamHeaders copies headers from the original agent request to the
@@ -193,16 +264,16 @@ func copyUpstreamHeadersWithAuth(dst http.Header, src http.Header, apiKey string
 	}
 }
 
-func prepareChatUpstream(virtualModel, endpoint, agent string, body any, apiKey *string) (string, []byte, string, bool, error) {
+func prepareChatUpstream(virtualModel, endpoint, agent string, body any, apiKey *string) (string, []byte, string, bool, *Route, error) {
 	bodyJSON, _ := json.Marshal(body)
-	url, bodyJSON, auth, keyFromRoute, err := resolveVirtualRoute(virtualModel, endpoint, agent, bodyJSON, apiKey)
+	url, bodyJSON, auth, keyFromRoute, gateway, err := resolveVirtualRoute(virtualModel, endpoint, agent, bodyJSON, apiKey)
 	if err != nil {
-		return "", nil, "", false, err
+		return "", nil, "", false, nil, err
 	}
-	if bytes.Contains(bodyJSON, []byte(`"tools"`)) && useDeepSeekPrefix(peekModel(bodyJSON)) {
+	if gateway == nil && bytes.Contains(bodyJSON, []byte(`"tools"`)) && useDeepSeekPrefix(peekModel(bodyJSON)) {
 		bodyJSON = deepSeekPrefix(bodyJSON, "")
 	}
-	return url, bodyJSON, auth, keyFromRoute, nil
+	return url, bodyJSON, auth, keyFromRoute, gateway, nil
 }
 
 // forwardToUpstream sends a non-streaming POST request to the upstream endpoint.
@@ -210,7 +281,7 @@ func prepareChatUpstream(virtualModel, endpoint, agent string, body any, apiKey 
 // carry its context/cancellation. A bounded timeout prevents a hung upstream
 // from pinning the handler goroutine forever.
 func forwardToUpstream(endpoint string, body any, apiKey string, virtualModel, agent string, origReq *http.Request) ([]byte, error) {
-	url, bodyJSON, auth, routeKey, err := prepareChatUpstream(virtualModel, endpoint, agent, body, &apiKey)
+	urlStr, bodyJSON, auth, routeKey, gateway, err := prepareChatUpstream(virtualModel, endpoint, agent, body, &apiKey)
 	if err != nil {
 		return nil, err
 	}
@@ -223,11 +294,18 @@ func forwardToUpstream(endpoint string, body any, apiKey string, virtualModel, a
 	ctx, cancel := context.WithTimeout(ctx, proxyNonStreamUpstreamTimeout)
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(ctx, "POST", url, strings.NewReader(string(bodyJSON)))
+	var req *http.Request
+	if gateway != nil {
+		req, err = newGatewayRequest(ctx, gateway, agent, bodyJSON)
+	} else {
+		req, err = http.NewRequestWithContext(ctx, "POST", urlStr, strings.NewReader(string(bodyJSON)))
+		if err == nil {
+			copyUpstreamHeadersWithAuth(req.Header, srcHeader, apiKey, auth == "none", routeKey)
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
-	copyUpstreamHeadersWithAuth(req.Header, srcHeader, apiKey, auth == "none", routeKey)
 	resp, err := upstreamHTTPClient.Do(req)
 	if err != nil {
 		return nil, err
@@ -243,6 +321,9 @@ func forwardToUpstream(endpoint string, body any, apiKey string, virtualModel, a
 	}
 
 	if resp.StatusCode >= 400 {
+		if gateway != nil {
+			return nil, readGatewayError(resp.StatusCode, respBody)
+		}
 		return nil, fmt.Errorf("upstream returned %d: %s", resp.StatusCode, string(respBody))
 	}
 
@@ -253,7 +334,7 @@ func forwardToUpstream(endpoint string, body any, apiKey string, virtualModel, a
 // The caller MUST close the returned body when done.
 // origReq is the original agent request, used to copy relevant headers.
 func forwardToUpstreamStream(endpoint string, body any, apiKey string, virtualModel, agent string, origReq *http.Request) (io.ReadCloser, error) {
-	url, bodyJSON, auth, routeKey, err := prepareChatUpstream(virtualModel, endpoint, agent, body, &apiKey)
+	urlStr, bodyJSON, auth, routeKey, gateway, err := prepareChatUpstream(virtualModel, endpoint, agent, body, &apiKey)
 	if err != nil {
 		return nil, err
 	}
@@ -265,11 +346,18 @@ func forwardToUpstreamStream(endpoint string, body any, apiKey string, virtualMo
 		bodyJSON = withStreamUsage(bodyJSON)
 	}
 	for {
-		req, err := http.NewRequestWithContext(origReq.Context(), "POST", url, bytes.NewReader(bodyJSON))
+		var req *http.Request
+		if gateway != nil {
+			req, err = newGatewayRequest(origReq.Context(), gateway, agent, bodyJSON)
+		} else {
+			req, err = http.NewRequestWithContext(origReq.Context(), "POST", urlStr, bytes.NewReader(bodyJSON))
+			if err == nil {
+				copyUpstreamHeadersWithAuth(req.Header, origReq.Header, apiKey, auth == "none", routeKey)
+			}
+		}
 		if err != nil {
 			return nil, err
 		}
-		copyUpstreamHeadersWithAuth(req.Header, origReq.Header, apiKey, auth == "none", routeKey)
 		resp, err := upstreamHTTPClient.Do(req)
 		if err != nil {
 			return nil, err
@@ -279,6 +367,11 @@ func forwardToUpstreamStream(endpoint string, body any, apiKey string, virtualMo
 		}
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, proxyMaxUpstreamErrorBytes))
 		resp.Body.Close()
+		if gateway != nil {
+			// Gateway errors are authoritative (401/403/404/429/quota) —
+			// never retried or redirected elsewhere.
+			return nil, readGatewayError(resp.StatusCode, msg)
+		}
 		// Some compatible servers explicitly reject this optional parameter.
 		// Only retry a rejected validation request that we changed.
 		if (resp.StatusCode == 400 || resp.StatusCode == 422) && !bytes.Equal(original, bodyJSON) &&

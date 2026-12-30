@@ -95,6 +95,11 @@ func main() {
 			os.Exit(code)
 		}
 		return
+	case "gateway":
+		if code := gatewayCommand(os.Args[2:]); code != 0 {
+			os.Exit(code)
+		}
+		return
 	case "help":
 		cli.PrintHelp()
 		return

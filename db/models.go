@@ -459,15 +459,20 @@ func (r *ModelRegistry) Validate() error {
 		}
 		seenProviders := map[string]bool{}
 		for _, rt := range m.Routes {
-			if rt.Provider == "" {
+			isGateway := rt.Route == "gateway"
+			// gateway routes are served by aipmc-server: their Provider field
+			// is informational only and need not match a local provider entry.
+			if rt.Provider == "" && !isGateway {
 				return fmt.Errorf("model %s has route with empty provider", m.ID)
 			}
-			if seenProviders[rt.Provider] {
-				return fmt.Errorf("model %s has duplicate route provider: %s", m.ID, rt.Provider)
-			}
-			seenProviders[rt.Provider] = true
-			if r.FindProvider(rt.Provider) == nil {
-				return fmt.Errorf("model %s route references unknown provider: %s", m.ID, rt.Provider)
+			if rt.Provider != "" {
+				if seenProviders[rt.Provider] {
+					return fmt.Errorf("model %s has duplicate route provider: %s", m.ID, rt.Provider)
+				}
+				seenProviders[rt.Provider] = true
+				if !isGateway && r.FindProvider(rt.Provider) == nil {
+					return fmt.Errorf("model %s route references unknown provider: %s", m.ID, rt.Provider)
+				}
 			}
 			// Explicit route/auth separation (design §13): only the four
 			// declared combinations are valid; route and auth must be set

@@ -18,6 +18,17 @@ type Route struct {
 	BaseURL   string // provider's base URL for the target protocol
 	APIKey    string // resolved API key
 	Auth      string // explicit auth mode from the model route ("none" strips inbound auth)
+
+	// Gateway route (route=gateway, auth=device_session): the local proxy
+	// forwards to aipmc-server's /device/v1/models/{GatewayModel}/invoke with
+	// the device credential; provider keys never touch the local device.
+	Gateway         bool
+	GatewayModel    string
+	GatewayServer   string
+	GatewayProject  string
+	GatewayToken    string
+	GatewayServerID string
+	GatewayGen      int64
 }
 
 // RouteUnavailableError reports that a registered virtual model matches a
@@ -143,11 +154,48 @@ func (r *ModelRouter) Resolve(virtualModel string, protocol string) (*Route, err
 		if rt.Route != "" || rt.Auth != "" {
 			switch rt.Route {
 			case "gateway":
-				// Served by the remote gateway (aipmc-server), not by local
-				// provider keys; never fall back to the global upstream.
-				if explicitErr == nil {
-					explicitErr = unavailable(rt, "gateway route is served by aipmc-server and is not available in the local proxy")
+				// Served by aipmc-server: local proxy forwards to
+				// /device/v1/models/{id}/invoke with the device credential.
+				// Never falls back to a local provider or the global upstream.
+				if rt.Auth != "device_session" {
+					if explicitErr == nil {
+						explicitErr = unavailable(rt, "unsupported auth mode")
+					}
+					continue
 				}
+				binding, berr := pmdb.LoadGatewayBinding()
+				if berr != nil || binding == nil || strings.TrimSpace(binding.ServerURL) == "" || strings.TrimSpace(binding.ProjectID) == "" {
+					if explicitErr == nil {
+						explicitErr = unavailable(rt, "gateway binding missing — run `aipmc gateway setup`")
+					}
+					continue
+				}
+				token := ""
+				if store != nil {
+					token = strings.TrimSpace(store.Get(pmdb.GatewayCredentialKey))
+				}
+				if token == "" {
+					if explicitErr == nil {
+						explicitErr = unavailable(rt, "gateway device credential is locked or missing — unlock credentials or run `aipmc gateway setup`")
+					}
+					continue
+				}
+				gm := rt.ModelOpenAI
+				if gm == "" {
+					gm = vm.ID
+				}
+				return &Route{
+					Provider:        rt.Provider,
+					RealModel:       gm,
+					Auth:            rt.Auth,
+					Gateway:         true,
+					GatewayModel:    gm,
+					GatewayServer:   strings.TrimRight(strings.TrimSpace(binding.ServerURL), "/"),
+					GatewayProject:  strings.TrimSpace(binding.ProjectID),
+					GatewayToken:    token,
+					GatewayServerID: binding.ServerID,
+					GatewayGen:      binding.InstanceGeneration,
+				}, nil
 			case "local":
 				switch rt.Auth {
 				case "none":
@@ -310,6 +358,13 @@ func (r *ModelRouter) ShouldPassthrough(virtualModel string) bool {
 	if vm == nil {
 		return false
 	}
+	// Gateway-routed models always go through the unified conversion pipeline
+	// (the server gateway speaks OpenAI chat); never native passthrough.
+	for _, rt := range vm.Routes {
+		if rt.Route == "gateway" {
+			return false
+		}
+	}
 	// Check routes first.
 	for _, rt := range vm.Routes {
 		prov := reg.FindProvider(rt.Provider)
@@ -338,6 +393,11 @@ func (r *ModelRouter) ShouldPassthroughResponses(virtualModel string) bool {
 	vm := reg.FindModel(virtualModel)
 	if vm == nil {
 		return false
+	}
+	for _, rt := range vm.Routes {
+		if rt.Route == "gateway" {
+			return false
+		}
 	}
 	for _, rt := range vm.Routes {
 		prov := reg.FindProvider(rt.Provider)
