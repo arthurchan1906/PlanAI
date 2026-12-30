@@ -1,7 +1,9 @@
 package proxy
 
 import (
+	"bufio"
 	"bytes"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -17,6 +19,10 @@ const (
 	proxyMaxRequestBody = 64 << 20
 	// proxyMaxResponseBytes bounds a non-streaming upstream response read.
 	proxyMaxResponseBytes = 64 << 20
+	// proxyMaxSSELineBytes bounds one relayed SSE line.
+	proxyMaxSSELineBytes = 4 << 20
+	// proxyMaxUpstreamErrorBytes bounds an upstream error body read.
+	proxyMaxUpstreamErrorBytes = 1 << 20
 	// proxyNonStreamUpstreamTimeout caps a non-streaming upstream call.
 	proxyNonStreamUpstreamTimeout = 5 * time.Minute
 	// captureMaxBodyBytes bounds one captured request/response body.
@@ -62,6 +68,26 @@ func (c *cappedBuffer) String() string {
 		s += fmt.Sprintf("\n…[truncated %d bytes]", c.truncated)
 	}
 	return s
+}
+
+var errLineTooLong = errors.New("line exceeds limit")
+
+// readBoundedLine reads one '\n'-terminated line (including the newline) from
+// br with a hard byte cap. An overlong line returns errLineTooLong (partial
+// data discarded) instead of allocating without bound.
+func readBoundedLine(br *bufio.Reader, max int) ([]byte, error) {
+	var line []byte
+	for {
+		frag, err := br.ReadSlice('\n')
+		if len(line)+len(frag) > max {
+			return nil, errLineTooLong
+		}
+		line = append(line, frag...)
+		if err == bufio.ErrBufferFull {
+			continue
+		}
+		return line, err
+	}
 }
 
 // truncateCapture bounds a captured string, appending a truncation marker.

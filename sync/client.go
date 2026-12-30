@@ -57,8 +57,11 @@ type OpResult struct {
 	Seq            int64   `json:"seq"`
 	Version        int64   `json:"current_version"`
 	CurrentPayload *string `json:"current_payload"`
-	Error          string  `json:"error"`
-	Reason         string  `json:"reason"`
+	// PayloadOmitted: the conflict payload was too large to inline; fetch it
+	// via /sync/current-chunk (table/key/version).
+	PayloadOmitted bool   `json:"current_payload_omitted"`
+	Error          string `json:"error"`
+	Reason         string `json:"reason"`
 }
 
 // PushResult is the response of /sync/push.
@@ -136,9 +139,10 @@ const (
 	syncDownloadTimeout    = 30 * time.Minute
 	syncSmallResponseLimit = 4 << 20
 	syncPullResponseLimit  = 64 << 20
-	// Push responses can echo a full conflicting CurrentPayload (chunked
-	// records up to 64 MiB), so they get a larger cap than other JSON calls.
-	syncPushResponseLimit  = 96 << 20
+	// Push responses inline only small conflict payloads (server caps inline
+	// bytes at 1 MiB and omits larger ones); 16 MiB leaves ample headroom for
+	// 1000 op results while bounding response memory.
+	syncPushResponseLimit  = 16 << 20
 	syncChunkResponseLimit = 4 << 20
 	// chunked pull reassembly bounds
 	syncPullChunkTotalMax = 4096

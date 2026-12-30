@@ -15,16 +15,21 @@ type baselineColumnDef struct {
 	typ     string
 	notNull int
 	pk      int
+	hidden  int
+	dflt    string
 }
 
 func (c baselineColumnDef) String() string {
-	return fmt.Sprintf("%s:%s:nn=%d:pk=%d", c.name, strings.ToUpper(strings.TrimSpace(c.typ)), c.notNull, c.pk)
+	return fmt.Sprintf("%s:%s:nn=%d:pk=%d:h=%d:d=%s",
+		c.name, strings.ToUpper(strings.TrimSpace(c.typ)), c.notNull, c.pk, c.hidden,
+		strings.Join(strings.Fields(c.dflt), " "))
 }
 
 func tableColumnDefs(q interface {
 	Query(string, ...any) (*sql.Rows, error)
 }, table string) ([]baselineColumnDef, error) {
-	rows, err := q.Query("PRAGMA table_info(" + quoteIdent(table) + ")")
+	// table_xinfo (unlike table_info) also reports generated/hidden columns.
+	rows, err := q.Query("PRAGMA table_xinfo(" + quoteIdent(table) + ")")
 	if err != nil {
 		return nil, err
 	}
@@ -33,14 +38,187 @@ func tableColumnDefs(q interface {
 	for rows.Next() {
 		var cid int
 		var name, ctype string
-		var notnull, pk int
+		var notnull, pk, hidden int
 		var dflt sql.NullString
-		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk, &hidden); err != nil {
 			return nil, err
 		}
-		out = append(out, baselineColumnDef{name: name, typ: ctype, notNull: notnull, pk: pk})
+		out = append(out, baselineColumnDef{name: name, typ: ctype, notNull: notnull, pk: pk, hidden: hidden, dflt: dflt.String})
 	}
 	return out, rows.Err()
+}
+
+// stripSQLLiterals blanks string literals and quoted identifiers so keyword
+// scanning cannot be fooled by their contents.
+func stripSQLLiterals(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch c {
+		case '\'':
+			b.WriteByte('\'')
+			b.WriteByte('S')
+			b.WriteByte('\'')
+			for i++; i < len(s); i++ {
+				if s[i] == '\'' {
+					if i+1 < len(s) && s[i+1] == '\'' {
+						i++
+						continue
+					}
+					break
+				}
+			}
+		case '"', '`':
+			q := c
+			b.WriteByte('Q')
+			for i++; i < len(s); i++ {
+				if s[i] == q {
+					if i+1 < len(s) && s[i+1] == q {
+						i++
+						continue
+					}
+					break
+				}
+			}
+		case '[':
+			b.WriteByte('Q')
+			for i++; i < len(s); i++ {
+				if s[i] == ']' {
+					break
+				}
+			}
+		default:
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
+}
+
+// tableConstraintSignature extracts table-level/inline constraint clauses
+// (CHECK, FOREIGN KEY, REFERENCES, UNIQUE, PRIMARY KEY, COLLATE, GENERATED,
+// AUTOINCREMENT, WITHOUT ROWID) from CREATE TABLE SQL, normalized so that
+// whitespace/case differences don't matter. PRAGMA table_xinfo cannot see
+// CHECK constraints, so this closes the schema-smuggling gap.
+func tableConstraintSignature(sqlText string) []string {
+	up := strings.ToUpper(stripSQLLiterals(sqlText))
+	isWord := func(c byte) bool {
+		return c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_'
+	}
+	skipSpace := func(pos int) int {
+		for pos < len(up) && (up[pos] == ' ' || up[pos] == '\t' || up[pos] == '\n' || up[pos] == '\r') {
+			pos++
+		}
+		return pos
+	}
+	readWord := func(pos int) (string, int) {
+		pos = skipSpace(pos)
+		start := pos
+		for pos < len(up) && isWord(up[pos]) {
+			pos++
+		}
+		return up[start:pos], pos
+	}
+	normParen := func(s string) string {
+		return strings.Join(strings.Fields(s), "")
+	}
+	readParen := func(pos int) (string, int) {
+		pos = skipSpace(pos)
+		if pos >= len(up) || up[pos] != '(' {
+			return "", pos
+		}
+		depth := 0
+		start := pos
+		for pos < len(up) {
+			switch up[pos] {
+			case '(':
+				depth++
+			case ')':
+				depth--
+				if depth == 0 {
+					return normParen(up[start : pos+1]), pos + 1
+				}
+			}
+			pos++
+		}
+		return normParen(up[start:]), len(up)
+	}
+	var out []string
+	for i := 0; i < len(up); {
+		c := up[i]
+		if !isWord(c) || (c >= '0' && c <= '9') {
+			i++
+			continue
+		}
+		if i > 0 && isWord(up[i-1]) {
+			i++
+			continue
+		}
+		w, next := readWord(i)
+		switch w {
+		case "CHECK":
+			if inner, after := readParen(next); inner != "" {
+				out = append(out, "CHECK"+inner)
+				i = after
+				continue
+			}
+		case "CONSTRAINT":
+			out = append(out, "CONSTRAINT")
+		case "GENERATED":
+			out = append(out, "GENERATED")
+		case "COLLATE":
+			name, after := readWord(next)
+			out = append(out, "COLLATE:"+name)
+			i = after
+			continue
+		case "UNIQUE":
+			if inner, after := readParen(next); inner != "" {
+				out = append(out, "UNIQUE"+inner)
+				i = after
+				continue
+			}
+			out = append(out, "UNIQUE")
+		case "FOREIGN":
+			if kw, after := readWord(next); kw == "KEY" {
+				if inner, after2 := readParen(after); inner != "" {
+					out = append(out, "FOREIGNKEY"+inner)
+					i = after2
+					continue
+				}
+				out = append(out, "FOREIGNKEY")
+			}
+		case "REFERENCES":
+			name, after := readWord(next)
+			clause := "REFERENCES:" + name
+			if inner, after2 := readParen(after); inner != "" {
+				clause += inner
+				i = after2
+				out = append(out, clause)
+				continue
+			}
+			out = append(out, clause)
+		case "PRIMARY":
+			if kw, after := readWord(next); kw == "KEY" {
+				if inner, after2 := readParen(after); inner != "" {
+					out = append(out, "PRIMARYKEY"+inner)
+					i = after2
+					continue
+				}
+				out = append(out, "PRIMARYKEY")
+			}
+		case "WITHOUT":
+			if kw, after := readWord(next); kw == "ROWID" {
+				out = append(out, "WITHOUTROWID")
+				i = after
+				continue
+			}
+		case "AUTOINCREMENT":
+			out = append(out, "AUTOINCREMENT")
+		}
+		i = next
+	}
+	sort.Strings(out)
+	return out
 }
 
 func normalizeBaselineSQL(s string) string {
@@ -214,9 +392,19 @@ func validateBaselineSchema(d *sql.DB, baseVersion int) error {
 					if !ok {
 						return fmt.Errorf("baseline table %s has unexpected column %s", o.name, c.name)
 					}
-					if strings.ToUpper(strings.TrimSpace(c.typ)) != strings.ToUpper(strings.TrimSpace(cc.typ)) || c.pk != cc.pk {
+					if strings.ToUpper(strings.TrimSpace(c.typ)) != strings.ToUpper(strings.TrimSpace(cc.typ)) ||
+						c.pk != cc.pk || c.notNull != cc.notNull || c.hidden != cc.hidden {
 						return fmt.Errorf("baseline table %s column %s definition does not match canonical schema", o.name, c.name)
 					}
+				}
+			}
+			// CHECK/UNIQUE/FOREIGN KEY/COLLATE/GENERATED constraints are not
+			// visible via table_xinfo; compare their normalized signatures.
+			if !actualVirt {
+				gotSig := strings.Join(tableConstraintSignature(o.sql), "|")
+				wantSig := strings.Join(tableConstraintSignature(canonSQL), "|")
+				if gotSig != wantSig {
+					return fmt.Errorf("baseline table %s constraints do not match canonical schema", o.name)
 				}
 			}
 		}

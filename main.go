@@ -55,6 +55,8 @@ func main() {
 	if len(os.Args) >= 2 && os.Args[1] == "__run" {
 		os.Exit(runLaunchHelper(os.Args[2:]))
 	}
+	// Best-effort sweep of stale agent launch spec dirs from crashed runs.
+	apipkg.CleanupStaleLaunchSpecs(time.Hour)
 	application.ReloadAI()
 
 	if len(os.Args) < 2 {

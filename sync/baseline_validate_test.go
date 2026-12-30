@@ -114,6 +114,34 @@ func TestValidateBaselineSchemaRejectsLegacyUserVersionTricks(t *testing.T) {
 	}
 }
 
+func TestValidateBaselineSchemaRejectsHiddenAndConstraintSmuggling(t *testing.T) {
+	// A generated/hidden column on a table must be rejected (table_xinfo sees
+	// it even though table_info does not).
+	d := newCanonicalBaselineDB(t)
+	if _, err := d.Exec(`ALTER TABLE tasks ADD COLUMN evil_gen TEXT GENERATED ALWAYS AS (title) VIRTUAL`); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateBaselineSchema(d, SchemaVersion); err == nil {
+		t.Fatal("generated column accepted")
+	}
+
+	// A CHECK constraint added to a plain table must be rejected on both strict
+	// and forged old user_version paths.
+	for _, ver := range []int{SchemaVersion, 10} {
+		d := newCanonicalBaselineDB(t)
+		if _, err := d.Exec(`DROP TABLE tasks`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := d.Exec(`CREATE TABLE tasks (id TEXT PRIMARY KEY, title TEXT NOT NULL, status TEXT NOT NULL, priority TEXT NOT NULL, phase TEXT NOT NULL, acceptance_json TEXT NOT NULL, related_docs_json TEXT NOT NULL, related_decisions_json TEXT NOT NULL, last_note TEXT NOT NULL, updated_at TEXT NOT NULL, roadmap_id TEXT, plan_id TEXT, created_at TEXT NOT NULL DEFAULT '', CHECK (status <> 'evil'))`); err != nil {
+			t.Fatal(err)
+		}
+		err := validateBaselineSchema(d, ver)
+		if err == nil || !strings.Contains(err.Error(), "constraint") {
+			t.Fatalf("version %d: err = %v, want constraint mismatch", ver, err)
+		}
+	}
+}
+
 func TestValidateBaselineSchemaRejectsLocalAndFTSRows(t *testing.T) {
 	d := newCanonicalBaselineDB(t)
 	if _, err := d.Exec(`INSERT INTO session_summaries (session_id, summary, created_at) VALUES ('s-local','SECRET','2026-01-01')`); err != nil {

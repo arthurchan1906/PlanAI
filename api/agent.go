@@ -676,6 +676,29 @@ func batchSafeTitle(s string) string {
 	return b.String()
 }
 
+// CleanupStaleLaunchSpecs removes leftover aipmc-launch-* temp directories
+// older than maxAge (e.g. serve crashed before the helper consumed the spec).
+// Called best-effort at process startup; TTL-only cleanup in a long-running
+// process cannot cover restarts.
+func CleanupStaleLaunchSpecs(maxAge time.Duration) {
+	dir := os.TempDir()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	cutoff := time.Now().Add(-maxAge)
+	for _, e := range entries {
+		if !e.IsDir() || !strings.HasPrefix(e.Name(), "aipmc-launch-") {
+			continue
+		}
+		info, ierr := e.Info()
+		if ierr != nil || !info.ModTime().Before(cutoff) {
+			continue
+		}
+		_ = os.RemoveAll(filepath.Join(dir, e.Name()))
+	}
+}
+
 func launchInTerminal(cmd *exec.Cmd, envOverrides []string) error {
 	workDir := cmd.Dir
 	if workDir == "" {

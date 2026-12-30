@@ -723,5 +723,19 @@ func handleAnthropicStream(w http.ResponseWriter, req *AnthropicRequest, model, 
 		}
 	}
 
+	if err := scanner.Err(); err != nil {
+		// Never end the converted stream silently (e.g. an overlong SSE line
+		// hits the 2 MiB scanner limit): surface an Anthropic error event.
+		log.Printf("[ANTHROPIC] stream read error model=%s: %v", model, err)
+		emitSSE("error", sseJSON(map[string]any{
+			"type": "error",
+			"error": map[string]any{
+				"type":    "api_error",
+				"message": "upstream stream read error: " + err.Error(),
+			},
+		}))
+		return
+	}
+
 	log.Printf("[ANTHROPIC] ← stream complete  model=%s", model)
 }

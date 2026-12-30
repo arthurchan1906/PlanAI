@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -201,22 +202,27 @@ func handleResponsesPassthroughStream(w http.ResponseWriter, r *http.Request, bo
 	if len(aliases) > 0 && strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream") {
 		reader := bufio.NewReader(resp.Body)
 		for {
-			line, err := reader.ReadBytes('\n')
-			if bytes.HasPrefix(line, []byte("data:")) {
-				raw := bytes.TrimSpace(line[5:])
-				if fixed := aliases.restore(raw); !bytes.Equal(fixed, raw) {
-					line = bytes.Replace(line, raw, fixed, 1)
+			line, err := readBoundedLine(reader, proxyMaxSSELineBytes)
+			if len(line) > 0 {
+				if bytes.HasPrefix(line, []byte("data:")) {
+					raw := bytes.TrimSpace(line[5:])
+					if fixed := aliases.restore(raw); !bytes.Equal(fixed, raw) {
+						line = bytes.Replace(line, raw, fixed, 1)
+					}
+				}
+				captureBuf.Write(line)
+				feed.write(line)
+				if _, werr := w.Write(line); werr != nil {
+					break
+				}
+				if flusher != nil && len(bytes.TrimSpace(line)) == 0 {
+					flusher.Flush()
 				}
 			}
-			captureBuf.Write(line)
-			feed.write(line)
-			if _, werr := w.Write(line); werr != nil {
-				break
-			}
-			if flusher != nil && len(bytes.TrimSpace(line)) == 0 {
-				flusher.Flush()
-			}
 			if err != nil {
+				if err != io.EOF {
+					log.Printf("[RESPONSES] stream line stopped: %v", err)
+				}
 				break
 			}
 		}

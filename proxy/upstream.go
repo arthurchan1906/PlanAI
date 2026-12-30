@@ -277,7 +277,7 @@ func forwardToUpstreamStream(endpoint string, body any, apiKey string, virtualMo
 		if resp.StatusCode < 400 {
 			return resp.Body, nil
 		}
-		msg, _ := io.ReadAll(resp.Body)
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, proxyMaxUpstreamErrorBytes))
 		resp.Body.Close()
 		// Some compatible servers explicitly reject this optional parameter.
 		// Only retry a rejected validation request that we changed.

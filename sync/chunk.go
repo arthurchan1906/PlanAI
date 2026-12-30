@@ -100,3 +100,33 @@ func (c *Client) PullChunk(ctx context.Context, projectID string, seq int64, ind
 	}
 	return raw, out.Total, nil
 }
+
+// CurrentChunk downloads one chunk of a conflict current payload that was
+// omitted from a push response (current_payload_omitted).
+func (c *Client) CurrentChunk(ctx context.Context, projectID, table, key string, version, epoch int64, index int) ([]byte, int, error) {
+	path := fmt.Sprintf("/api/v1/projects/%s/sync/current-chunk?table=%s&key=%s&version=%d&epoch=%d&index=%d",
+		url.PathEscape(projectID), url.QueryEscape(table), url.QueryEscape(key), version, epoch, index)
+	ctx, cancel := withSyncTimeout(ctx, syncJSONTimeout)
+	defer cancel()
+	resp, err := c.do(ctx, http.MethodGet, path, nil)
+	if err != nil {
+		return nil, 0, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, 0, apiError(resp)
+	}
+	defer resp.Body.Close()
+	var out struct {
+		Index int    `json:"index"`
+		Total int    `json:"total"`
+		Data  string `json:"data"`
+	}
+	if err := decodeJSONBounded(resp.Body, syncChunkResponseLimit, &out); err != nil {
+		return nil, 0, err
+	}
+	raw, err := base64.StdEncoding.DecodeString(out.Data)
+	if err != nil {
+		return nil, 0, err
+	}
+	return raw, out.Total, nil
+}

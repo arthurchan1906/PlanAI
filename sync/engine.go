@@ -526,7 +526,7 @@ func (e *Engine) PushOnce(ctx context.Context, limit int) (pushSummary, error) {
 			return sum, fmt.Errorf("push response has %d results for %d ops", len(res.Results), len(ops))
 		}
 		// Commit each response before sending the next independent request.
-		sum, err = e.applyPushResults(sum, normal, res.Results)
+		sum, err = e.applyPushResults(ctx, sum, normal, res.Results)
 		if err != nil {
 			return sum, err
 		}
@@ -578,7 +578,7 @@ func (e *Engine) PushOnce(ctx context.Context, limit int) (pushSummary, error) {
 		}
 		sum.Sent++
 		var err error
-		sum, err = e.applyPushResults(sum, []pendingOp{p}, final.Results)
+		sum, err = e.applyPushResults(ctx, sum, []pendingOp{p}, final.Results)
 		if err != nil {
 			return sum, err
 		}
@@ -597,7 +597,51 @@ func (e *Engine) poisonOversizedOp(p pendingOp, msg string) error {
 	return err
 }
 
-func (e *Engine) applyPushResults(sum pushSummary, pending []pendingOp, results []OpResult) (pushSummary, error) {
+// maxOmittedConflictBytes bounds a conflict payload fetched via chunked
+// current-chunk reads (matches the server's chunked push cap of 64 MiB).
+const maxOmittedConflictBytes = 64 << 20
+
+// fetchOmittedConflictPayload downloads a conflict's current payload that the
+// push response omitted (current_payload_omitted=true) because of size.
+func (e *Engine) fetchOmittedConflictPayload(ctx context.Context, table, key string, version int64) (*string, error) {
+	var buf bytes.Buffer
+	for idx := 0; idx <= syncPullChunkTotalMax; idx++ {
+		part, total, err := e.Client.CurrentChunk(ctx, e.ProjectID, table, key, version, e.BaselineEpoch, idx)
+		if err != nil {
+			return nil, err
+		}
+		if total <= 0 || total > syncPullChunkTotalMax {
+			return nil, fmt.Errorf("current payload chunk total %d out of range", total)
+		}
+		if buf.Len()+len(part) > maxOmittedConflictBytes {
+			return nil, fmt.Errorf("current payload exceeds %d bytes", maxOmittedConflictBytes)
+		}
+		buf.Write(part)
+		if idx+1 >= total {
+			break
+		}
+	}
+	s := buf.String()
+	return &s, nil
+}
+
+func (e *Engine) applyPushResults(ctx context.Context, sum pushSummary, pending []pendingOp, results []OpResult) (pushSummary, error) {
+	// The server omits large conflict payloads from the push response
+	// (current_payload_omitted); fetch them BEFORE opening the DB transaction
+	// so the write lock is never held across network I/O. A fetch failure
+	// aborts the cycle with the outbox intact (retried next time).
+	for i := range results {
+		r := &results[i]
+		if r.Status != "conflict" || !r.PayloadOmitted || r.CurrentPayload != nil {
+			continue
+		}
+		p := pending[i]
+		payload, err := e.fetchOmittedConflictPayload(ctx, p.op.Table, p.op.Key, r.Version)
+		if err != nil {
+			return sum, fmt.Errorf("fetch omitted conflict payload %s %s: %w", p.op.Table, p.op.Key, err)
+		}
+		r.CurrentPayload = payload
+	}
 	tx, err := e.DB.Begin()
 	if err != nil {
 		return sum, err
