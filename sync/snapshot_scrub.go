@@ -129,6 +129,22 @@ func scrubSnapshotDB(d *sql.DB) error {
 	if err := scrubSharedRowFilters(d); err != nil {
 		return err
 	}
+	// Filtering shared rows (e.g. dropping local short-hash commits) fires the
+	// normal search triggers on the snapshot copy, which re-enqueue IDs into
+	// commit_search_pending after the table loop cleared it. Clear the derived
+	// queues again so the uploaded seed contains only shared table data.
+	for _, table := range []string{"commit_search_pending", "task_search_pending"} {
+		var exists int
+		if err := d.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?`, table).Scan(&exists); err != nil {
+			return err
+		}
+		if exists == 0 {
+			continue
+		}
+		if _, err := d.Exec("DELETE FROM " + quoteIdent(table)); err != nil {
+			return fmt.Errorf("clear %s after row filters: %w", table, err)
+		}
+	}
 	if _, err := d.Exec("VACUUM"); err != nil {
 		return fmt.Errorf("snapshot vacuum: %w", err)
 	}

@@ -115,6 +115,8 @@ func TestCreateSnapshotStripsNonSharedData(t *testing.T) {
 		`SELECT COUNT(*) FROM inject_log`,
 		`SELECT COUNT(*) FROM commits`,
 		`SELECT COUNT(*) FROM _aipmc_sync_outbox`,
+		`SELECT COUNT(*) FROM commit_search_pending`,
+		`SELECT COUNT(*) FROM task_search_pending`,
 		`SELECT COUNT(*) FROM fts5_index`,
 	} {
 		if n := countOn(t, sdb, q); n != 0 {
