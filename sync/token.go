@@ -3,7 +3,6 @@ package sync
 import (
 	"errors"
 	"fmt"
-	"os"
 	"strings"
 
 	pmdb "aipmc/db"
@@ -15,13 +14,12 @@ const SyncTokenKey = syncCredentialKey
 
 // TokenSource classifies where the effective sync token comes from.
 type TokenSource struct {
-	Env        bool `json:"env"`
 	Credential bool `json:"credential_token"`
 	// LegacyPlaintext reports a deprecated plaintext token still present in
 	// .pmai/sync.json. It is ignored for authentication; run `aipmc sync token
 	// set` (or let serve adopt it into the unlocked credential store).
 	LegacyPlaintext bool   `json:"legacy_plaintext_token"`
-	Effective       string `json:"effective_source"` // env | credential | none
+	Effective       string `json:"effective_source"` // credential | none
 }
 
 // InspectTokenSource reports which token sources are populated (never reveals
@@ -29,19 +27,13 @@ type TokenSource struct {
 // unlocked in this process.
 func InspectTokenSource(cfg Config) TokenSource {
 	ts := TokenSource{}
-	if strings.TrimSpace(os.Getenv("AIPMC_SYNC_TOKEN")) != "" {
-		ts.Env = true
-	}
 	if strings.TrimSpace(CredentialToken()) != "" {
 		ts.Credential = true
 	}
 	ts.LegacyPlaintext = strings.TrimSpace(cfg.Token) != ""
-	switch {
-	case ts.Env:
-		ts.Effective = "env"
-	case ts.Credential:
+	if ts.Credential {
 		ts.Effective = "credential"
-	default:
+	} else {
 		ts.Effective = "none"
 	}
 	return ts

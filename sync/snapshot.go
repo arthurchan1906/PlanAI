@@ -56,7 +56,7 @@ func CreateSnapshot(dbPath, outPath, projectID, deviceID string) (SnapshotMeta, 
 	if err := os.MkdirAll(filepath.Dir(outPath), 0o700); err != nil {
 		return meta, err
 	}
-	src, err := sql.Open("sqlite", dbPath+"?_pragma=busy_timeout(15000)")
+	src, err := pmdb.OpenProjectSQL(dbPath, "?_pragma=busy_timeout(15000)")
 	if err != nil {
 		return meta, err
 	}
@@ -165,15 +165,25 @@ func fileDigest(path string) (string, int64, error) {
 	return hex.EncodeToString(h.Sum(nil)), n, nil
 }
 
-// PreviewCounts returns row counts for the M2a + M2b + M3 synced tables.
+// PreviewCounts counts the shared rows visible at preview time. Read all
+// tables in one transaction so related commits and tasks agree.
 func PreviewCounts(db *sql.DB) (map[string]int, error) {
-	out := map[string]int{}
-	for _, t := range []string{"tasks", "task_notes", "discussion_log", "commits", "commit_tasks", "links"} {
-		var n int
-		if err := db.QueryRow("SELECT COUNT(*) FROM " + quoteIdent(t)).Scan(&n); err != nil {
-			return nil, fmt.Errorf("count %s: %w", t, err)
+	tx, err := db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	out := make(map[string]int, len(syncedTables))
+	for _, spec := range syncedTables {
+		q := "SELECT COUNT(*) FROM " + quoteIdent(spec.name)
+		if spec.where != "" {
+			q += " WHERE " + spec.where
 		}
-		out[t] = n
+		var n int
+		if err := tx.QueryRow(q).Scan(&n); err != nil {
+			return nil, fmt.Errorf("count %s: %w", spec.name, err)
+		}
+		out[spec.name] = n
 	}
 	return out, nil
 }
@@ -185,13 +195,13 @@ var businessTables = []string{
 	"canon", "canon_items", "visions", "roadmap", "plans", "tasks", "principles",
 	"decisions", "ideas", "idea_comments", "links", "doc_records", "daily_notes",
 	"commits", "commit_tasks", "bugs", "task_notes", "threads", "thread_items", "events",
-	"verification_log", "agent_profiles", "agent_status", "audit_log",
+	"verification_log", "shared_session_summaries", "agent_profiles", "agent_status", "audit_log",
 	"graph_edges", "inject_log", "session_summaries", "vectors", "discussion_log",
 }
 
 // BusinessCounts returns non-zero row counts for every user-facing table
 // present in db, plus "total" (sum of those). Unlike PreviewCounts it covers
-// all business tables, so a local DB with only decisions/plans/ideas still
+// all business tables, so a local DB with only local session summaries still
 // counts as "has data" for bind confirmation.
 func BusinessCounts(db *sql.DB) (map[string]int, int, error) {
 	exists := map[string]bool{}

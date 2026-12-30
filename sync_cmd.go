@@ -6,18 +6,21 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	pmdb "aipmc/db"
+	"aipmc/store"
 	syncpkg "aipmc/sync"
 )
 
 // syncCommand handles the M2a minimal command set: status | enable | disable | bind.
 func syncCommand(args []string) int {
 	if len(args) == 0 {
-		fmt.Println("Usage: aipmc sync status | stats | enable [--server URL --yes] | disable | bind [--project-id ID] [--yes] [--discard-local] | conflicts | resolve <id> --keep-local|--accept-remote|--discard-local|--select field=local|remote,... | token status|set|clear")
+		fmt.Println("Usage: aipmc sync status | stats | audit | summaries list|publish|withdraw | enable [--server URL --yes] | disable [--abort-pending] | bind [--project-id ID] [--yes] [--discard-local] | conflicts | resolve <id> --keep-local|--accept-remote|--discard-local|--select field=local|remote,... | token status|set|clear")
 		return 1
 	}
 	if profile := strings.TrimSpace(os.Getenv("AIPMC_CREDENTIALS_PROFILE")); profile != "" {
@@ -31,6 +34,20 @@ func syncCommand(args []string) int {
 		return 1
 	}
 	projectRoot := pmdb.ProjectRoot(dbPath) // single source of truth (handles PMAI_HOME too)
+	if args[0] == "summaries" {
+		if err := syncSummariesCommand(dbPath, projectRoot, args[1:]); err != nil {
+			fmt.Fprintln(os.Stderr, "sync summaries:", err)
+			return 1
+		}
+		return 0
+	}
+	if args[0] == "audit" {
+		if len(args) != 1 {
+			fmt.Fprintln(os.Stderr, "Usage: aipmc sync audit")
+			return 1
+		}
+		return syncAuditCommand(dbPath, projectRoot)
+	}
 	if syncpkg.AdoptLegacyPlaintextToken(projectRoot) {
 		fmt.Fprintln(os.Stderr, "提示: 已将 .pmai/sync.json 中的明文 token 迁移到加密凭据库并清除明文")
 	}
@@ -106,7 +123,7 @@ func syncCommand(args []string) int {
 		defer db.Close()
 		fs := flag.NewFlagSet("sync enable", flag.ContinueOnError)
 		serverURL := fs.String("server", os.Getenv("AIPMC_SYNC_SERVER"), "aipmc-server base URL")
-		token := fs.String("token", os.Getenv("AIPMC_SYNC_TOKEN"), "bearer token (or AIPMC_SYNC_TOKEN)")
+		token := fs.String("token", "", "bearer token (default: encrypted credential store `aipmc sync token set`)")
 		projectID := fs.String("project-id", "", "project id (default: db.EnsureProjectID)")
 		deviceID := fs.String("device-id", "", "device id (default: ~/.aipmc/device_id)")
 		name := fs.String("name", filepath.Base(projectRoot), "project name")
@@ -128,12 +145,15 @@ func syncCommand(args []string) int {
 			return 1
 		}
 		fmt.Println("Sync preview (this device becomes the single baseline source):")
-		for _, t := range []string{"tasks", "task_notes", "discussion_log", "commits", "commit_tasks", "links"} {
+		shared := 0
+		for _, t := range slices.Sorted(maps.Keys(counts)) {
+			shared += counts[t]
 			fmt.Printf("  %-15s %d\n", t, counts[t])
 		}
+		fmt.Printf("  %-15s %d\n", "shared rows", shared)
 		fmt.Printf("  %-15s %d\n", "all business rows", total)
 		if !*yes {
-			fmt.Println("Re-run with --yes to confirm and upload this database as the baseline.")
+			fmt.Println("Re-run with --yes to confirm and upload the shared rows as the baseline.")
 			return 1
 		}
 		if *projectID == "" {
@@ -164,12 +184,29 @@ func syncCommand(args []string) int {
 		return 0
 
 	case "disable":
+		fs := flag.NewFlagSet("sync disable", flag.ContinueOnError)
+		abortPending := fs.Bool("abort-pending", false, "cancel an in-flight sync enable that cannot be completed (keeps local data, clears the pending marker)")
+		if err := fs.Parse(args[1:]); err != nil {
+			return 1
+		}
+		if fs.NArg() != 0 {
+			fmt.Fprintln(os.Stderr, "Usage: aipmc sync disable [--abort-pending]")
+			return 1
+		}
 		db, err := pmdb.Open()
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "sync: %v\n", err)
 			return 1
 		}
 		defer db.Close()
+		if *abortPending {
+			if err := syncpkg.AbortPendingEnable(db, projectRoot); err != nil {
+				fmt.Fprintf(os.Stderr, "sync disable --abort-pending: %v\n", err)
+				return 1
+			}
+			fmt.Println("Pending sync enable aborted (local data kept; capture disabled).")
+			return 0
+		}
 		if err := syncpkg.DisableSync(db, projectRoot); err != nil {
 			fmt.Fprintf(os.Stderr, "sync disable: %v\n", err)
 			return 1
@@ -180,7 +217,7 @@ func syncCommand(args []string) int {
 	case "bind":
 		fs := flag.NewFlagSet("sync bind", flag.ContinueOnError)
 		serverURL := fs.String("server", os.Getenv("AIPMC_SYNC_SERVER"), "aipmc-server base URL")
-		token := fs.String("token", os.Getenv("AIPMC_SYNC_TOKEN"), "bearer token (or AIPMC_SYNC_TOKEN)")
+		token := fs.String("token", "", "bearer token (default: encrypted credential store `aipmc sync token set`)")
 		projectID := fs.String("project-id", "", "master project id (default: local .pmai/sync.json project_id)")
 		deviceID := fs.String("device-id", "", "device id (default: ~/.aipmc/device_id)")
 		yes := fs.Bool("yes", false, "confirm archiving the existing local database and installing the remote baseline")
@@ -230,6 +267,9 @@ func syncCommand(args []string) int {
 			return 1
 		}
 		reportTokenPersistence(*token)
+		if err := store.FlushDiscussionSpool(); err != nil {
+			fmt.Fprintf(os.Stderr, "discussion spool flush warning: %v\n", err)
+		}
 		b, _ := json.MarshalIndent(res, "", "  ")
 		fmt.Println(string(b))
 		return 0
@@ -355,9 +395,9 @@ func resolveBindFlags(cfg syncpkg.Config, serverURL, token, projectID string) (s
 // user at the encrypted credential store instead.
 func bindTokenMissingMessage(cfg syncpkg.Config) string {
 	if strings.TrimSpace(cfg.Token) != "" {
-		return "检测到 .pmai/sync.json 里旧的明文 token，已被忽略（不再用于认证）；请运行 `aipmc sync token set` 加密保存（或设置 AIPMC_SYNC_TOKEN / 解锁凭据库）后重试"
+		return "检测到 .pmai/sync.json 里旧的明文 token，已被忽略（不再用于认证）；请运行 `aipmc sync token set` 加密保存（或解锁凭据库）后重试"
 	}
-	return "--token is required (or set AIPMC_SYNC_TOKEN / run `aipmc sync token set`)"
+	return "--token is required (run `aipmc sync token set` to store it in the encrypted credential store)"
 }
 
 // reportTokenPersistence stores the token into the already-unlocked
@@ -375,14 +415,145 @@ func reportTokenPersistence(token string) {
 			return
 		}
 	}
-	if strings.TrimSpace(os.Getenv("AIPMC_SYNC_TOKEN")) != "" {
-		return // env token is used by the worker; nothing needs to be stored
-	}
-	fmt.Fprintln(os.Stderr, "⚠️ 同步 token 未落盘（禁止明文写入 sync.json）；请运行 `aipmc sync token set <token>` 加密保存，否则后台 worker 需要 AIPMC_SYNC_TOKEN。")
+	fmt.Fprintln(os.Stderr, "⚠️ 同步 token 未落盘（禁止明文写入 sync.json）；请运行 `aipmc sync token set <token>` 加密保存，否则后台 worker 无法认证。")
 }
 
 // resolveSyncDeviceID returns the machine identity from --device-id, env
 // AIPMC_DEVICE_ID, or ~/.aipmc/device_id (generated on first use).
 func resolveSyncDeviceID(flagVal string) (string, error) {
 	return syncpkg.ResolveDeviceID(flagVal)
+}
+
+// Exit 2 means the comparison completed and found drift. Exit 1 means there
+// was no trustworthy result. Avoid normal Open() migrations and token adoption.
+func syncAuditCommand(dbPath, root string) int {
+	d, err := pmdb.OpenProjectSQL(dbPath, "?mode=ro&_pragma=busy_timeout(5000)")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "sync audit:", err)
+		return 1
+	}
+	defer d.Close()
+	var version int
+	if err := d.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
+		fmt.Fprintln(os.Stderr, "sync audit:", err)
+		return 1
+	}
+	if version != syncpkg.SchemaVersion {
+		fmt.Fprintf(os.Stderr, "sync audit: expected local schema v%d, got v%d (run another aipmc command such as `aipmc sync status` once to migrate the local database first)\n", syncpkg.SchemaVersion, version)
+		return 1
+	}
+	cfg, err := syncpkg.LoadConfig(root)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "sync audit:", err)
+		return 1
+	}
+	if err := syncpkg.ValidateServerURL(cfg.ServerURL); err != nil {
+		fmt.Fprintln(os.Stderr, "sync audit:", err)
+		return 1
+	}
+	token := syncpkg.ResolveToken(cfg)
+	if token == "" {
+		if strings.TrimSpace(cfg.Token) != "" {
+			fmt.Fprintln(os.Stderr, "sync audit: 检测到 .pmai/sync.json 中的旧明文 token（已不再用于认证）；请先运行 `aipmc sync token set` 加密保存，或运行其它 sync 命令完成迁移")
+		} else {
+			fmt.Fprintln(os.Stderr, "sync audit: missing sync token")
+		}
+		return 1
+	}
+	client := syncpkg.NewClient(cfg.ServerURL, token)
+	client.SetExpectedInstance(cfg.ServerID, cfg.InstanceGeneration)
+	rep, err := syncpkg.Audit(context.Background(), d, client, cfg)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "sync audit:", err)
+		return 1
+	}
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(rep); err != nil {
+		fmt.Fprintln(os.Stderr, "sync audit:", err)
+		return 1
+	}
+	if !rep.Match {
+		return 2
+	}
+	return 0
+}
+
+func syncSummariesCommand(path, root string, args []string) error {
+	usage := errors.New("usage: aipmc sync summaries list [--session-id ID] | publish (--all | --session-id ID) [--yes] | withdraw --session-id ID --yes")
+	if len(args) == 0 {
+		return usage
+	}
+	fs := flag.NewFlagSet("sync summaries", flag.ContinueOnError)
+	id := fs.String("session-id", "", "session ID")
+	all := fs.Bool("all", false, "publish new summaries")
+	yes := fs.Bool("yes", false, "confirm")
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+	idSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "session-id" {
+			idSet = true
+		}
+	})
+	if fs.NArg() != 0 || *id != strings.TrimSpace(*id) || (idSet && *id == "") {
+		return usage
+	}
+	switch args[0] {
+	case "list":
+		if *all || *yes {
+			return usage
+		}
+	case "publish":
+		if *all == (*id != "") {
+			return usage
+		}
+	case "withdraw":
+		if *id == "" || *all || !*yes {
+			return usage
+		}
+	default:
+		return usage
+	}
+	db, err := pmdb.OpenPath(path)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	if !*yes {
+		enc := json.NewEncoder(os.Stdout)
+		count := 0
+		err := syncpkg.VisitSummaries(db, *id, args[0] == "publish", func(session, source, summary, created string) error {
+			count++
+			return enc.Encode(map[string]string{"session_id": session, "source": source, "summary": summary, "created_at": created})
+		})
+		if err != nil {
+			return err
+		}
+		if args[0] == "publish" {
+			fmt.Fprintf(os.Stderr, "待发布 %d 条。正文按原文共享，请检查敏感信息。加 --yes 确认执行时符合条件的记录。\n", count)
+		}
+		return nil
+	}
+	cfg, err := syncpkg.LoadConfig(root)
+	if err != nil {
+		return err
+	}
+	if !cfg.Enabled || cfg.PendingEnable || cfg.ProjectID == "" {
+		return errors.New("请先完成同步绑定")
+	}
+	if args[0] == "withdraw" {
+		if err := syncpkg.WithdrawSummary(db, *id); err != nil {
+			return err
+		}
+		fmt.Println("撤回已排队。原始复盘和服务端历史仍保留。")
+		return nil
+	}
+	n, err := syncpkg.PublishSummaries(db, *id, true)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("已加入同步队列 %d 条总结。\n", n)
+	return nil
 }

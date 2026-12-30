@@ -45,7 +45,7 @@ type EnableResult struct {
 }
 
 // EnableSync performs the single-master bootstrap for this device:
-// check status -> (register + snapshot + upload + bootstrap) -> InitLocal ->
+// check status (register if missing) -> upload shared baseline -> InitLocal ->
 // write .pmai/sync.json. Re-running is idempotent: if the server already has
 // a baseline (e.g. a previous run failed after bootstrap), it resumes with
 // that baseline_seq instead of uploading a second baseline — but only on the
@@ -56,11 +56,16 @@ func EnableSync(ctx context.Context, opts EnableOptions) (EnableResult, error) {
 		return res, err
 	}
 	if opts.Token == "" {
-		return res, errors.New("sync token is required (set AIPMC_SYNC_TOKEN or --token)")
+		return res, errors.New("sync token is required (run `aipmc sync token set` to store it encrypted, or pass --token)")
 	}
 	if opts.DB == nil || opts.DBPath == "" || opts.ProjectRoot == "" || opts.ProjectID == "" {
 		return res, errors.New("DB, DBPath, ProjectRoot and ProjectID are required")
 	}
+	guard, err := pmdb.AcquireProcessLock(filepath.Join(opts.ProjectRoot, ".pmai", "sync", "enable.lock"))
+	if err != nil {
+		return res, fmt.Errorf("sync enable lock: %w", err)
+	}
+	defer guard.Release()
 	cfg, err := LoadConfig(opts.ProjectRoot)
 	if err != nil {
 		return res, err
@@ -69,59 +74,103 @@ func EnableSync(ctx context.Context, opts EnableOptions) (EnableResult, error) {
 	if err != nil {
 		return res, err
 	}
-	// Only a paused binding may retain pending work. Never bootstrap or
-	// reset it, even if the remote server has lost its baseline.
+	// Pending work is only safe on a verified existing binding or a committed retry.
 	paused := !cfg.Enabled && !cfg.PendingEnable && cfg.BaselineSeq > 0 && local.Cursor >= cfg.BaselineSeq &&
 		cfg.ProjectID == opts.ProjectID && sameServerURL(cfg.ServerURL, opts.ServerURL)
-	if local.Outbox > 0 && !paused {
+	committed := false
+	if cfg.PendingEnable && cfg.PendingSnapshotSHA != "" {
+		if cfg.ProjectID != opts.ProjectID || !sameServerURL(cfg.ServerURL, opts.ServerURL) {
+			return res, errors.New("finish pending sync enable on the original project and server first")
+		}
+		committed, err = enableCommitted(opts.DB, cfg.PendingSnapshotID)
+		if err != nil {
+			return res, err
+		}
+	}
+	activeRetry := local.Outbox > 0 && cfg.Enabled && local.Enabled && !cfg.PendingEnable &&
+		cfg.BaselineSeq > 0 && local.Cursor >= cfg.BaselineSeq && cfg.ProjectID == opts.ProjectID &&
+		sameServerURL(cfg.ServerURL, opts.ServerURL)
+	if local.Outbox > 0 && !paused && !committed && !activeRetry {
 		return res, fmt.Errorf("local outbox is not empty (%d pending ops); push pending changes before enabling sync", local.Outbox)
 	}
-	// Canonicalize commit ids first (the rewrite changes commit ids referenced
-	// by links), then canonicalize links.id. Both are idempotent and suppress
-	// capture for the rewrite.
-	cstats, err := pmdb.MigrateCommitCanonicalIDs(opts.DB, opts.ProjectRoot)
-	if err != nil {
-		return res, fmt.Errorf("migrate canonical commit ids: %w", err)
-	}
-	res.CommitsRenamed = cstats.Renamed
-	res.CommitsMerged = cstats.Merged
-	res.CommitTasksCreated = cstats.Tasks
-	res.CommitsUnresolved = cstats.Unresolved
-	if cstats.Unresolved > 0 {
-		u.LogShared("SYNC", "commit canonical migration left %d rows with unresolved hashes (local-only, not synced)", cstats.Unresolved)
-	}
-	deduped, err := pmdb.MigrateLinkCanonicalIDs(opts.DB)
-	if err != nil {
-		return res, fmt.Errorf("migrate canonical link ids: %w", err)
-	}
-	res.LinksDeduped = deduped
-	if deduped > 0 {
-		u.LogShared("SYNC", "link canonical id migration merged %d duplicate rows", deduped)
+	if !activeRetry && !committed {
+		// Canonicalize commit ids first (the rewrite changes commit ids referenced
+		// by links), then canonicalize links.id. Both are idempotent and suppress
+		// capture for the rewrite.
+		cstats, err := pmdb.MigrateCommitCanonicalIDs(opts.DB, opts.ProjectRoot)
+		if err != nil {
+			return res, fmt.Errorf("migrate canonical commit ids: %w", err)
+		}
+		res.CommitsRenamed = cstats.Renamed
+		res.CommitsMerged = cstats.Merged
+		res.CommitTasksCreated = cstats.Tasks
+		res.CommitsUnresolved = cstats.Unresolved
+		if cstats.Unresolved > 0 {
+			u.LogShared("SYNC", "commit canonical migration left %d rows with unresolved hashes (local-only, not synced)", cstats.Unresolved)
+		}
+		if renamed, gerr := pmdb.MigrateGraphEdgeCanonicalIDs(opts.DB); gerr != nil {
+			return res, fmt.Errorf("migrate canonical graph edge ids: %w", gerr)
+		} else if renamed > 0 {
+			u.LogShared("SYNC", "graph edge canonical id migration renamed %d rows", renamed)
+		}
+		deduped, err := pmdb.MigrateLinkCanonicalIDs(opts.DB)
+		if err != nil {
+			return res, fmt.Errorf("migrate canonical link ids: %w", err)
+		}
+		res.LinksDeduped = deduped
+		if deduped > 0 {
+			u.LogShared("SYNC", "link canonical id migration merged %d duplicate rows", deduped)
+		}
 	}
 	client := NewClient(opts.ServerURL, opts.Token)
 	if opts.HTTP != nil {
 		client.HTTP = opts.HTTP
 	}
-	if !paused {
-		// Register first (idempotent): /sync/status returns 404 for projects that
-		// have never been registered on the server.
+	// If this device already pinned a server instance, assert it on every
+	// request (the server answers 409 instance_mismatch on a different one).
+	if cfg.ServerID != "" || cfg.InstanceGeneration > 0 {
+		client.SetExpectedInstance(cfg.ServerID, cfg.InstanceGeneration)
+	}
+	// Devices with a project grant can sync without admin registration.
+	st, err := client.Status(ctx, opts.ProjectID)
+	var statusErr *APIError
+	if !paused && !activeRetry && !committed && errors.As(err, &statusErr) && statusErr.StatusCode == http.StatusNotFound {
 		name := opts.ProjectName
 		if name == "" {
 			name = filepath.Base(opts.ProjectRoot)
 		}
 		if rerr := client.RegisterProject(ctx, opts.ProjectID, name); rerr != nil {
+			var re *APIError
+			if errors.As(rerr, &re) && re.StatusCode == http.StatusForbidden {
+				return res, fmt.Errorf("project %s is not registered on this server and this token cannot register it (a device token needs an existing project grant; ask an admin to register the project or grant access): %w", opts.ProjectID, rerr)
+			}
 			return res, fmt.Errorf("register project: %w", rerr)
 		}
+		st, err = client.Status(ctx, opts.ProjectID)
 	}
-	st, err := client.Status(ctx, opts.ProjectID)
 	if err != nil {
+		if werr := wrapInstanceError(cfg, err); werr != err {
+			return res, werr
+		}
 		return res, fmt.Errorf("sync status: %w", err)
 	}
 	if st.SchemaVersion != SchemaVersion {
 		return res, fmt.Errorf("server schema v%d does not match client schema v%d; upgrade aipmc-server and all devices to the same version before sync", st.SchemaVersion, SchemaVersion)
 	}
-	if paused && (!st.HasBaseline || local.Cursor > st.HeadSeq || cfg.BaselineSeq != st.BaselineSeq || NormalizeEpoch(cfg.BaselineEpoch) != NormalizeEpoch(st.BaselineEpoch)) {
+	// Server identity check for servers that do not enforce the expectation
+	// headers themselves; then pin the reported identity for this binding.
+	if verr := verifyServerIdentity(cfg, st); verr != nil {
+		return res, verr
+	}
+	if st.ServerID != "" {
+		applyServerIdentity(&cfg, st)
+		client.SetExpectedInstance(st.ServerID, st.InstanceGeneration)
+	}
+	if (paused || activeRetry) && (!st.HasBaseline || local.Cursor > st.HeadSeq || cfg.BaselineSeq != st.BaselineSeq || NormalizeEpoch(cfg.BaselineEpoch) != NormalizeEpoch(st.BaselineEpoch)) {
 		return res, errors.New("cannot resume: server baseline missing, changed or behind local cursor; verify server and sync bind before continuing")
+	}
+	if committed && (!st.HasBaseline || st.BaselineSnapshotID != cfg.PendingSnapshotID || !local.Enabled || local.Cursor < st.BaselineSeq) {
+		return res, errors.New("pending enable receipt no longer matches local or remote baseline")
 	}
 	if st.HasBaseline {
 		res.BaselineSeq = st.BaselineSeq
@@ -131,7 +180,7 @@ func EnableSync(ctx context.Context, opts EnableOptions) (EnableResult, error) {
 		// own local history must `sync bind` so its data is confirmed/archived.
 		sameProject := cfg.ProjectID == opts.ProjectID && sameServerURL(cfg.ServerURL, opts.ServerURL)
 		sameEpoch := NormalizeEpoch(cfg.BaselineEpoch) == NormalizeEpoch(st.BaselineEpoch)
-		ownBaseline := sameProject && sameEpoch && cfg.BaselineSeq > 0 && cfg.BaselineSeq == st.BaselineSeq
+		ownBaseline := !cfg.PendingEnable && sameProject && sameEpoch && cfg.BaselineSeq > 0 && cfg.BaselineSeq == st.BaselineSeq
 		resumingOwn := sameProject && cfg.PendingEnable && cfg.PendingSnapshotID != "" &&
 			st.BaselineSnapshotID != "" && st.BaselineSnapshotID == cfg.PendingSnapshotID
 		if !ownBaseline && !resumingOwn {
@@ -139,9 +188,32 @@ func EnableSync(ctx context.Context, opts EnableOptions) (EnableResult, error) {
 		}
 		if cfg.Enabled && local.Enabled && sameEpoch && cfg.BaselineSeq == st.BaselineSeq && local.Cursor >= st.BaselineSeq {
 			res.AlreadyReady = true
+			// Persist a newly adopted server-identity pin for bindings created
+			// before identity pinning existed (idempotent when unchanged).
+			if cfg.ServerID != "" {
+				cfg.ServerURL = opts.ServerURL
+				cfg.ProjectID = opts.ProjectID
+				cfg.DeviceID = opts.DeviceID
+				if err := SaveConfig(opts.ProjectRoot, cfg); err != nil {
+					return res, err
+				}
+			}
+			cleanupEnableCopies(opts.ProjectRoot, "")
 			return res, nil
 		}
 	} else {
+		// Never create a new baseline from a database that already belongs to
+		// an earlier sync binding: the post-bootstrap reconcile would fail
+		// (old cursor/revisions ahead of the new baseline_seq) and leave this
+		// device stuck in a pending enable with no cancel path.
+		if local.Cursor > 0 || local.Conflicts > 0 {
+			return res, fmt.Errorf("local database already has sync history (cursor=%d, conflicts=%d) but the server has no baseline for project %s; run `aipmc sync bind --project-id %s` (or use a fresh project) instead of enabling over an old binding",
+				local.Cursor, local.Conflicts, opts.ProjectID, opts.ProjectID)
+		}
+		seeds, err := client.supportsSeeds(ctx)
+		if err != nil {
+			return res, fmt.Errorf("shared manifest: %w", err)
+		}
 		counts, cerr := PreviewCounts(opts.DB)
 		if cerr != nil {
 			return res, cerr
@@ -159,21 +231,29 @@ func EnableSync(ctx context.Context, opts EnableOptions) (EnableResult, error) {
 		}
 		res.SnapshotID = meta.SnapshotID
 		res.SnapshotSHA = meta.SHA256
-		// Mark the in-flight enable before any server write so a crash after
+		copyPath, err := enableCopyPath(opts.ProjectRoot, meta.SnapshotID)
+		if err != nil {
+			return res, err
+		}
+		if err := copyFileSync(snapPath, copyPath); err != nil {
+			return res, fmt.Errorf("save pending enable snapshot: %w", err)
+		}
+		previous := cfg
+		// Mark the in-flight enable before the upload so a crash after
 		// bootstrap can be resumed on this device (and only this device).
 		cfg.ServerURL = opts.ServerURL
 		cfg.ProjectID = opts.ProjectID
 		cfg.DeviceID = opts.DeviceID
 		cfg.PendingEnable = true
 		cfg.PendingSnapshotID = meta.SnapshotID
+		cfg.PendingSnapshotSHA = meta.SHA256
 		cfg.Enabled = false
 		if err := SaveConfig(opts.ProjectRoot, cfg); err != nil {
+			removeEnableCopy(opts.ProjectRoot, cfg)
 			return res, err
 		}
-		if uerr := client.UploadSnapshot(ctx, opts.ProjectID, meta, snapPath); uerr != nil {
-			return res, fmt.Errorf("upload baseline snapshot: %w", uerr)
-		}
-		br, berr := client.Bootstrap(ctx, opts.ProjectID, meta.SnapshotID)
+		removeEnableCopy(opts.ProjectRoot, previous)
+		br, berr := client.uploadBaseline(ctx, meta, snapPath, seeds)
 		if berr != nil {
 			return res, fmt.Errorf("bootstrap: %w", berr)
 		}
@@ -184,6 +264,12 @@ func EnableSync(ctx context.Context, opts EnableOptions) (EnableResult, error) {
 		if err := pmdb.ResumeSyncCapture(opts.DB, local.Cursor); err != nil {
 			return res, err
 		}
+	} else if cfg.PendingEnable && cfg.PendingSnapshotSHA != "" {
+		if !committed {
+			if err := reconcileEnable(ctx, opts, cfg, res.BaselineSeq); err != nil {
+				return res, err
+			}
+		}
 	} else if err := InitLocal(opts.DB, res.BaselineSeq); err != nil {
 		return res, err
 	}
@@ -193,25 +279,74 @@ func EnableSync(ctx context.Context, opts EnableOptions) (EnableResult, error) {
 	cfg.BaselineSeq = res.BaselineSeq
 	cfg.BaselineEpoch = res.BaselineEpoch
 	cfg.Enabled = true
+	pending := cfg
 	cfg.PendingEnable = false
 	cfg.PendingSnapshotID = ""
+	cfg.PendingSnapshotSHA = ""
 	if err := SaveConfig(opts.ProjectRoot, cfg); err != nil {
 		return res, err
 	}
+	removeEnableCopy(opts.ProjectRoot, pending)
+	cleanupEnableCopies(opts.ProjectRoot, "")
 	return res, nil
 }
 
 // DisableSync stops local capture (data and pending outbox are kept).
 func DisableSync(db *sql.DB, projectRoot string) error {
-	if _, err := db.Exec("UPDATE _aipmc_sync_state SET enabled=0 WHERE id=1"); err != nil {
-		return err
+	guard, err := pmdb.AcquireProcessLock(filepath.Join(projectRoot, ".pmai", "sync", "enable.lock"))
+	if err != nil {
+		return fmt.Errorf("sync enable lock: %w", err)
 	}
+	defer guard.Release()
 	cfg, err := LoadConfig(projectRoot)
 	if err != nil {
 		return err
 	}
+	if cfg.PendingEnable {
+		return errors.New("finish pending sync enable before disabling capture, or run `aipmc sync disable --abort-pending` to cancel it")
+	}
+
+	if _, err := db.Exec("UPDATE _aipmc_sync_state SET enabled=0 WHERE id=1"); err != nil {
+		return err
+	}
 	cfg.Enabled = false
-	return SaveConfig(projectRoot, cfg)
+	if err := SaveConfig(projectRoot, cfg); err != nil {
+		return err
+	}
+	cleanupEnableCopies(projectRoot, "")
+	return nil
+}
+
+// AbortPendingEnable cancels an in-flight `sync enable` that cannot be
+// completed (e.g. the saved snapshot copy is lost/corrupt, or local state no
+// longer matches so reconcile is refused). Local data is kept untouched;
+// capture is left disabled and the pending marker/copies are cleared so the
+// operator can deliberately re-run enable or bind again.
+func AbortPendingEnable(db *sql.DB, projectRoot string) error {
+	guard, err := pmdb.AcquireProcessLock(filepath.Join(projectRoot, ".pmai", "sync", "enable.lock"))
+	if err != nil {
+		return fmt.Errorf("sync enable lock: %w", err)
+	}
+	defer guard.Release()
+	cfg, err := LoadConfig(projectRoot)
+	if err != nil {
+		return err
+	}
+	if !cfg.PendingEnable {
+		return errors.New("no pending sync enable to abort")
+	}
+	if _, err := db.Exec("UPDATE _aipmc_sync_state SET enabled=0 WHERE id=1"); err != nil {
+		return err
+	}
+	cfg.PendingEnable = false
+	cfg.PendingSnapshotID = ""
+	cfg.PendingSnapshotSHA = ""
+	cfg.Enabled = false
+	if err := SaveConfig(projectRoot, cfg); err != nil {
+		return err
+	}
+	cleanupEnableCopies(projectRoot, "")
+	return nil
 }
 
 // Remote check states reported by Status.RemoteCheck. They distinguish "the
@@ -276,9 +411,26 @@ func (ls *LocalStatus) checkRemote(ctx context.Context) {
 		}
 		return
 	}
-	rs, rerr := NewClient(ls.Config.ServerURL, token).Status(ctx, ls.Config.ProjectID)
+	client := NewClient(ls.Config.ServerURL, token)
+	if ls.Config.ServerID != "" || ls.Config.InstanceGeneration > 0 {
+		client.SetExpectedInstance(ls.Config.ServerID, ls.Config.InstanceGeneration)
+	}
+	rs, rerr := client.Status(ctx, ls.Config.ProjectID)
 	if rerr != nil {
-		ls.Err = rerr.Error()
+		if werr := wrapInstanceError(ls.Config, rerr); werr != rerr {
+			ls.Err = werr.Error()
+			var ie *InstanceMismatchError
+			if errors.As(werr, &ie) {
+				ls.RemoteCheck = RemoteCheckRebindRequired
+				ls.RemoteCheckReason = "instance_mismatch"
+				ls.RebindRequired = true
+				ls.RebindReason = werr.Error()
+				ls.RebindHint = fmt.Sprintf("stop AIPMC and run: aipmc sync bind --project-id %s --yes", ls.Config.ProjectID)
+				return
+			}
+		} else {
+			ls.Err = rerr.Error()
+		}
 		ls.RemoteCheck = RemoteCheckError
 		return
 	}
@@ -286,21 +438,28 @@ func (ls *LocalStatus) checkRemote(ctx context.Context) {
 	ls.RemoteCheck = RemoteCheckOK
 }
 
-// computeRebind sets RebindRequired when this device's baseline generation is
-// stale relative to the server (epoch changed or cursor behind baseline_seq).
+// computeRebind sets RebindRequired when this device's binding is stale
+// relative to the server: a different server instance/generation, epoch
+// changed, or cursor behind baseline_seq.
 func (ls *LocalStatus) computeRebind() {
 	if !ls.Config.Enabled || ls.Remote == nil {
 		return
 	}
 	le := NormalizeEpoch(ls.Config.BaselineEpoch)
 	re := NormalizeEpoch(ls.Remote.BaselineEpoch)
-	switch {
-	case re != le:
+	if identityMismatch(ls.Config.ServerID, ls.Config.InstanceGeneration, ls.Remote.ServerID, ls.Remote.InstanceGeneration) {
 		ls.RebindRequired = true
-		ls.RebindReason = fmt.Sprintf("server baseline_epoch %d != local %d", re, le)
-	case ls.State.Cursor < ls.Remote.BaselineSeq:
-		ls.RebindRequired = true
-		ls.RebindReason = fmt.Sprintf("local cursor %d behind server baseline_seq %d", ls.State.Cursor, ls.Remote.BaselineSeq)
+		ls.RebindReason = fmt.Sprintf("server instance changed: bound server_id=%s generation=%d, server reports server_id=%s generation=%d",
+			ls.Config.ServerID, ls.Config.InstanceGeneration, ls.Remote.ServerID, ls.Remote.InstanceGeneration)
+	} else {
+		switch {
+		case re != le:
+			ls.RebindRequired = true
+			ls.RebindReason = fmt.Sprintf("server baseline_epoch %d != local %d", re, le)
+		case ls.State.Cursor < ls.Remote.BaselineSeq:
+			ls.RebindRequired = true
+			ls.RebindReason = fmt.Sprintf("local cursor %d behind server baseline_seq %d", ls.State.Cursor, ls.Remote.BaselineSeq)
+		}
 	}
 	if ls.RebindRequired {
 		ls.RemoteCheck = RemoteCheckRebindRequired
@@ -359,7 +518,7 @@ func Bind(ctx context.Context, opts BindOptions) (BindResult, error) {
 		return res, err
 	}
 	if opts.Token == "" {
-		return res, errors.New("sync token is required (set AIPMC_SYNC_TOKEN or --token)")
+		return res, errors.New("sync token is required (run `aipmc sync token set` to store it encrypted, or pass --token)")
 	}
 	if opts.ProjectRoot == "" || opts.DBPath == "" || opts.ProjectID == "" {
 		return res, errors.New("ProjectRoot, DBPath and ProjectID are required")
@@ -382,6 +541,11 @@ func Bind(ctx context.Context, opts BindOptions) (BindResult, error) {
 	if st.SchemaVersion != SchemaVersion {
 		return res, fmt.Errorf("server schema v%d does not match client schema v%d; upgrade aipmc-server and all devices to the same version before bind", st.SchemaVersion, SchemaVersion)
 	}
+	// bind is the explicit re-verification step: pin the identity reported by
+	// this server and assert it on the baseline download that follows.
+	if st.ServerID != "" {
+		client.SetExpectedInstance(st.ServerID, st.InstanceGeneration)
+	}
 	tmpDir, err := os.MkdirTemp("", "aipmc-sync-bind-*")
 	if err != nil {
 		return res, err
@@ -395,7 +559,7 @@ func Bind(ctx context.Context, opts BindOptions) (BindResult, error) {
 	}
 
 	// Validate the downloaded baseline.
-	bdb, err := sql.Open("sqlite", basePath+"?mode=ro")
+	bdb, err := sql.Open("sqlite", pmdb.ReadOnlySQLiteDSN(basePath, ""))
 	if err != nil {
 		return res, err
 	}
@@ -429,6 +593,26 @@ func Bind(ctx context.Context, opts BindOptions) (BindResult, error) {
 	res.BaselineCounts = baseCounts
 	res.BaselineTotal = baseTotal
 
+	// Serialize first bind and replacement before inspecting the destination.
+	// Hold both locks through config publication, including the no-file case.
+	ownerLock, oerr := pmdb.AcquireProcessLock(filepath.Join(opts.ProjectRoot, ".pmai", "sync", "daemon.lock"))
+	if oerr != nil {
+		if errors.Is(oerr, pmdb.ErrLockHeld) {
+			return res, fmt.Errorf("project sync worker/daemon is running for %s; stop it before bind: %w", opts.ProjectRoot, oerr)
+		}
+		return res, fmt.Errorf("acquire project sync lock: %w", oerr)
+	}
+	defer ownerLock.Release()
+	guard, err := pmdb.AcquireProcessLock(filepath.Join(opts.ProjectRoot, ".pmai", "sync", "enable.lock"))
+	if err != nil {
+		return res, fmt.Errorf("sync enable lock: %w", err)
+	}
+	defer guard.Release()
+	maint, merr := pmdb.BeginMaintenance(opts.DBPath, "sync bind replace")
+	if merr != nil {
+		return res, merr
+	}
+	defer maint.Release()
 	cfg, err := LoadConfig(opts.ProjectRoot)
 	if err != nil {
 		return res, err
@@ -439,7 +623,7 @@ func Bind(ctx context.Context, opts BindOptions) (BindResult, error) {
 	_, statErr := os.Stat(opts.DBPath)
 	switch {
 	case statErr == nil:
-		ldb, err := sql.Open("sqlite", opts.DBPath+"?mode=ro")
+		ldb, err := sql.Open("sqlite", pmdb.ReadOnlySQLiteDSN(opts.DBPath, ""))
 		if err != nil {
 			return res, err
 		}
@@ -468,34 +652,10 @@ func Bind(ctx context.Context, opts BindOptions) (BindResult, error) {
 	}
 	res.BaselineSeq = st.BaselineSeq
 	res.BaselineEpoch = st.BaselineEpoch
-	// Replacing an existing database runs under the maintenance protocol:
-	// new-version entrypoints check the marker/lock before opening and back
-	// off while we probe, archive and swap. Acquiring here (before any local
-	// reopen below) keeps the whole replace window covered until config is
-	// saved; the owner is allowed to reopen via pmdb.OpenPath during Bind.
-	if statErr == nil {
-		// Project-level sync ownership: aipmc daemon / serve worker hold
-		// <root>/.pmai/sync/daemon.lock while a sync loop is running. Replacing
-		// the DB while another process writes it is unsafe — require the owner
-		// to stop first (Windows rename also fails with handles open).
-		ownerLock, oerr := pmdb.AcquireProcessLock(filepath.Join(opts.ProjectRoot, ".pmai", "sync", "daemon.lock"))
-		if oerr != nil {
-			if errors.Is(oerr, pmdb.ErrLockHeld) {
-				return res, fmt.Errorf("project sync worker/daemon is running for %s; stop it before bind", opts.ProjectRoot)
-			}
-			return res, fmt.Errorf("acquire project sync lock: %w", oerr)
-		}
-		defer ownerLock.Release()
-		maint, merr := pmdb.BeginMaintenance(opts.DBPath, "sync bind replace")
-		if merr != nil {
-			return res, merr
-		}
-		defer maint.Release()
-	}
 	if rebind && !opts.HardDiscard {
 		// Make sure the old DB is at the current schema before archiving so
 		// the ATTACH-based preservation sees identical tables/columns.
-		olddb, oerr := pmdb.OpenPath(opts.DBPath)
+		olddb, oerr := maint.Open()
 		if oerr != nil {
 			return res, fmt.Errorf("upgrade old db before rebind: %w", oerr)
 		}
@@ -602,7 +762,7 @@ func Bind(ctx context.Context, opts BindOptions) (BindResult, error) {
 	// The installed baseline may be an older schema and its local revisions
 	// may predate newly registered tables (commits/commit_tasks). Upgrade and
 	// rebuild local revisions from the final rows at the server baseline seq.
-	updb, err := pmdb.OpenPath(opts.DBPath)
+	updb, err := maint.Open()
 	if err != nil {
 		return res, err
 	}
@@ -639,11 +799,16 @@ func Bind(ctx context.Context, opts BindOptions) (BindResult, error) {
 	cfg.BaselineSeq = st.BaselineSeq
 	cfg.BaselineEpoch = st.BaselineEpoch
 	cfg.Enabled = true
+	applyServerIdentity(&cfg, st)
+	pending := cfg
 	cfg.PendingEnable = false
 	cfg.PendingSnapshotID = ""
+	cfg.PendingSnapshotSHA = ""
 	if err := SaveConfig(opts.ProjectRoot, cfg); err != nil {
 		return res, err
 	}
+	removeEnableCopy(opts.ProjectRoot, pending)
+	cleanupEnableCopies(opts.ProjectRoot, "")
 	return res, nil
 }
 
@@ -716,14 +881,12 @@ func CredentialToken() string {
 	return strings.TrimSpace(cs.Get(syncCredentialKey))
 }
 
-// ResolveToken returns the effective sync token: AIPMC_SYNC_TOKEN env →
-// aipmc credential store ("aipmc-sync"). Plaintext tokens in sync.json are
-// ignored (and stripped on save) — `aipmc sync token set` migrates them into
-// the encrypted credential store.
-func ResolveToken(cfg Config) string {
-	if v := strings.TrimSpace(os.Getenv("AIPMC_SYNC_TOKEN")); v != "" {
-		return v
-	}
+// ResolveToken returns the effective sync token from the encrypted aipmc
+// credential store ("aipmc-sync"). Plaintext tokens in sync.json are ignored
+// (and stripped on save) — `aipmc sync token set` migrates them into the
+// encrypted credential store. Environment-variable token overrides are not
+// supported.
+func ResolveToken(_ Config) string {
 	return CredentialToken()
 }
 

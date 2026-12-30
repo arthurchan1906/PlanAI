@@ -34,6 +34,9 @@ type RemoteStatus struct {
 	ChangesBytes       int64  `json:"changes_bytes"`
 	ChangesWarn        bool   `json:"changes_warn"`
 	ChangesWarnRows    int64  `json:"changes_warn_rows"`
+	// Server identity reported by the status endpoint (empty on legacy servers).
+	ServerID           string `json:"server_id,omitempty"`
+	InstanceGeneration int64  `json:"instance_generation,omitempty"`
 }
 
 // Op is one outbox operation sent to /sync/push.
@@ -97,15 +100,37 @@ type Client struct {
 	// credential unlock) takes effect without restarting the worker.
 	TokenFn func() string
 	HTTP    *http.Client
+	// ExpectFn, when set, supplies the pinned (server_id, instance_generation)
+	// on every request (dynamic clients re-read it from sync.json so a
+	// re-bind takes effect without recreating the worker).
+	ExpectFn         func() (string, int64)
+	expectedServerID string
+	expectedGen      int64
 }
 
 func NewClient(baseURL, token string) *Client {
 	return &Client{BaseURL: strings.TrimRight(baseURL, "/"), Token: token, HTTP: &http.Client{Timeout: 30 * time.Second}}
 }
 
+// SetExpectedInstance pins the server identity this client asserts on every
+// request. Empty values send no expectation header.
+func (c *Client) SetExpectedInstance(serverID string, generation int64) {
+	c.expectedServerID = strings.TrimSpace(serverID)
+	c.expectedGen = generation
+}
+
+func (c *Client) expectedInstance() (string, int64) {
+	if c.ExpectFn != nil {
+		if sid, gen := c.ExpectFn(); sid != "" || gen > 0 {
+			return sid, gen
+		}
+	}
+	return c.expectedServerID, c.expectedGen
+}
+
 // NewDynamicClient builds a Client whose bearer token is re-resolved from the
-// project's sync config / AIPMC_SYNC_TOKEN / unlocked credential store on
-// every request, so token rotation needs no worker restart.
+// unlocked encrypted credential store on every request, so token rotation
+// needs no worker restart. The pinned server identity is re-read the same way.
 func NewDynamicClient(serverURL, projectRoot string) *Client {
 	c := NewClient(serverURL, "")
 	c.TokenFn = func() string {
@@ -114,6 +139,13 @@ func NewDynamicClient(serverURL, projectRoot string) *Client {
 			return ""
 		}
 		return ResolveToken(cfg)
+	}
+	c.ExpectFn = func() (string, int64) {
+		cfg, err := LoadConfig(projectRoot)
+		if err != nil {
+			return "", 0
+		}
+		return cfg.ServerID, cfg.InstanceGeneration
 	}
 	return c
 }
@@ -144,10 +176,25 @@ func (c *Client) doContentType(ctx context.Context, method, path string, body io
 		return nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+c.bearerToken())
+	c.setExpectedInstanceHeaders(req)
 	if body != nil && contentType != "" {
 		req.Header.Set("Content-Type", contentType)
 	}
 	return c.httpClient().Do(req)
+}
+
+// setExpectedInstanceHeaders attaches the pinned server identity to a request.
+// Every request path (normal do, gzip postJSON, InvokeModel) must call this so
+// the server-side instance check cannot be bypassed by large pushes.
+func (c *Client) setExpectedInstanceHeaders(req *http.Request) {
+	if sid, gen := c.expectedInstance(); sid != "" || gen > 0 {
+		if sid != "" {
+			req.Header.Set("X-Aipmc-Expected-Server-Id", sid)
+		}
+		if gen > 0 {
+			req.Header.Set("X-Aipmc-Expected-Instance-Generation", strconv.FormatInt(gen, 10))
+		}
+	}
 }
 
 // APIError is a non-2xx response from aipmc-server.
@@ -156,6 +203,9 @@ type APIError struct {
 	Message       string
 	BaselineSeq   int64
 	BaselineEpoch int64
+	// Set on 409 instance_mismatch responses.
+	ServerID           string
+	InstanceGeneration int64
 }
 
 func (e *APIError) Error() string {
@@ -169,12 +219,15 @@ func apiError(resp *http.Response) error {
 	defer resp.Body.Close()
 	b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	var e struct {
-		Error         string `json:"error"`
-		BaselineSeq   int64  `json:"baseline_seq"`
-		BaselineEpoch int64  `json:"baseline_epoch"`
+		Error              string `json:"error"`
+		BaselineSeq        int64  `json:"baseline_seq"`
+		BaselineEpoch      int64  `json:"baseline_epoch"`
+		ServerID           string `json:"server_id"`
+		InstanceGeneration int64  `json:"instance_generation"`
 	}
 	if json.Unmarshal(b, &e) == nil && e.Error != "" {
-		return &APIError{StatusCode: resp.StatusCode, Message: e.Error, BaselineSeq: e.BaselineSeq, BaselineEpoch: e.BaselineEpoch}
+		return &APIError{StatusCode: resp.StatusCode, Message: e.Error, BaselineSeq: e.BaselineSeq, BaselineEpoch: e.BaselineEpoch,
+			ServerID: e.ServerID, InstanceGeneration: e.InstanceGeneration}
 	}
 	return &APIError{StatusCode: resp.StatusCode}
 }
@@ -219,6 +272,7 @@ func (c *Client) postJSON(ctx context.Context, path string, body []byte) (*http.
 		return nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+c.bearerToken())
+	c.setExpectedInstanceHeaders(req)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Content-Encoding", "gzip")
 	return c.httpClient().Do(req)
@@ -289,6 +343,10 @@ type BootstrapResult struct {
 
 // UploadSnapshot streams a snapshot (meta part first, then file) to the server.
 func (c *Client) UploadSnapshot(ctx context.Context, projectID string, meta SnapshotMeta, filePath string) error {
+	return c.uploadDB(ctx, "/api/v1/projects/"+url.PathEscape(projectID)+"/snapshots", meta, meta.SnapshotID, filePath, nil)
+}
+
+func (c *Client) uploadDB(ctx context.Context, endpoint string, meta any, snapshotID, filePath string, receipt any) error {
 	f, err := os.Open(filePath)
 	if err != nil {
 		return err
@@ -306,7 +364,7 @@ func (c *Client) UploadSnapshot(ctx context.Context, projectID string, meta Snap
 			if err := mw.WriteField("meta", string(b)); err != nil {
 				return err
 			}
-			fw, err := mw.CreateFormFile("file", meta.SnapshotID+".db")
+			fw, err := mw.CreateFormFile("file", snapshotID+".db")
 			if err != nil {
 				return err
 			}
@@ -318,21 +376,28 @@ func (c *Client) UploadSnapshot(ctx context.Context, projectID string, meta Snap
 		pw.CloseWithError(err)
 	}()
 	resp, err := c.doContentType(ctx, http.MethodPost,
-		"/api/v1/projects/"+url.PathEscape(projectID)+"/snapshots", pr, mw.FormDataContentType())
+		endpoint, pr, mw.FormDataContentType())
 	if err != nil {
 		return err
 	}
 	if resp.StatusCode != http.StatusCreated {
 		return apiError(resp)
 	}
-	_ = resp.Body.Close()
+	defer resp.Body.Close()
+	if receipt != nil {
+		return json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(receipt)
+	}
 	return nil
 }
 
 // Bootstrap asks the server to turn an uploaded snapshot into the baseline.
 func (c *Client) Bootstrap(ctx context.Context, projectID, snapshotID string) (BootstrapResult, error) {
+	return c.bootstrap(ctx, projectID, "snapshot_id", snapshotID)
+}
+
+func (c *Client) bootstrap(ctx context.Context, projectID, key, id string) (BootstrapResult, error) {
 	var res BootstrapResult
-	body, err := json.Marshal(map[string]string{"snapshot_id": snapshotID})
+	body, err := json.Marshal(map[string]string{key: id})
 	if err != nil {
 		return res, err
 	}

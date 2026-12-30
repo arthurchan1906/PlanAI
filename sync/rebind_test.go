@@ -40,6 +40,17 @@ func TestIsRebindScenario(t *testing.T) {
 	if isRebindScenario(pending, RemoteStatus{HasBaseline: false}, "p", "http://s", true) {
 		t.Fatal("PendingEnable without server baseline is not rebind")
 	}
+	// A server identity change is a rebind even when the baseline epoch is unchanged.
+	pinned := Config{ProjectID: "p", ServerURL: "http://s", BaselineEpoch: 1, ServerID: "srv_a", InstanceGeneration: 1}
+	if !isRebindScenario(pinned, RemoteStatus{BaselineEpoch: 1, HasBaseline: true, ServerID: "srv_a", InstanceGeneration: 2}, "p", "http://s", true) {
+		t.Fatal("generation change should be treated as rebind")
+	}
+	if !isRebindScenario(pinned, RemoteStatus{BaselineEpoch: 1, HasBaseline: true, ServerID: "srv_b", InstanceGeneration: 1}, "p", "http://s", true) {
+		t.Fatal("server_id change should be treated as rebind")
+	}
+	if isRebindScenario(pinned, RemoteStatus{BaselineEpoch: 1, HasBaseline: true, ServerID: "srv_a", InstanceGeneration: 1}, "p", "http://s", true) {
+		t.Fatal("same identity and epoch is not rebind")
+	}
 }
 
 func TestBindRebindPreservesNonSyncedAndLocalOnly(t *testing.T) {
@@ -263,9 +274,9 @@ func TestBindEnvModePMAIHOME(t *testing.T) {
 // between the old upgraded DB and the freshly installed baseline.
 func TestRebindPreservationHandlesColumnOrderDifference(t *testing.T) {
 	main, old, oldPath := newReplayDBs(t)
-	execT(t, old, `DROP TABLE canon`)
-	execT(t, old, `CREATE TABLE canon (architecture TEXT, id INTEGER PRIMARY KEY, engineering_focus TEXT, updated_at TEXT, product_goal TEXT)`)
-	execT(t, old, `INSERT INTO canon VALUES ('arch',1,'focus','2026-01-01','goal')`)
+	execT(t, old, `DROP TABLE agent_profiles`)
+	execT(t, old, `CREATE TABLE agent_profiles (updated_at TEXT, id TEXT PRIMARY KEY, name TEXT, role TEXT, capabilities TEXT, status TEXT, created_at TEXT)`)
+	execT(t, old, `INSERT INTO agent_profiles VALUES ('2026-01-02','ap-1','helper','coder','["x"]','active','2026-01-01')`)
 	if err := InitLocal(main, 5); err != nil {
 		t.Fatal(err)
 	}
@@ -277,8 +288,8 @@ func TestRebindPreservationHandlesColumnOrderDifference(t *testing.T) {
 	if len(sum.NonSyncedTables) == 0 {
 		t.Fatal("non-synced tables not copied")
 	}
-	var goal, arch string
-	if err := main.QueryRow(`SELECT product_goal, architecture FROM canon WHERE id=1`).Scan(&goal, &arch); err != nil || goal != "goal" || arch != "arch" {
-		t.Fatalf("canon row after reorder copy = %q/%q %v", goal, arch, err)
+	var name, caps string
+	if err := main.QueryRow(`SELECT name, capabilities FROM agent_profiles WHERE id='ap-1'`).Scan(&name, &caps); err != nil || name != "helper" || caps != `["x"]` {
+		t.Fatalf("agent_profiles row after reorder copy = %q/%q %v", name, caps, err)
 	}
 }

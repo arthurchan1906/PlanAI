@@ -262,9 +262,28 @@ func TestSyncPanelSuccessPaths(t *testing.T) {
 	}
 
 	// 7. 第二设备：无本地数据 → 直接 bind（即使 yes=false）
-	_, joinHome := newSyncProjectEnv(t)
-	_ = joinHome
-	s2 := New(Deps{})
+	other, err := pmdb.Shared()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pmdb.ResetSharedForTest)
+	_, joinPath := newSyncProjectEnv(t)
+	s2 := New(Deps{SyncStop: func() {}})
+	live, err := pmdb.OpenPath(joinPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer live.Close()
+	rec = syncAPICall(t, s2, "POST", "/pmai/sync/bind", fmt.Sprintf(`{"server_url":%q,"project_id":%q,"token":"tok-rotated"}`, srv.URL, pid))
+	if err := other.Ping(); err != nil {
+		t.Errorf("bind closed unrelated project: %v", err)
+	}
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("bind with live connection = %d: %s", rec.Code, rec.Body.String())
+	}
+	if err := live.Close(); err != nil {
+		t.Fatal(err)
+	}
 	rec = syncAPICall(t, s2, "POST", "/pmai/sync/bind",
 		fmt.Sprintf(`{"server_url":%q,"project_id":%q,"token":"tok-rotated"}`, srv.URL, pid))
 	if rec.Code != http.StatusOK {

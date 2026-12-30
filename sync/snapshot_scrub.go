@@ -7,23 +7,14 @@ import (
 )
 
 // sharedSnapshotTables are the only tables whose rows belong in the uploaded
-// shared baseline (the synced tables in Registry; schema v14 has 14).
-var sharedSnapshotTables = map[string]bool{
-	"discussion_log":   true,
-	"links":            true,
-	"tasks":            true,
-	"task_notes":       true,
-	"commits":          true,
-	"commit_tasks":     true,
-	"decisions":        true,
-	"bugs":             true,
-	"plans":            true,
-	"roadmap":          true,
-	"visions":          true,
-	"principles":       true,
-	"ideas":            true,
-	"verification_log": true,
-}
+// shared baseline (the synced tables in Registry; schema v16 has 22).
+var sharedSnapshotTables = func() map[string]bool {
+	tables := make(map[string]bool, len(syncedTables))
+	for _, spec := range syncedTables {
+		tables[spec.name] = true
+	}
+	return tables
+}()
 
 // snapshotEmptyTables are standard-schema tables kept (schema only, rows
 // cleared) in the uploaded snapshot: device-local business tables and derived
@@ -80,6 +71,16 @@ func scrubSnapshotDB(d *sql.DB) error {
 
 	for _, o := range objs {
 		switch {
+		case o.name == "shared_session_summaries":
+			// Fail before upload if a local extension would expose extra fields.
+			var columns string
+			if err := d.QueryRow(`SELECT group_concat(name, ',') FROM
+ (SELECT name FROM pragma_table_xinfo('shared_session_summaries') ORDER BY name)`).Scan(&columns); err != nil {
+				return fmt.Errorf("inspect shared_session_summaries: %w", err)
+			}
+			if o.kind != "table" || columns != "created_at,session_id,source,summary" {
+				return fmt.Errorf("unexpected shared_session_summaries schema")
+			}
 		case sharedSnapshotTables[o.name]:
 			continue
 		case o.name == snapshotMetaTable:
@@ -139,11 +140,13 @@ func scrubSnapshotDB(d *sql.DB) error {
 // only canonical full 40/64 lowercase-hex commits (and their commit_tasks)
 // are kept; local short-hash commits stay device-local.
 func scrubSharedRowFilters(d *sql.DB) error {
-	if _, err := d.Exec(`DELETE FROM commits WHERE length(commit_hash) NOT IN (40,64) OR commit_hash GLOB '*[^0-9a-f]*'`); err != nil {
-		return fmt.Errorf("filter commits: %w", err)
-	}
-	if _, err := d.Exec(`DELETE FROM commit_tasks WHERE NOT EXISTS (SELECT 1 FROM commits c WHERE c.id=commit_tasks.commit_id)`); err != nil {
-		return fmt.Errorf("filter commit_tasks: %w", err)
+	for _, spec := range syncedTables {
+		if spec.where == "" {
+			continue
+		}
+		if _, err := d.Exec("DELETE FROM " + quoteIdent(spec.name) + " WHERE NOT COALESCE((" + spec.where + "),0)"); err != nil {
+			return fmt.Errorf("filter %s: %w", spec.name, err)
+		}
 	}
 	return nil
 }

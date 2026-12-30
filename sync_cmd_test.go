@@ -12,7 +12,9 @@ func TestResolveBindFlags(t *testing.T) {
 	pmdb.Lock()
 	t.Cleanup(pmdb.Lock)
 	t.Setenv("HOME", t.TempDir())
-	t.Setenv("AIPMC_SYNC_TOKEN", "")
+	prev := pmdb.GetCredentialStore()
+	t.Cleanup(func() { pmdb.SetCredentialStore(prev) })
+	pmdb.SetCredentialStore(nil)
 
 	cfg := syncpkg.Config{ServerURL: "http://cfg", ProjectID: "prj_cfg", Token: "tok_cfg"}
 	// 全空 → server/project 用 cfg；legacy 明文 token 被忽略（不再用于认证）
@@ -25,14 +27,13 @@ func TestResolveBindFlags(t *testing.T) {
 	if s != "http://flag" || tok != "tok_flag" || p != "prj_flag" {
 		t.Fatalf("got %q %q %q", s, tok, p)
 	}
-	// env token 优先于 cfg.Token（ResolveToken 语义）
+	// 环境变量 token 不再支持（存在也不生效）
 	t.Setenv("AIPMC_SYNC_TOKEN", "tok_env")
 	_, tok, _ = resolveBindFlags(cfg, "", "", "")
-	if tok != "tok_env" {
-		t.Fatalf("token = %q", tok)
+	if tok != "" {
+		t.Fatalf("token = %q, env token must be ignored", tok)
 	}
-	// 无 env 时凭据库（已解锁）生效
-	t.Setenv("AIPMC_SYNC_TOKEN", "")
+	// 凭据库（已解锁）生效
 	pmdb.SetCredentialStore(&pmdb.CredentialStore{Keys: map[string]string{syncpkg.SyncTokenKey: "cred-tok"}})
 	_, tok, _ = resolveBindFlags(cfg, "", "", "")
 	if tok != "cred-tok" {

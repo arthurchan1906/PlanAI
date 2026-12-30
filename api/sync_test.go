@@ -125,7 +125,9 @@ func TestSyncControlPanelAPI(t *testing.T) {
 func TestSyncNowHonorsDaemonLock(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("PMAI_HOME", filepath.Join(root, ".pmai"))
-	t.Setenv("AIPMC_SYNC_TOKEN", "test")
+	prevStore := pmdb.GetCredentialStore()
+	t.Cleanup(func() { pmdb.SetCredentialStore(prevStore) })
+	pmdb.SetCredentialStore(&pmdb.CredentialStore{Keys: map[string]string{syncpkg.SyncTokenKey: "test"}})
 	if _, err := pmdb.Bootstrap(); err != nil {
 		t.Fatal(err)
 	}

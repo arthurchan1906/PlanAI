@@ -16,8 +16,8 @@ func TestSchemaVersionsInSync(t *testing.T) {
 	if SchemaVersion != pmdb.SCHEMA_VERSION {
 		t.Fatalf("sync.SchemaVersion=%d != db.SCHEMA_VERSION=%d", SchemaVersion, pmdb.SCHEMA_VERSION)
 	}
-	if SchemaVersion != 14 {
-		t.Fatalf("schema version drifted: %d (expected 14; bump client+server together)", SchemaVersion)
+	if SchemaVersion != 17 {
+		t.Fatalf("schema version drifted: %d (expected 17; bump client+server together)", SchemaVersion)
 	}
 }
 

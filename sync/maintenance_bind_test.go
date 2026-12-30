@@ -138,3 +138,25 @@ func TestBindRefusesWhileProjectSyncOwnerRuns(t *testing.T) {
 		t.Fatalf("maintenance marker left behind: %v", statErr)
 	}
 }
+
+func TestBindRefusesLiveProjectConnection(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	_, hc := bootstrapMaster(t, newFreshFakeServer(), home, "projLiveMaster")
+	root, path := newLocalDevice(t, home, "projLiveBind")
+	opts := BindOptions{ProjectRoot: root, DBPath: path, ServerURL: "http://aipmc.test", Token: "tok", ProjectID: "prj_test", DeviceID: "dev_bind", HTTP: hc, AllowDiscard: true}
+	d, err := pmdb.OpenPath(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	if _, err := Bind(t.Context(), opts); !errors.As(err, new(*pmdb.MaintenanceError)) {
+		t.Fatalf("Bind with open connection: %v", err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Bind(t.Context(), opts); err != nil {
+		t.Fatal(err)
+	}
+}

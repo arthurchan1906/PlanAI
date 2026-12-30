@@ -88,7 +88,11 @@ func TestGetDailyNotePropagatesReadErrors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.Exec("DROP TABLE daily_notes"); err != nil {
+	// Rename instead of DROP: daily_notes is a synced (v16) table whose capture
+	// triggers would otherwise make the schema-repair path recreate it on the
+	// next Open. Renaming keeps the trigger names present so the read path is
+	// exercised against a genuinely missing table.
+	if _, err := d.Exec("ALTER TABLE daily_notes RENAME TO daily_notes_missing"); err != nil {
 		t.Fatal(err)
 	}
 	d.Close()

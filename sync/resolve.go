@@ -234,7 +234,13 @@ func ResolveConflict(db *sql.DB, conflictID, resolution string) error {
 		if err := clearConflicts(); err != nil {
 			return err
 		}
-		return tx.Commit()
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		if remoteDeleted {
+			cleanupDerivedAfterDelete(db, c.Table, c.Key)
+		}
+		return nil
 
 	case ResolveDiscardLocal:
 		if !strings.HasPrefix(c.ID, "err-") {

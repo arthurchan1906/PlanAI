@@ -37,6 +37,64 @@ func taskPayload(id, title, status string) string {
 	return fmt.Sprintf(`{"id":%q,"title":%q,"status":%q,"priority":"P1","phase":"p","acceptance_json":"[]","related_docs_json":"[]","related_decisions_json":"[]","last_note":"","updated_at":"2026-01-01","roadmap_id":null,"plan_id":"plan-1","created_at":"2026-01-01"}`, id, title, status)
 }
 
+// Edits made to shared tables while sync capture is off produce no outbox
+// rows. Rebind must still preserve them (via the old revision base_json) while
+// keeping remote-only progress and not resurrecting remotely deleted rows.
+func TestRebindPreservesCaptureOffSharedEdits(t *testing.T) {
+	main, old, oldPath := newReplayDBs(t)
+	// Baseline (main): t1 unchanged since ancestor; t2 advanced remotely.
+	insertTaskRow(t, main, "t1", "T1 base", "todo")
+	insertTaskRow(t, main, "t2", "T2 remote", "todo")
+	// Old device DB: t1 edited locally with capture off; t2 untouched.
+	insertTaskRow(t, old, "t1", "T1 local edit", "todo")
+	insertTaskRow(t, old, "t2", "T2 base", "todo")
+	oldRevisionRow(t, old, "tasks", `["t1"]`, 1, taskPayload("t1", "T1 base", "todo"))
+	oldRevisionRow(t, old, "tasks", `["t2"]`, 1, taskPayload("t2", "T2 base", "todo"))
+	// t3 created locally while capture off (never synced, no revision).
+	insertTaskRow(t, old, "t3", "T3 local new", "todo")
+	// Key-capture table: local-only insert while capture off.
+	execT(t, old, `INSERT INTO discussion_log (id, session_id, role, source, content, created_at) VALUES ('d-local','s1','user','claude-code','new while off','2026-01-02')`)
+	if err := InitLocal(main, 5); err != nil {
+		t.Fatal(err)
+	}
+	old.Close()
+	sum, err := applyRebindPreservation(main, oldPath, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var title string
+	if err := main.QueryRow(`SELECT title FROM tasks WHERE id='t1'`).Scan(&title); err != nil || title != "T1 local edit" {
+		t.Fatalf("t1 = %q %v, want captured-off local edit preserved", title, err)
+	}
+	if err := main.QueryRow(`SELECT title FROM tasks WHERE id='t2'`).Scan(&title); err != nil || title != "T2 remote" {
+		t.Fatalf("t2 = %q %v, want remote progress kept (not replayed stale local)", title, err)
+	}
+	if err := main.QueryRow(`SELECT title FROM tasks WHERE id='t3'`).Scan(&title); err != nil || title != "T3 local new" {
+		t.Fatalf("t3 = %q %v, want local insert preserved", title, err)
+	}
+	var content string
+	if err := main.QueryRow(`SELECT content FROM discussion_log WHERE id='d-local'`).Scan(&content); err != nil || content != "new while off" {
+		t.Fatalf("d-local = %q %v, want key-capture local insert preserved", content, err)
+	}
+	if sum.LocalEditsPreserved != 3 || strings.Join(sum.LocalEditTables, ",") != "discussion_log,tasks" {
+		t.Fatalf("summary = %+v", sum)
+	}
+	// t1 -> update base 5; t3 -> insert base 0; d-local -> insert base 0 (key capture, payload frozen later).
+	var n int
+	if err := main.QueryRow(`SELECT COUNT(*) FROM _aipmc_sync_outbox WHERE table_name='tasks' AND record_key='["t1"]' AND op='update' AND base_version=5`).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("t1 update outbox = %d %v", n, err)
+	}
+	if err := main.QueryRow(`SELECT COUNT(*) FROM _aipmc_sync_outbox WHERE table_name='tasks' AND record_key='["t3"]' AND op='insert' AND base_version=0`).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("t3 insert outbox = %d %v", n, err)
+	}
+	if err := main.QueryRow(`SELECT COUNT(*) FROM _aipmc_sync_outbox WHERE table_name='tasks' AND record_key='["t2"]'`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("t2 must not be replayed (remote-only change): %d %v", n, err)
+	}
+	if err := main.QueryRow(`SELECT COUNT(*) FROM _aipmc_sync_outbox WHERE table_name='discussion_log' AND record_key='["d-local"]' AND op='insert'`).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("d-local insert outbox = %d %v", n, err)
+	}
+}
+
 func commitPayload(id, title, hash string) string {
 	return fmt.Sprintf(`{"id":%q,"title":%q,"summary":"","evidence_summary":"","review_notes":"","branch":"main","commit_hash":%q,"task_id":null,"decision_id":"","status":"committed","test_status":"auto","review_status":"auto","files_json":"[]","created_at":"2026-01-01","updated_at":"2026-01-01"}`, id, title, hash)
 }

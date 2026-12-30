@@ -19,7 +19,7 @@ func countOn(t *testing.T, db *sql.DB, q string) int {
 	return n
 }
 
-// CreateSnapshot must ship only the six shared tables' rows: device-local
+// CreateSnapshot must ship only the registered shared tables' rows: device-local
 // business tables are emptied, FTS index rows cleared, unknown user tables
 // dropped, and no deleted plaintext may remain in the file's free pages.
 func TestCreateSnapshotStripsNonSharedData(t *testing.T) {
@@ -55,6 +55,10 @@ func TestCreateSnapshotStripsNonSharedData(t *testing.T) {
 	exec(`INSERT INTO fts5_index(content, entity_type, entity_id, title) VALUES ('FTSECRETMARKER','bug','bug-local','b')`)
 	// An unsynced local commit (short hash) must also not be shipped
 	exec(`INSERT INTO commits (id, title, branch, commit_hash, status, test_status, review_status, files_json, created_at, updated_at) VALUES ('c-short','short','main','deadbeef','committed','auto','auto','[]','2026-01-01','2026-01-01')`)
+	preview, err := PreviewCounts(db)
+	if err != nil {
+		t.Fatal(err)
+	}
 	db.Close()
 
 	dbPath := filepath.Join(pmai, "data", "pmai.db")
@@ -82,6 +86,16 @@ func TestCreateSnapshotStripsNonSharedData(t *testing.T) {
 		t.Fatalf("open snapshot: %v", err)
 	}
 	defer sdb.Close()
+	if len(preview) != len(syncedTables) {
+		t.Errorf("preview covers %d of %d tables", len(preview), len(syncedTables))
+	}
+	for _, spec := range syncedTables {
+		got, ok := preview[spec.name]
+		want := countOn(t, sdb, "SELECT COUNT(*) FROM "+quoteIdent(spec.name))
+		if !ok || got != want {
+			t.Errorf("preview %s present=%v count=%d, snapshot=%d", spec.name, ok, got, want)
+		}
+	}
 	if n := countOn(t, sdb, `SELECT COUNT(*) FROM tasks WHERE id='task-keep'`); n != 1 {
 		t.Fatalf("shared task lost: %d", n)
 	}

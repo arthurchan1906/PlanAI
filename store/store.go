@@ -2554,9 +2554,15 @@ func CreateLink(projectPath string, sourceType, sourceID, relation, targetType, 
 		}
 		id = storedID
 
-		// Dual-write to graph_edges for trace_context visibility.
+		// Dual-write to graph_edges for trace_context visibility. The edge id
+		// is canonical (derived from the semantic tuple) so independently
+		// created edges converge across devices and can be synced.
 		if storeAllowedEdgeTypes[relation] {
-			edgeID := u.Slug("gedge")
+			var edgeKey string
+			if kerr := tx.QueryRow("SELECT json_array(?, ?, ?, ?, ?)", sourceType, sourceID, relation, targetType, targetID).Scan(&edgeKey); kerr != nil {
+				return fmt.Errorf("graph_edges key: %w", kerr)
+			}
+			edgeID := pmdb.CanonicalGraphEdgeID(edgeKey)
 			weight := relationWeight(relation)
 			ev := map[string]any{"via": "link_entities", "link_id": id}
 			if note != "" {
@@ -3160,13 +3166,17 @@ func DeleteThread(id string) error {
 		return err
 	}
 	defer db.Close()
-	return writeTx(db, func(tx *sql.Tx) error {
+	if err := writeTx(db, func(tx *sql.Tx) error {
 		if _, err := tx.Exec("DELETE FROM thread_items WHERE thread_id = ?", id); err != nil {
 			return err
 		}
 		_, err := tx.Exec("DELETE FROM threads WHERE id = ?", id)
 		return err
-	})
+	}); err != nil {
+		return err
+	}
+	cleanupDerivedAfterDelete(db, "threads", id)
+	return nil
 }
 
 func ListThreadItems(threadID string) ([]map[string]any, error) {
@@ -3839,8 +3849,11 @@ func DeleteTask(id string) error {
 		return err
 	}
 	defer db.Close()
-	_, err = execBusy(db, "DELETE FROM tasks WHERE id = ?", id)
-	return err
+	if _, err = execBusy(db, "DELETE FROM tasks WHERE id = ?", id); err != nil {
+		return err
+	}
+	cleanupDerivedAfterDelete(db, "tasks", id)
+	return nil
 }
 
 func DeletePlan(id string) error {
@@ -3849,8 +3862,11 @@ func DeletePlan(id string) error {
 		return err
 	}
 	defer db.Close()
-	_, err = execBusy(db, "DELETE FROM plans WHERE id = ?", id)
-	return err
+	if _, err = execBusy(db, "DELETE FROM plans WHERE id = ?", id); err != nil {
+		return err
+	}
+	cleanupDerivedAfterDelete(db, "plans", id)
+	return nil
 }
 
 func DeleteBug(id string) error {
@@ -3859,8 +3875,19 @@ func DeleteBug(id string) error {
 		return err
 	}
 	defer db.Close()
-	_, err = execBusy(db, "DELETE FROM bugs WHERE id = ?", id)
-	return err
+	if _, err = execBusy(db, "DELETE FROM bugs WHERE id = ?", id); err != nil {
+		return err
+	}
+	cleanupDerivedAfterDelete(db, "bugs", id)
+	return nil
+}
+
+// cleanupDerivedAfterDelete refreshes FTS/vector derived indexes after a
+// delete. Best effort: a broken derived index must not fail the source delete.
+func cleanupDerivedAfterDelete(db *sql.DB, table, id string) {
+	if err := pmdb.CleanupDerivedAfterDeleteID(db, table, id); err != nil {
+		u.LogShared("FTS5", "derived cleanup %s %s: %v", table, id, err)
+	}
 }
 
 // ============================================================
@@ -4229,7 +4256,11 @@ func CreateGraphEdgeFor(projectPath, sourceType, sourceID, edgeType, targetType,
 		return err
 	}
 	defer db.Close()
-	id := u.Slug("gedge")
+	var edgeKey string
+	if err := db.QueryRow("SELECT json_array(?, ?, ?, ?, ?)", sourceType, sourceID, edgeType, targetType, targetID).Scan(&edgeKey); err != nil {
+		return fmt.Errorf("graph edge key: %w", err)
+	}
+	id := pmdb.CanonicalGraphEdgeID(edgeKey)
 	now := u.NowISO()
 	evJSON := u.JsonStr(evidence)
 	_, err = execBusy(db, "INSERT OR IGNORE INTO graph_edges (id, source_type, source_id, edge_type, target_type, target_id, weight, evidence_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",

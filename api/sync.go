@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	pmdb "aipmc/db"
+	"aipmc/store"
 	syncpkg "aipmc/sync"
 	"aipmc/web"
 )
@@ -82,7 +84,7 @@ func resolveSyncTokenForAPI(bodyToken string, cfg syncpkg.Config) string {
 // tokenStoragePlan says how the sync token will be persisted without ever
 // writing it to .pmai/sync.json in plaintext.
 type tokenStoragePlan struct {
-	source   string // "credential" (unlocked store) | "credential_master" | "env"
+	source   string // "credential" (unlocked store) | "credential_master"
 	password string
 	profile  string
 }
@@ -90,8 +92,7 @@ type tokenStoragePlan struct {
 // planEncryptedToken validates — without saving anything — that the token can
 // be stored encrypted once the remote operation succeeds:
 //   - already-unlocked credential store → save there;
-//   - master_password supplied → validate existing profile (or create later);
-//   - AIPMC_SYNC_TOKEN env provides the token → nothing to store.
+//   - master_password supplied → validate existing profile (or create later).
 func (s *Server) planEncryptedToken(masterPassword string) (tokenStoragePlan, error) {
 	if cs := pmdb.GetCredentialStore(); cs != nil && len(cs.SessionPassword()) > 0 {
 		return tokenStoragePlan{source: "credential"}, nil
@@ -109,10 +110,7 @@ func (s *Server) planEncryptedToken(masterPassword string) (tokenStoragePlan, er
 		}
 		return tokenStoragePlan{source: "credential_master", password: mp, profile: profile}, nil
 	}
-	if strings.TrimSpace(os.Getenv("AIPMC_SYNC_TOKEN")) != "" {
-		return tokenStoragePlan{source: "env"}, nil
-	}
-	return tokenStoragePlan{}, errors.New("token 不允许明文保存：请在表单填写主密码（master_password）以加密存入凭据库，或先解锁凭据库（Settings）/ 设置 AIPMC_SYNC_TOKEN")
+	return tokenStoragePlan{}, errors.New("token 不允许明文保存：请在表单填写主密码（master_password）以加密存入凭据库，或先解锁凭据库（Settings）")
 }
 
 // apply persists the token according to the plan. Call it only AFTER the
@@ -241,7 +239,7 @@ func (s *Server) syncAPIEnable(w http.ResponseWriter, r *http.Request, body map[
 	}
 	token := resolveSyncTokenForAPI(pstr(body, "token", ""), cfg)
 	if token == "" {
-		web.SendError(w, 400, "sync token is required (enter it above or set AIPMC_SYNC_TOKEN)")
+		web.SendError(w, 400, "sync token is required (enter it above, or unlock the credential store / run `aipmc sync token set`)")
 		return
 	}
 	db, err := pmdb.OpenPath(dbPath)
@@ -283,8 +281,8 @@ func (s *Server) syncAPIEnable(w http.ResponseWriter, r *http.Request, body map[
 		web.SendError(w, 500, err.Error())
 		return
 	}
-	// Plaintext tokens are never persisted: require encrypted storage (or an
-	// env-provided token) before enabling so the background worker can auth.
+	// Plaintext tokens are never persisted: require encrypted storage before
+	// enabling so the background worker can authenticate.
 	// Validate now, but only persist the token AFTER EnableSync succeeds.
 	plan, terr := s.planEncryptedToken(pstr(body, "master_password", ""))
 	if terr != nil {
@@ -328,7 +326,7 @@ func (s *Server) syncAPIBind(w http.ResponseWriter, r *http.Request, body map[st
 	}
 	token := resolveSyncTokenForAPI(pstr(body, "token", ""), cfg)
 	if token == "" {
-		web.SendError(w, 400, "sync token is required (enter it above or set AIPMC_SYNC_TOKEN)")
+		web.SendError(w, 400, "sync token is required (enter it above, or unlock the credential store / run `aipmc sync token set`)")
 		return
 	}
 	dev, err := syncpkg.ResolveDeviceID(pstr(body, "device_id", ""))
@@ -348,14 +346,11 @@ func (s *Server) syncAPIBind(w http.ResponseWriter, r *http.Request, body map[st
 		return
 	}
 
-	// bind replaces pmai.db on disk: stop the background worker and drop
-	// cached/shared DB handles first — for every bind call, including the
-	// no-confirm first-bind path where no local data exists.
+	// Stop the local worker. BeginMaintenance evicts only the target pool.
 	stopped := false
 	if s.deps.SyncStop != nil {
 		s.deps.SyncStop()
 		stopped = true
-		pmdb.ResetSharedForTest()
 	}
 	restart := func() {
 		if stopped && s.deps.SyncStart != nil {
@@ -386,12 +381,20 @@ func (s *Server) syncAPIBind(w http.ResponseWriter, r *http.Request, body map[st
 			return
 		}
 		restart()
+		var busy *pmdb.MaintenanceError
+		if errors.As(err, &busy) || errors.Is(err, pmdb.ErrLockHeld) {
+			web.SendError(w, http.StatusConflict, err.Error())
+			return
+		}
 		web.SendError(w, 400, err.Error())
 		return
 	}
 	// Persist the token only after Bind succeeded; then start the worker
 	// against the new database (even when no worker was previously running).
 	storedToken, perr := plan.apply(root, token)
+	if ferr := store.FlushDiscussionSpool(); ferr != nil {
+		log.Printf("discussion spool flush warning: %v", ferr)
+	}
 	if s.deps.SyncStart != nil {
 		s.deps.SyncStart()
 	}
@@ -500,7 +503,7 @@ func (s *Server) syncAPINow(w http.ResponseWriter, r *http.Request) {
 	}
 	token := strings.TrimSpace(syncpkg.ResolveToken(cfg))
 	if token == "" {
-		web.SendError(w, 400, "sync token is missing (set AIPMC_SYNC_TOKEN or save a token)")
+		web.SendError(w, 400, "sync token is missing (unlock the credential store or run `aipmc sync token set`)")
 		return
 	}
 	// Pause the background worker for the duration of the manual cycle so the
@@ -583,11 +586,11 @@ func (s *Server) syncAPIToken(w http.ResponseWriter, body map[string]any) {
 	if s.deps.SyncStart != nil {
 		s.deps.SyncStart()
 	}
-	storage := "credential"
 	if !stored {
-		storage = "env" // AIPMC_SYNC_TOKEN covers the worker; nothing stored
+		web.SendError(w, 500, "token 未能保存到凭据库")
+		return
 	}
-	web.SendJSON(w, map[string]any{"ok": true, "storage": storage})
+	web.SendJSON(w, map[string]any{"ok": true, "storage": "credential"})
 }
 
 func (s *Server) syncAPIRebaseline(w http.ResponseWriter, r *http.Request, body map[string]any) {

@@ -44,7 +44,6 @@ func syncTokenCommand(args []string) int {
 		ts := syncpkg.InspectTokenSource(cfg)
 		profileExists := pmdb.CredentialsExistForProfile(profile)
 		out := map[string]any{
-			"env":                    ts.Env,
 			"credential_token":       ts.Credential,
 			"legacy_plaintext_token": ts.LegacyPlaintext,
 			"effective_source":       ts.Effective,
@@ -57,7 +56,7 @@ func syncTokenCommand(args []string) int {
 		if ts.LegacyPlaintext {
 			fmt.Fprintln(os.Stderr, "⚠️ 检测到 .pmai/sync.json 中的明文 token（已忽略，不会用于认证）；请运行 `aipmc sync token set` 迁移到加密凭据库并清除明文。")
 		}
-		if profileExists && !ts.Credential && !ts.Env {
+		if profileExists && !ts.Credential {
 			fmt.Fprintln(os.Stderr, "提示: 凭据库 profile 存在但当前进程未解锁（token 可能已加密保存）；`aipmc serve` 启动时会提示主密码，或设置 AIPMC_MASTER_PASSWORD 后重跑。")
 		}
 		return 0
@@ -119,7 +118,7 @@ func syncTokenCommand(args []string) int {
 
 // unlockCredentialsFromEnv unlocks the named credential profile when
 // AIPMC_MASTER_PASSWORD is set (non-interactive CLI/systemd use). Without the
-// env var the store stays locked; callers still work with env/sync.json tokens.
+// env var the store stays locked; callers need an unlocked credential store.
 func unlockCredentialsFromEnv(profile string) {
 	if profile == "" {
 		profile = "default"

@@ -78,11 +78,10 @@ func TestStatusRemoteCheckStates(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
-	t.Setenv("AIPMC_SYNC_TOKEN", "")
 	f := newFreshFakeServer()
 	root, _ := bootstrapMaster(t, f, home, "projCheck")
-	// bootstrapMaster 为后续 Status 设了 env token；这里清掉以覆盖各 token 来源。
-	t.Setenv("AIPMC_SYNC_TOKEN", "")
+	// bootstrapMaster 在凭据库中放了 token；这里清掉以覆盖各 token 来源。
+	setTestSyncToken(t, "")
 	db, err := pmdb.OpenProject(root)
 	if err != nil {
 		t.Fatal(err)
@@ -151,7 +150,7 @@ func TestStatusRemoteCheckStates(t *testing.T) {
 	if err := SaveConfig(root, cfg); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("AIPMC_SYNC_TOKEN", "tok")
+	setTestSyncToken(t, "tok")
 	st, err = Status(ctx, db, root)
 	if err != nil {
 		t.Fatal(err)

@@ -1,6 +1,7 @@
 package sync
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -49,7 +50,7 @@ func TestRealServerThreeDeviceE2E(t *testing.T) {
 	home := t.TempDir()
 	defer pmdb.ResetSharedForTest()
 	t.Setenv("HOME", home)
-	t.Setenv("AIPMC_SYNC_TOKEN", token)
+	setTestSyncToken(t, token)
 	client := NewClient(baseURL, token)
 	workerOpts := func(db *sql.DB) WorkerOptions {
 		return WorkerOptions{DB: db, ProjectID: projectID, Client: client, Pause: 5 * time.Millisecond}
@@ -324,6 +325,12 @@ func TestRealServerThreeDeviceE2E(t *testing.T) {
 // server data dir.
 func startRealServer(t *testing.T) (baseURL, dataDir string) {
 	t.Helper()
+	baseURL, dataDir, _ = startRealServerWithBinary(t)
+	return
+}
+
+func startRealServerWithBinary(t *testing.T) (baseURL, dataDir, bin string) {
+	t.Helper()
 	serverDir, err := filepath.Abs(filepath.Join("..", "..", "aipmc-server"))
 	if err != nil {
 		t.Fatal(err)
@@ -331,7 +338,7 @@ func startRealServer(t *testing.T) (baseURL, dataDir string) {
 	if _, err := os.Stat(filepath.Join(serverDir, "go.mod")); err != nil {
 		t.Skipf("aipmc-server not found at %s: %v", serverDir, err)
 	}
-	bin := filepath.Join(t.TempDir(), "aipmc-server")
+	bin = filepath.Join(t.TempDir(), "aipmc-server")
 	if runtime.GOOS == "windows" {
 		bin += ".exe"
 	}
@@ -369,7 +376,7 @@ func startRealServer(t *testing.T) (baseURL, dataDir string) {
 	})
 	baseURL = "http://" + addr
 	waitForHealth(t, baseURL)
-	return baseURL, dataDir
+	return baseURL, dataDir, bin
 }
 
 // TestRealLargeDBSyncDrill is the M2a full-scale acceptance drill: it copies
@@ -1323,7 +1330,7 @@ func TestRealServerRebaselineE2E(t *testing.T) {
 	home := t.TempDir()
 	defer pmdb.ResetSharedForTest()
 	t.Setenv("HOME", home)
-	t.Setenv("AIPMC_SYNC_TOKEN", token)
+	setTestSyncToken(t, token)
 	client := NewClient(baseURL, token)
 	workerOpts := func(db *sql.DB, epoch int64) WorkerOptions {
 		return WorkerOptions{DB: db, ProjectID: projectID, Client: client, Pause: 2 * time.Millisecond, BaselineEpoch: epoch}
@@ -1352,6 +1359,10 @@ func TestRealServerRebaselineE2E(t *testing.T) {
 		ServerURL: baseURL, Token: token, ProjectID: projectID, DeviceID: "dev_a", ProjectName: "Rebaseline",
 	}); err != nil {
 		t.Fatalf("EnableSync: %v", err)
+	}
+	execT(t, dbA, "INSERT INTO session_summaries(session_id,summary,review_json,created_at) VALUES ('rebind','approved','private','2026')")
+	if n, err := PublishSummaries(dbA, "rebind", true); err != nil || n != 1 {
+		t.Fatalf("publish %d %v", n, err)
 	}
 	dbA.Close()
 
@@ -1480,6 +1491,7 @@ func TestRealServerRebaselineE2E(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	assertCount(t, dbB, "SELECT count(*) FROM shared_session_summaries WHERE summary='approved'", 1)
 	assertCount(t, dbB, `SELECT COUNT(*) FROM bugs WHERE id IN ('bug-a','bug-b')`, 2)
 	assertCount(t, dbB, `SELECT COUNT(*) FROM commits WHERE id='local-short'`, 1)
 	assertCount(t, dbB, `SELECT COUNT(*) FROM tasks WHERE id='task-b-local'`, 1)
@@ -1504,6 +1516,8 @@ func TestRealServerRebaselineE2E(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	assertCount(t, dbA, "SELECT count(*) FROM shared_session_summaries WHERE summary='approved'", 1)
+	assertCount(t, dbA, "SELECT count(*) FROM session_summaries WHERE review_json='private'", 1)
 	assertCount(t, dbA, `SELECT COUNT(*) FROM bugs WHERE id='bug-a'`, 1)
 	if st, err := SyncOnce(ctx, workerOpts(dbA, 2)); err != nil || st.Applied < 1 {
 		t.Fatalf("A post-rebind pull: %+v %v", st, err)
@@ -1534,8 +1548,16 @@ func TestRealServerRebaselineE2E(t *testing.T) {
 	assertCount(t, dbC, `SELECT COUNT(*) FROM commits WHERE id='`+cid+`'`, 1)
 	// C receives both bugs without private session data or short commits.
 	assertCount(t, dbC, `SELECT COUNT(*) FROM bugs WHERE id IN ('bug-a','bug-b')`, 2)
+	assertCount(t, dbC, "SELECT count(*) FROM shared_session_summaries WHERE summary='approved'", 1)
 	assertCount(t, dbC, `SELECT COUNT(*) FROM session_summaries`, 0)
 	assertCount(t, dbC, `SELECT COUNT(*) FROM commits WHERE id='local-short'`, 0)
+	cfgC, err := LoadConfig(rootC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep, err := Audit(ctx, dbC, client, cfgC); err != nil || !rep.Match || rep.BaselineEpoch != 2 {
+		t.Fatalf("audit after rebaseline: %+v %v", rep, err)
+	}
 	dbC.Close()
 
 	// changes_count invariant after all traffic.
@@ -1570,7 +1592,7 @@ func TestRealServerInterruptedUploadE2E(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
-	t.Setenv("AIPMC_SYNC_TOKEN", token)
+	setTestSyncToken(t, token)
 	rootA, rootB := filepath.Join(home, "a"), filepath.Join(home, "b")
 	t.Setenv("PMAI_HOME", filepath.Join(rootA, ".pmai"))
 	if _, err := pmdb.Bootstrap(); err != nil {
@@ -1620,5 +1642,116 @@ func TestRealServerInterruptedUploadE2E(t *testing.T) {
 		if err := d.QueryRow("SELECT title FROM decisions WHERE id='large'").Scan(&got); err != nil || got != large {
 			t.Fatalf("large payload length %d, err=%v", len(got), err)
 		}
+	}
+	cfgB, err := LoadConfig(rootB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep, err := Audit(ctx, b, opts.Client, cfgB); err != nil || !rep.Match {
+		t.Fatalf("audit after chunked upload: %+v %v", rep, err)
+	}
+}
+
+// TestRealServerFullBackupE2E exercises the encrypted full-backup channel
+// against the real aipmc-server binary: create full snapshot (including
+// private tables) → encrypt → upload → list → download → decrypt/verify →
+// delete. Opt-in: AIPMC_REAL_E2E=1.
+func TestRealServerFullBackupE2E(t *testing.T) {
+	if os.Getenv("AIPMC_REAL_E2E") != "1" || testing.Short() {
+		t.Skip("requires AIPMC_REAL_E2E=1")
+	}
+	baseURL, _ := startRealServer(t)
+	const token = "e2e-token-20261228"
+	const projectID = "prj_backup_e2e"
+	ctx := context.Background()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+
+	dbPath := filepath.Join(home, "pmai.db")
+	d, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{
+		`CREATE TABLE private_notes (id TEXT PRIMARY KEY, body TEXT)`,
+		`INSERT INTO private_notes VALUES ('n1','real server private payload')`,
+		`CREATE TABLE tasks (id TEXT PRIMARY KEY, title TEXT)`,
+		`INSERT INTO tasks VALUES ('t1','shared task')`,
+		`PRAGMA user_version = 17`,
+	} {
+		if _, err := d.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	d.Close()
+
+	client := NewClient(baseURL, token)
+	if err := client.RegisterProject(ctx, projectID, "Backup E2E"); err != nil {
+		t.Fatalf("RegisterProject: %v", err)
+	}
+	tmp := t.TempDir()
+	snap := filepath.Join(tmp, "full.db")
+	ver, err := CreateFullBackupSnapshot(dbPath, snap)
+	if err != nil {
+		t.Fatalf("CreateFullBackupSnapshot: %v", err)
+	}
+	if ver != 17 {
+		t.Fatalf("schema version = %d", ver)
+	}
+	enc := filepath.Join(tmp, "backup.aipmbk")
+	size, sum, err := EncryptBackupFile(snap, enc, "e2e-recovery-pass-123")
+	if err != nil {
+		t.Fatalf("EncryptBackupFile: %v", err)
+	}
+	if raw, _ := os.ReadFile(enc); bytes.Contains(raw, []byte("real server private payload")) {
+		t.Fatal("plaintext leaked into uploaded backup")
+	}
+	meta := BackupMeta{
+		Format: BackupFormat, ProjectID: projectID, SchemaVersion: ver,
+		DeviceID: "dev_e2e_backup", AppVersion: "e2e", CreatedAt: time.Now().UTC().Format(time.RFC3339),
+		SizeBytes: size, SHA256: sum,
+	}
+	rec, err := client.UploadBackup(ctx, projectID, meta, enc)
+	if err != nil {
+		t.Fatalf("UploadBackup: %v", err)
+	}
+	if !strings.HasPrefix(rec.BackupID, "bkp_") || rec.SizeBytes != size || rec.SHA256 != sum || rec.SchemaVersion != 17 {
+		t.Fatalf("upload record = %+v", rec)
+	}
+	list, err := client.ListBackups(ctx, projectID)
+	if err != nil || len(list) != 1 || list[0].BackupID != rec.BackupID {
+		t.Fatalf("ListBackups = %+v %v", list, err)
+	}
+	dl := filepath.Join(tmp, "download.aipmbk")
+	dsum, dsize, err := client.DownloadBackup(ctx, projectID, rec.BackupID, dl)
+	if err != nil || dsum != sum || dsize != size {
+		t.Fatalf("DownloadBackup = %s %d %v", dsum, dsize, err)
+	}
+	dec := filepath.Join(tmp, "restored.db")
+	if err := DecryptBackupFile(dl, dec, "e2e-recovery-pass-123"); err != nil {
+		t.Fatalf("DecryptBackupFile: %v", err)
+	}
+	if v, err := VerifyRestoredBackupDB(dec); err != nil || v != 17 {
+		t.Fatalf("VerifyRestoredBackupDB = %d %v", v, err)
+	}
+	rd, err := sql.Open("sqlite", dec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var body string
+	if err := rd.QueryRow(`SELECT body FROM private_notes WHERE id='n1'`).Scan(&body); err != nil || body != "real server private payload" {
+		t.Fatalf("restored private row = %q %v", body, err)
+	}
+	rd.Close()
+	// Wrong passphrase cannot decrypt the downloaded ciphertext.
+	if err := DecryptBackupFile(dl, filepath.Join(tmp, "wrong.db"), "wrong-passphrase"); err == nil {
+		t.Fatal("wrong passphrase decrypted backup")
+	}
+	if err := client.DeleteBackup(ctx, projectID, rec.BackupID); err != nil {
+		t.Fatalf("DeleteBackup: %v", err)
+	}
+	if _, _, err := client.DownloadBackup(ctx, projectID, rec.BackupID, filepath.Join(tmp, "gone.aipmbk")); err == nil {
+		t.Fatal("deleted backup still downloadable")
 	}
 }

@@ -114,6 +114,7 @@ func (c *Client) InvokeModel(ctx context.Context, projectID, modelID string, bod
 		return nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+c.bearerToken())
+	c.setExpectedInstanceHeaders(req)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Aipmc-Project-Id", projectID)
 	if requestID != "" {

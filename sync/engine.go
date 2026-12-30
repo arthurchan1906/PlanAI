@@ -11,11 +11,12 @@ import (
 	"sort"
 	"strings"
 
+	pmdb "aipmc/db"
 	"aipmc/u"
 )
 
 // SchemaVersion is the aipmc DB schema version expected by M3 sync.
-const SchemaVersion = 14
+const SchemaVersion = 17
 
 type tableSpec struct {
 	name        string
@@ -23,7 +24,11 @@ type tableSpec struct {
 	capture     string // "key" | "full"
 	conflict    string // "lww" | "field3"
 	allowDelete bool
-	where       string // optional local row filter (commits: full SHA only)
+	// purge marks hard-delete tables: the server drops payloads from history,
+	// change-log rows and baselines (only a delete tombstone propagates).
+	// Structured entities keep soft-delete history for audit/recovery.
+	purge bool
+	where string // optional local row filter (commits: full SHA only)
 }
 
 // pendingOp is one coalesced batch op plus the outbox rows it represents.
@@ -55,10 +60,10 @@ const (
 )
 
 var syncedTables = []tableSpec{
-	{name: "discussion_log", pk: []string{"id"}, capture: "key", conflict: "lww"},
+	{name: "discussion_log", pk: []string{"id"}, capture: "key", conflict: "lww", allowDelete: true, purge: true},
 	{name: "links", pk: []string{"source_type", "source_id", "relation", "target_type", "target_id"}, capture: "full", conflict: "lww", allowDelete: true},
 	{name: "tasks", pk: []string{"id"}, capture: "full", conflict: "field3", allowDelete: true},
-	{name: "task_notes", pk: []string{"id"}, capture: "key", conflict: "append"},
+	{name: "task_notes", pk: []string{"id"}, capture: "key", conflict: "append", allowDelete: true, purge: true},
 	{name: "commits", pk: []string{"id"}, capture: "full", conflict: "field3", allowDelete: true, where: commitSyncWhere},
 	{name: "commit_tasks", pk: []string{"commit_id", "task_id"}, capture: "full", conflict: "field3", allowDelete: true, where: commitTaskSyncWhere},
 	{name: "decisions", pk: []string{"id"}, capture: "full", conflict: "field3", allowDelete: true},
@@ -69,6 +74,16 @@ var syncedTables = []tableSpec{
 	{name: "principles", pk: []string{"id"}, capture: "full", conflict: "field3", allowDelete: true},
 	{name: "ideas", pk: []string{"id"}, capture: "full", conflict: "field3", allowDelete: true},
 	{name: "verification_log", pk: []string{"id"}, capture: "full", conflict: "field3", allowDelete: true},
+	{name: "shared_session_summaries", pk: []string{"session_id"}, capture: "full", conflict: "field3", allowDelete: true, purge: true},
+	// v16: project memory batch (comments/daily notes/threads/canon/docs).
+	{name: "idea_comments", pk: []string{"id"}, capture: "full", conflict: "field3", allowDelete: true, purge: true},
+	{name: "daily_notes", pk: []string{"note_date"}, capture: "full", conflict: "field3", allowDelete: true, purge: true},
+	{name: "threads", pk: []string{"id"}, capture: "full", conflict: "field3", allowDelete: true},
+	{name: "thread_items", pk: []string{"thread_id", "entity_type", "entity_id"}, capture: "full", conflict: "field3", allowDelete: true},
+	{name: "canon", pk: []string{"id"}, capture: "full", conflict: "field3", allowDelete: true},
+	{name: "canon_items", pk: []string{"item_type", "position"}, capture: "full", conflict: "field3", allowDelete: true},
+	{name: "doc_records", pk: []string{"path"}, capture: "full", conflict: "field3", allowDelete: true},
+	{name: "graph_edges", pk: []string{"id"}, capture: "full", conflict: "field3", allowDelete: true},
 }
 
 func specFor(table string) (tableSpec, bool) {
@@ -437,12 +452,14 @@ func (e *Engine) PushOnce(ctx context.Context, limit int) (pushSummary, error) {
 	var pending []pendingOp
 	for _, r := range coalesced {
 		op := r.op
-		// A delete of a key this device has never synced (base 0 / no
-		// revision) has nothing to remove server-side; the server rejects it
-		// ("delete of unknown key"). Drop it locally so a local create+delete
-		// before the first push converges silently instead of turning into an
-		// err- poison conflict.
-		if op.Op == "delete" && op.BaseVersion == 0 {
+		// A lone delete of a key this device has never synced (base 0, no
+		// preceding create/update in the same coalesced group) has nothing to
+		// remove server-side; drop it locally so a local create+delete before
+		// the first push converges silently. When the group also contains an
+		// earlier insert/update, that op may have been accepted with its
+		// response lost — send the delete so the server can confirm/deny
+		// instead of silently leaving the remote row to reappear on pull.
+		if op.Op == "delete" && op.BaseVersion == 0 && len(r.opIDs) == 1 {
 			if _, derr := e.DB.Exec("DELETE FROM _aipmc_sync_outbox WHERE op_id IN ("+placeholders(len(r.opIDs))+")", anyStrings(r.opIDs)...); derr != nil {
 				return sum, derr
 			}
@@ -451,13 +468,14 @@ func (e *Engine) PushOnce(ctx context.Context, limit int) (pushSummary, error) {
 			}
 			continue
 		}
-		if r.spec.capture == "key" && op.Payload == nil {
+		if r.spec.capture == "key" && op.Op != "delete" && op.Payload == nil {
 			frozen, err := rowJSONByKey(e.DB, r.spec, op.Key)
 			if err != nil {
 				return sum, err
 			}
 			if frozen == nil {
-				// Row is gone locally (discussion_log delete is not synced).
+				// Row disappeared before an insert/update could be frozen
+				// (e.g. legacy binary without delete capture); drop the stale op.
 				if _, derr := e.DB.Exec("DELETE FROM _aipmc_sync_outbox WHERE op_id IN ("+placeholders(len(r.opIDs))+")", anyStrings(r.opIDs)...); derr != nil {
 					return sum, derr
 				}
@@ -497,7 +515,7 @@ func (e *Engine) PushOnce(ctx context.Context, limit int) (pushSummary, error) {
 			if seq, ep, ok := epochMismatchFromErr(err); ok {
 				return sum, rebindErr(e.ProjectID, NormalizeEpoch(e.BaselineEpoch), NormalizeEpoch(ep), seq)
 			}
-			return sum, err
+			return sum, wrapInstanceAPIError(e.Client, err)
 		}
 		if res.BaselineEpoch != 0 && NormalizeEpoch(res.BaselineEpoch) != NormalizeEpoch(e.BaselineEpoch) {
 			return sum, rebindErr(e.ProjectID, NormalizeEpoch(e.BaselineEpoch), NormalizeEpoch(res.BaselineEpoch), res.BaselineSeq)
@@ -532,7 +550,7 @@ func (e *Engine) PushOnce(ctx context.Context, limit int) (pushSummary, error) {
 				if seq, ep, ok := epochMismatchFromErr(err); ok {
 					return sum, rebindErr(e.ProjectID, NormalizeEpoch(e.BaselineEpoch), NormalizeEpoch(ep), seq)
 				}
-				return sum, err
+				return sum, wrapInstanceAPIError(e.Client, err)
 			}
 			if pr.BaselineEpoch != 0 && NormalizeEpoch(pr.BaselineEpoch) != NormalizeEpoch(e.BaselineEpoch) {
 				return sum, rebindErr(e.ProjectID, NormalizeEpoch(e.BaselineEpoch), NormalizeEpoch(pr.BaselineEpoch), pr.BaselineSeq)
@@ -561,6 +579,7 @@ func (e *Engine) applyPushResults(sum pushSummary, pending []pendingOp, results 
 		return sum, err
 	}
 	defer tx.Rollback()
+	var processedDeletes [][2]string
 	for i, r := range results {
 		p := pending[i]
 		switch r.Status {
@@ -606,6 +625,7 @@ func (e *Engine) applyPushResults(sum pushSummary, pending []pendingOp, results 
 				return sum, cerr
 			}
 			var newest Op
+			var priorPayload *string
 			haveNewest := false
 			for crows.Next() {
 				var op Op
@@ -620,6 +640,10 @@ func (e *Engine) applyPushResults(sum pushSummary, pending []pendingOp, results 
 				if payload.Valid {
 					v := payload.String
 					op.Payload = &v
+					if op.Op != "delete" {
+						vv := v
+						priorPayload = &vv
+					}
 				}
 				newest = op
 				haveNewest = true
@@ -639,6 +663,39 @@ func (e *Engine) applyPushResults(sum pushSummary, pending []pendingOp, results 
 				}
 				p.op = newest
 				p.opIDs = []string{newest.OpID}
+			}
+			// A delete whose base is 0 can conflict on a row the server does
+			// have because this device's earlier insert was accepted but its
+			// response was lost. Resolve against the server state instead of
+			// silently dropping the delete (which would let the row reappear
+			// on the next pull).
+			if p.op.Op == "delete" && r.Version > 0 {
+				if r.CurrentPayload == nil {
+					// Server already holds a delete tombstone; converge locally.
+					if _, err := tx.Exec("DELETE FROM _aipmc_sync_outbox WHERE table_name=? AND record_key=?", p.op.Table, p.op.Key); err != nil {
+						return sum, err
+					}
+					if _, err := tx.Exec(`INSERT INTO _aipmc_sync_revisions (table_name, record_key, version, deleted, base_json) VALUES (?, ?, ?, 1, NULL)
+ ON CONFLICT(table_name, record_key) DO UPDATE SET version=excluded.version, deleted=1, base_json=NULL`, p.op.Table, p.op.Key, r.Version); err != nil {
+						return sum, err
+					}
+					sum.Merged++
+					break
+				}
+				if priorPayload != nil && jsonPayloadsEqual(*priorPayload, *r.CurrentPayload) {
+					// The server row is exactly the insert this device sent
+					// (response lost); rebase the delete onto that version so
+					// the next push removes it.
+					if _, err := tx.Exec("UPDATE _aipmc_sync_outbox SET base_version=? WHERE table_name=? AND record_key=?", r.Version, p.op.Table, p.op.Key); err != nil {
+						return sum, err
+					}
+					if _, err := tx.Exec(`INSERT INTO _aipmc_sync_revisions (table_name, record_key, version, deleted, base_json) VALUES (?, ?, ?, 0, ?)
+ ON CONFLICT(table_name, record_key) DO UPDATE SET version=excluded.version, deleted=0, base_json=excluded.base_json`, p.op.Table, p.op.Key, r.Version, *r.CurrentPayload); err != nil {
+						return sum, err
+					}
+					sum.Merged++
+					break
+				}
 			}
 			if r.Version == 0 {
 				// The server has no revision for this key (cur == 0): the local
@@ -772,11 +829,27 @@ func (e *Engine) applyPushResults(sum pushSummary, pending []pendingOp, results 
 				return sum, err
 			}
 		}
+		// Local row is already gone whenever the final op is a delete, even if
+		// the server returned a conflict/error; refresh derived indexes now.
+		if p.op.Op == "delete" {
+			processedDeletes = append(processedDeletes, [2]string{p.op.Table, p.op.Key})
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return sum, err
 	}
+	for _, d := range processedDeletes {
+		cleanupDerivedAfterDelete(e.DB, d[0], d[1])
+	}
 	return sum, nil
+}
+
+// cleanupDerivedAfterDelete best-effort refreshes FTS/vector derived indexes
+// after a shared row is deleted; corruption must never block sync.
+func cleanupDerivedAfterDelete(d *sql.DB, table, key string) {
+	if err := pmdb.CleanupDerivedAfterDelete(d, table, key); err != nil {
+		u.LogShared("SYNC", "derived cleanup %s %s: %v", table, key, err)
+	}
 }
 
 // healMissingCommitParent reacts to a commit_tasks push rejected because the
@@ -943,6 +1016,45 @@ type pullSummary struct {
 	TouchedTasks []string // task IDs affected by applied remote changes
 }
 
+// fetchChanges validates the epoch and reassembles chunked payloads for
+// both the normal pull path and read-only audits.
+func (e *Engine) fetchChanges(ctx context.Context, cursor int64, limit int) (PullResult, error) {
+	res, err := e.Client.Pull(ctx, e.ProjectID, cursor, limit, e.BaselineEpoch)
+	if err != nil {
+		if seq, ep, ok := epochMismatchFromErr(err); ok {
+			return PullResult{}, rebindErr(e.ProjectID, NormalizeEpoch(e.BaselineEpoch), NormalizeEpoch(ep), seq)
+		}
+		return PullResult{}, wrapInstanceAPIError(e.Client, err)
+	}
+	if res.BaselineEpoch != 0 && NormalizeEpoch(res.BaselineEpoch) != NormalizeEpoch(e.BaselineEpoch) {
+		return PullResult{}, rebindErr(e.ProjectID, NormalizeEpoch(e.BaselineEpoch), NormalizeEpoch(res.BaselineEpoch), res.BaselineSeq)
+	}
+	// Reassemble large payloads delivered as chunked placeholders.
+	for i := range res.Changes {
+		ch := &res.Changes[i]
+		if ch.ChunkTotal <= 0 {
+			continue
+		}
+		var buf bytes.Buffer
+		for idx := 0; idx < ch.ChunkTotal; idx++ {
+			part, total, err := e.Client.PullChunk(ctx, e.ProjectID, ch.Seq, idx, e.BaselineEpoch)
+			if err != nil {
+				if seq, ep, ok := epochMismatchFromErr(err); ok {
+					return PullResult{}, rebindErr(e.ProjectID, NormalizeEpoch(e.BaselineEpoch), NormalizeEpoch(ep), seq)
+				}
+				return PullResult{}, wrapInstanceAPIError(e.Client, err)
+			}
+			if total != ch.ChunkTotal {
+				return PullResult{}, fmt.Errorf("pull chunk total changed for seq %d: %d != %d", ch.Seq, total, ch.ChunkTotal)
+			}
+			buf.Write(part)
+		}
+		payload := buf.String()
+		ch.Payload = &payload
+	}
+	return res, nil
+}
+
 // PullOnce fetches changes since the local cursor and applies them in one
 // transaction with remote=1 (capture suppressed). Dirty keys go to shadow.
 func (e *Engine) PullOnce(ctx context.Context, limit int) (pullSummary, error) {
@@ -962,38 +1074,9 @@ func (e *Engine) PullOnce(ctx context.Context, limit int) (pullSummary, error) {
 	if err := e.DB.QueryRow("SELECT cursor FROM _aipmc_sync_state WHERE id=1").Scan(&cursor); err != nil {
 		return sum, err
 	}
-	res, err := e.Client.Pull(ctx, e.ProjectID, cursor, limit, e.BaselineEpoch)
+	res, err := e.fetchChanges(ctx, cursor, limit)
 	if err != nil {
-		if seq, ep, ok := epochMismatchFromErr(err); ok {
-			return sum, rebindErr(e.ProjectID, NormalizeEpoch(e.BaselineEpoch), NormalizeEpoch(ep), seq)
-		}
 		return sum, err
-	}
-	if res.BaselineEpoch != 0 && NormalizeEpoch(res.BaselineEpoch) != NormalizeEpoch(e.BaselineEpoch) {
-		return sum, rebindErr(e.ProjectID, NormalizeEpoch(e.BaselineEpoch), NormalizeEpoch(res.BaselineEpoch), res.BaselineSeq)
-	}
-	// Reassemble large payloads delivered as chunked placeholders.
-	for i := range res.Changes {
-		ch := &res.Changes[i]
-		if ch.ChunkTotal <= 0 {
-			continue
-		}
-		var buf bytes.Buffer
-		for idx := 0; idx < ch.ChunkTotal; idx++ {
-			part, total, err := e.Client.PullChunk(ctx, e.ProjectID, ch.Seq, idx, e.BaselineEpoch)
-			if err != nil {
-				if seq, ep, ok := epochMismatchFromErr(err); ok {
-					return sum, rebindErr(e.ProjectID, NormalizeEpoch(e.BaselineEpoch), NormalizeEpoch(ep), seq)
-				}
-				return sum, err
-			}
-			if total != ch.ChunkTotal {
-				return sum, fmt.Errorf("pull chunk total changed for seq %d: %d != %d", ch.Seq, total, ch.ChunkTotal)
-			}
-			buf.Write(part)
-		}
-		payload := buf.String()
-		ch.Payload = &payload
 	}
 	sum.Fetched = len(res.Changes)
 	sum.HasMore = res.HasMore
@@ -1010,6 +1093,7 @@ func (e *Engine) PullOnce(ctx context.Context, limit int) (pullSummary, error) {
 		return sum, err
 	}
 	lastSeq := cursor
+	var appliedDeletes [][2]string
 	for _, ch := range res.Changes {
 		spec, ok := specFor(ch.Table)
 		if !ok {
@@ -1039,6 +1123,9 @@ func (e *Engine) PullOnce(ctx context.Context, limit int) (pullSummary, error) {
 			if err := applyChange(tx, spec, ch); err != nil {
 				return sum, fmt.Errorf("pull apply %s %s: %w", ch.Table, ch.Key, err)
 			}
+			if ch.Op == "delete" {
+				appliedDeletes = append(appliedDeletes, [2]string{ch.Table, ch.Key})
+			}
 			deleted := boolInt(ch.Op == "delete")
 			var base *string
 			if ch.Op != "delete" && spec.capture == "full" {
@@ -1061,6 +1148,9 @@ func (e *Engine) PullOnce(ctx context.Context, limit int) (pullSummary, error) {
 	}
 	if err := tx.Commit(); err != nil {
 		return sum, err
+	}
+	for _, d := range appliedDeletes {
+		cleanupDerivedAfterDelete(e.DB, d[0], d[1])
 	}
 	return sum, nil
 }

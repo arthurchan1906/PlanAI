@@ -18,7 +18,9 @@ import (
 func TestSyncWorkerControllerStartStopRestart(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("PMAI_HOME", home)
-	t.Setenv("AIPMC_SYNC_TOKEN", "tok-worker")
+	prevStore := pmdb.GetCredentialStore()
+	t.Cleanup(func() { pmdb.SetCredentialStore(prevStore) })
+	pmdb.SetCredentialStore(&pmdb.CredentialStore{Keys: map[string]string{syncpkg.SyncTokenKey: "tok-worker"}})
 	if _, err := pmdb.Bootstrap(); err != nil {
 		t.Fatal(err)
 	}

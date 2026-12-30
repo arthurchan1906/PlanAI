@@ -38,6 +38,13 @@ type EntityRef struct {
 
 // LogDiscussion records a discussion entry in the discussion_log table.
 func LogDiscussion(sessionID, role, source, content, metadataJSON string) (map[string]any, error) {
+	return logDiscussionWithProject("", sessionID, role, source, content, metadataJSON)
+}
+
+// logDiscussionWithProject is the shared writer for the cwd DB (projectRoot
+// empty) and an explicit project DB. Both paths serialize through the same
+// lock and fall back to the spool on busy/maintenance windows.
+func logDiscussionWithProject(projectRoot, sessionID, role, source, content, metadataJSON string) (map[string]any, error) {
 	// T2：metadata 写入前合法性检查——非法 JSON 落 LogShared（8/10）
 	// 空串（对话消息本应无 metadata）不计；非空但非 JSON 才告警。
 	if metadataJSON != "" && !json.Valid([]byte(metadataJSON)) {
@@ -46,7 +53,7 @@ func LogDiscussion(sessionID, role, source, content, metadataJSON string) (map[s
 	// 事件时点：在重试/spool 之前捕获（重试期可能长达数秒，落盘时点会挪出原窗口）。
 	eventAt := u.NowISO()
 	// 先补写历史 spool（P0 捕获缺口兜底，bug-20260826-154305-941881）：
-	// 上次 DB 锁竞争期落盘的条目在新写入前重放，保证不静默丢失。
+	// 上次 DB 锁竞争/维护期落盘的条目在新写入前重放，保证不静默丢失。
 	if err := flushDiscussionSpool(); err != nil {
 		u.LogShared("HOOK", "spool_flush_err src=%s err=%v", source, err)
 	}
@@ -61,20 +68,22 @@ func LogDiscussion(sessionID, role, source, content, metadataJSON string) (map[s
 		var result map[string]any
 		var err error
 		withDiscussionLogLock(func() {
-			result, err = logDiscussionOnce(sessionID, role, source, content, metadataJSON, eventAt)
+			result, err = logDiscussionOnceFor(projectRoot, sessionID, role, source, content, metadataJSON, eventAt)
 		})
 		if err == nil {
 			return result, nil
 		}
-		if !pmdb.IsBusy(err) {
+		// Maintenance (sync bind replacement) is a transient lock-like window:
+		// spool the event instead of dropping it, then replay when it ends.
+		if !pmdb.IsBusy(err) && !pmdb.IsMaintenance(err) {
 			return nil, err
 		}
 		lastErr = err
 	}
-	// 重试耗尽仍 BUSY：落盘 spool，宁可延迟补写也不静默丢事件。
+	// 重试耗尽仍 BUSY/维护：落盘 spool，宁可延迟补写也不静默丢事件。
 	// 返回成功（spooled）且带 id（spool 条目 id，调用方 r["id"] 不 panic），
 	// hook 侧不再报 write_err、不会被超时杀死丢数据。
-	if spoolID, serr := spoolDiscussionFallback(sessionID, role, source, content, metadataJSON, eventAt, lastErr); serr != nil {
+	if spoolID, serr := spoolDiscussionFallbackFor(projectRoot, sessionID, role, source, content, metadataJSON, eventAt, lastErr); serr != nil {
 		if errors.Is(serr, errSpoolFull) {
 			// 超限丢弃：如实暴露 dropped，避免「测量者谎报」（hook 以为已兜底实为丢失）。
 			// 事件未捕获无 id 可给——消费方须安全提取（main.go/mcp.go）。
@@ -96,10 +105,28 @@ func openDiscussionDB() (*sql.DB, error) {
 	if _, err := os.Stat(dbPath); os.IsNotExist(err) {
 		return nil, fmt.Errorf("PMAI database not found: %s — run aipmc init first", dbPath)
 	}
+	return openDiscussionDBAt(dbPath)
+}
+
+// openDiscussionDBFor opens the discussion database for an explicit project
+// root (env-aware: handles both <root>/.pmai/data/pmai.db and PMAI_HOME-style
+// <root>/data/pmai.db). An empty root resolves the cwd project.
+func openDiscussionDBFor(projectRoot string) (*sql.DB, error) {
+	if projectRoot == "" {
+		return openDiscussionDB()
+	}
+	dbPath := pmdb.ProjectDBPath(projectRoot)
+	if _, err := os.Stat(dbPath); err != nil {
+		return nil, fmt.Errorf("project database not found: %s", dbPath)
+	}
+	return openDiscussionDBAt(dbPath)
+}
+
+func openDiscussionDBAt(dbPath string) (*sql.DB, error) {
 	if err := pmdb.CheckNotInMaintenance(dbPath); err != nil {
 		return nil, err
 	}
-	d, err := sql.Open("sqlite", dbPath+"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(2000)&_pragma=synchronous(NORMAL)")
+	d, err := pmdb.OpenProjectSQL(dbPath, "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(2000)&_pragma=synchronous(NORMAL)")
 	if err != nil {
 		return nil, err
 	}
@@ -147,6 +174,9 @@ type spoolEntry struct {
 	Content   string `json:"content"`
 	Metadata  string `json:"metadata"`
 	CreatedAt string `json:"created_at"`
+	// ProjectRoot routes replay to the explicit project DB (empty = cwd DB,
+	// same as legacy spool entries written before project attribution).
+	ProjectRoot string `json:"project_root,omitempty"`
 }
 
 // maxSpoolEntries spool 总量上限（Claude C3）：flush 持续失败时防 JSONL 无界膨胀。
@@ -185,19 +215,24 @@ func countSpoolEntries(path string) (int, error) {
 // spoolDiscussionFallback 把写失败的事件追加到 spool 文件（防静默丢失），
 // 返回生成的 spool 条目 id（调用方 LogDiscussion 透传给消费方，避免 r["id"] panic）。
 func spoolDiscussionFallback(sessionID, role, source, content, metadataJSON, now string, cause error) (string, error) {
+	return spoolDiscussionFallbackFor("", sessionID, role, source, content, metadataJSON, now, cause)
+}
+
+func spoolDiscussionFallbackFor(projectRoot, sessionID, role, source, content, metadataJSON, now string, cause error) (string, error) {
 	path := discussionSpoolPath()
 	if n, err := countSpoolEntries(path); err == nil && n >= maxSpoolEntries {
 		u.LogShared("HOOK", "discussion spool full (%d >= %d): dropping event session=%s err=%v", n, maxSpoolEntries, sessionID, cause)
 		return "", errSpoolFull
 	}
 	e := spoolEntry{
-		ID:        u.Slug("disc"),
-		SessionID: sessionID,
-		Role:      role,
-		Source:    source,
-		Content:   content,
-		Metadata:  metadataJSON,
-		CreatedAt: now,
+		ID:          u.Slug("disc"),
+		SessionID:   sessionID,
+		Role:        role,
+		Source:      source,
+		Content:     content,
+		Metadata:    metadataJSON,
+		CreatedAt:   now,
+		ProjectRoot: projectRoot,
 	}
 	line, err := json.Marshal(e)
 	if err != nil {
@@ -254,23 +289,45 @@ func flushDiscussionSpool() error {
 	// 分钟级（bug-20260826-164859-0643c5）。BUSY 即停，剩余条目下次再试。
 	var pending []spoolEntry
 	withDiscussionLogLock(func() {
-		db, derr := openDiscussionDB()
-		if derr != nil {
-			pending = append(pending, entries...)
-			return
+		dbs := map[string]*sql.DB{}
+		openErr := map[string]error{}
+		defer func() {
+			for _, d := range dbs {
+				d.Close()
+			}
+		}()
+		getDB := func(root string) (*sql.DB, error) {
+			if d, ok := dbs[root]; ok {
+				return d, nil
+			}
+			if err, ok := openErr[root]; ok {
+				return nil, err
+			}
+			d, err := openDiscussionDBFor(root)
+			if err != nil {
+				openErr[root] = err
+				return nil, err
+			}
+			dbs[root] = d
+			return d, nil
 		}
-		defer db.Close()
 		for i, e := range entries {
 			if i >= 200 {
 				pending = append(pending, entries[i:]...)
 				break
 			}
+			db, derr := getDB(e.ProjectRoot)
+			if derr != nil {
+				// 打开失败（例如维护窗口/项目库不可用）：保留该条，下次再试；同项目后续条目同样保留。
+				pending = append(pending, e)
+				continue
+			}
 			_, ierr := execBusy(db, "INSERT INTO discussion_log (id, session_id, role, source, content, metadata, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
 				e.ID, e.SessionID, e.Role, e.Source, e.Content, e.Metadata, e.CreatedAt)
 			if ierr == nil {
 				_ = pmdb.SyncFTS5Entity(db, "discussion", e.ID, "["+e.Role+"]["+e.Source+"] "+previewSpool(e.Content), e.Content)
-			} else if pmdb.IsBusy(ierr) {
-				// 锁竞争持续：保留剩余全部，下次再试
+			} else if pmdb.IsBusy(ierr) || pmdb.IsMaintenance(ierr) {
+				// 锁竞争/维护持续：保留剩余全部，下次再试
 				pending = append(pending, entries[i:]...)
 				break
 			} else if isUniqueConstraint(ierr) {
@@ -347,7 +404,11 @@ func withDiscussionLogLock(fn func()) {
 }
 
 func logDiscussionOnce(sessionID, role, source, content, metadataJSON, now string) (map[string]any, error) {
-	db, err := openDiscussionDB()
+	return logDiscussionOnceFor("", sessionID, role, source, content, metadataJSON, now)
+}
+
+func logDiscussionOnceFor(projectRoot, sessionID, role, source, content, metadataJSON, now string) (map[string]any, error) {
+	db, err := openDiscussionDBFor(projectRoot)
 	if err != nil {
 		return nil, err
 	}
@@ -392,30 +453,14 @@ func logDiscussionOnceOnDB(db *sql.DB, sessionID, role, source, content, metadat
 // LogDiscussionForProject records a discussion entry in an explicit project's
 // database instead of the process cwd database. Proxy stream emitters use
 // this so session attribution follows the request's project, not the proxy
-// process working directory.
+// process working directory. It shares the same lock/retry/spool path as
+// LogDiscussion (busy and maintenance windows spool the entry with its project
+// root so replay lands in the right database).
 func LogDiscussionForProject(projectPath, sessionID, role, source, content, metadataJSON string) (map[string]any, error) {
 	if projectPath == "" {
 		return LogDiscussion(sessionID, role, source, content, metadataJSON)
 	}
-	dbPath := filepath.Join(projectPath, ".pmai", "data", "pmai.db")
-	if _, err := os.Stat(dbPath); err != nil {
-		return nil, fmt.Errorf("project database not found: %s", dbPath)
-	}
-	if err := pmdb.CheckNotInMaintenance(dbPath); err != nil {
-		return nil, err
-	}
-	db, err := sql.Open("sqlite", dbPath+"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(2000)&_pragma=synchronous(NORMAL)")
-	if err != nil {
-		return nil, err
-	}
-	defer db.Close()
-	if err := db.Ping(); err != nil {
-		return nil, err
-	}
-	if err := pmdb.EnsureSchemaIfNeeded(db); err != nil {
-		return nil, err
-	}
-	return logDiscussionOnceOnDB(db, sessionID, role, source, content, metadataJSON, u.NowISO())
+	return logDiscussionWithProject(projectPath, sessionID, role, source, content, metadataJSON)
 }
 
 // touchAgentStatus upserts the session's current status. Auto updates (from
@@ -1494,14 +1539,14 @@ func openOrCurrentDB(projectPath string) (*sql.DB, error) {
 	if projectPath == "" {
 		return pmdb.Open()
 	}
-	dbPath := filepath.Join(projectPath, ".pmai", "data", "pmai.db")
+	dbPath := pmdb.ProjectDBPath(projectPath)
 	if _, err := os.Stat(dbPath); os.IsNotExist(err) {
 		return nil, fmt.Errorf("project not found at %s", projectPath)
 	}
 	if err := pmdb.CheckNotInMaintenance(dbPath); err != nil {
 		return nil, err
 	}
-	return sql.Open("sqlite", dbPath+"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)")
+	return pmdb.OpenProjectSQL(dbPath, "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)")
 }
 
 // RecentUserMessages returns the most recent N user messages from discussion_log.

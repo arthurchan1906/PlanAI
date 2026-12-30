@@ -43,6 +43,9 @@ type fakeServer struct {
 	ops                   map[string]int64
 	snapshots             map[string][]byte
 	schemaVersion         int
+	// Optional server identity reported by /sync/status (empty = legacy).
+	serverID    string
+	instanceGen int64
 }
 
 func (f *fakeServer) effectiveEpoch() int64 {
@@ -136,6 +139,8 @@ func (f *fakeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			BaselineSeq: f.baseline, HeadSeq: f.head, BaselineEpoch: f.effectiveEpoch(),
 			SchemaVersion: sv, HasBaseline: f.baseline > 0,
 			BaselineSnapshotID: f.baselineSnap,
+			ServerID:           f.serverID,
+			InstanceGeneration: f.instanceGen,
 		})
 	case "bootstrap":
 		var req struct {
@@ -230,8 +235,8 @@ func (f *fakeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 						}
 					}
 				}
-				if f.rejectUnknownDelete && op.Op == "delete" {
-					res.Results[i] = OpResult{OpID: op.OpID, Status: "error", Error: "delete of unknown key"}
+				if (f.rejectUnknownDelete || f.revs[key] == 0) && op.Op == "delete" {
+					res.Results[i] = OpResult{OpID: op.OpID, Status: "error", Error: "delete of unknown key", Reason: "delete_unknown_key"}
 					groupFailed = true
 					break
 				}
@@ -566,7 +571,7 @@ func TestInitLocalRefusesNonEmptyOutbox(t *testing.T) {
 	_ = fmt.Sprint
 }
 
-func TestPushSkipsDeletedKeyCaptureRow(t *testing.T) {
+func TestPushCoalescesDeletedKeyCaptureRow(t *testing.T) {
 	ctx := context.Background()
 	f := newFakeServer()
 	d := newTestDB(t)
@@ -576,11 +581,13 @@ func TestPushSkipsDeletedKeyCaptureRow(t *testing.T) {
 	execT(t, d, `INSERT INTO discussion_log (id, session_id, role, source, content, created_at) VALUES ('d1','s1','user','claude-code','a','2026-12-28T00:00:00Z')`)
 	execT(t, d, `INSERT INTO discussion_log (id, session_id, role, source, content, created_at) VALUES ('d2','s1','user','claude-code','b','2026-12-28T00:00:01Z')`)
 	execT(t, d, `INSERT INTO discussion_log (id, session_id, role, source, content, created_at) VALUES ('d3','s1','user','claude-code','c','2026-12-28T00:00:02Z')`)
-	// discussion_log DELETE is not captured; the pending insert for d3 has no row.
+	// A locally created key deleted before the first push coalesces to a lone
+	// delete for a key the server has never seen; the server rejects that as
+	// delete_unknown_key and the engine converges by dropping it.
 	execT(t, d, `DELETE FROM discussion_log WHERE id='d3'`)
 	eng := newTestEngine(d, f)
 	sum, err := eng.PushOnce(ctx, 0)
-	if err != nil || sum.Sent != 2 || sum.Accepted != 2 {
+	if err != nil || sum.Sent != 3 || sum.Accepted != 2 || sum.Merged != 1 {
 		t.Fatalf("push: %+v %v", sum, err)
 	}
 	var n int
@@ -738,8 +745,8 @@ func TestEnableSyncIdempotent(t *testing.T) {
 func bootstrapMaster(t *testing.T, f *fakeServer, home, name string) (string, *http.Client) {
 	t.Helper()
 	// Tokens are never persisted to sync.json anymore: tests that later call
-	// Status() need the token via env (same as production without credentials).
-	t.Setenv("AIPMC_SYNC_TOKEN", "tok")
+	// Status() need a token in the credential store (same as production).
+	setTestSyncToken(t, "tok")
 	root := filepath.Join(home, name)
 	t.Setenv("PMAI_HOME", filepath.Join(root, ".pmai"))
 	if _, err := pmdb.Bootstrap(); err != nil {

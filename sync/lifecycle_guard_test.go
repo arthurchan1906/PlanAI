@@ -3,6 +3,7 @@ package sync
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -42,7 +43,7 @@ func TestEnableAndBindRejectServerSchemaMismatch(t *testing.T) {
 		ServerURL: "http://aipmc.test", Token: "tok",
 		ProjectID: "prj_test", DeviceID: "dev_a", HTTP: hc,
 	})
-	if err == nil || !strings.Contains(err.Error(), "server schema v13") {
+	if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("server schema v%d", SchemaVersion-1)) {
 		t.Fatalf("EnableSync schema mismatch err = %v", err)
 	}
 	if len(f.snapshots) != 0 {
@@ -237,15 +238,14 @@ func TestBindCountsAllBusinessTables(t *testing.T) {
 	}
 }
 
-// TestEnableSyncDoesNotPersistEnvToken covers Claude 16:36 #5: a token coming
-// from AIPMC_SYNC_TOKEN must not be written to .pmai/sync.json.
-func TestEnableSyncDoesNotPersistEnvToken(t *testing.T) {
+// TestEnableSyncDoesNotPersistToken covers Claude 16:36 #5: a token passed to
+// EnableSync must not be written to .pmai/sync.json.
+func TestEnableSyncDoesNotPersistToken(t *testing.T) {
 	ctx := context.Background()
 	f := newFreshFakeServer()
 	root := t.TempDir()
 	t.Setenv("HOME", root)
 	t.Setenv("PMAI_HOME", filepath.Join(root, ".pmai"))
-	t.Setenv("AIPMC_SYNC_TOKEN", "env-secret")
 	if _, err := pmdb.Bootstrap(); err != nil {
 		t.Fatal(err)
 	}
@@ -262,7 +262,7 @@ func TestEnableSyncDoesNotPersistEnvToken(t *testing.T) {
 	hc := &http.Client{Transport: handlerTransport{h: f}}
 	if _, err := EnableSync(ctx, EnableOptions{
 		DB: db, DBPath: dbPath, ProjectRoot: root,
-		ServerURL: "http://aipmc.test", Token: "env-secret",
+		ServerURL: "http://aipmc.test", Token: "explicit-secret",
 		ProjectID: "prj_test", DeviceID: "dev_a", HTTP: hc,
 	}); err != nil {
 		t.Fatalf("EnableSync: %v", err)
@@ -272,17 +272,17 @@ func TestEnableSyncDoesNotPersistEnvToken(t *testing.T) {
 		t.Fatal(err)
 	}
 	if cfg.Token != "" {
-		t.Fatalf("env token persisted to sync.json: %q", cfg.Token)
+		t.Fatalf("token persisted to sync.json: %q", cfg.Token)
 	}
 }
 
-// TestResolveTokenCredentialStore verifies the token precedence
-// (AIPMC_SYNC_TOKEN env → credential store "aipmc-sync") and that a legacy
-// plaintext token in Config is ignored (never used / never persisted).
+// TestResolveTokenCredentialStore verifies that only the encrypted credential
+// store ("aipmc-sync") supplies the token, environment overrides are ignored,
+// and a legacy plaintext token in Config is never used.
 func TestResolveTokenCredentialStore(t *testing.T) {
-	t.Setenv("AIPMC_SYNC_TOKEN", "")
+	prev := pmdb.GetCredentialStore()
+	t.Cleanup(func() { pmdb.SetCredentialStore(prev) })
 	pmdb.SetCredentialStore(&pmdb.CredentialStore{Keys: map[string]string{"aipmc-sync": "cred-tok"}})
-	t.Cleanup(func() { pmdb.SetCredentialStore(&pmdb.CredentialStore{Keys: map[string]string{}}) })
 
 	if got := ResolveToken(Config{}); got != "cred-tok" {
 		t.Fatalf("ResolveToken(empty) = %q, want cred-tok", got)
@@ -291,8 +291,13 @@ func TestResolveTokenCredentialStore(t *testing.T) {
 	if got := ResolveToken(Config{Token: "cfg-tok"}); got != "cred-tok" {
 		t.Fatalf("ResolveToken(legacy cfg token) = %q, want cred-tok (plaintext ignored)", got)
 	}
+	// Environment token overrides are intentionally not supported.
 	t.Setenv("AIPMC_SYNC_TOKEN", "env-tok")
-	if got := ResolveToken(Config{Token: "cfg-tok"}); got != "env-tok" {
-		t.Fatalf("ResolveToken(env) = %q, want env-tok", got)
+	if got := ResolveToken(Config{Token: "cfg-tok"}); got != "cred-tok" {
+		t.Fatalf("ResolveToken with env set = %q, want cred-tok (env ignored)", got)
+	}
+	ts := InspectTokenSource(Config{})
+	if ts.Credential != true || ts.Effective != "credential" {
+		t.Fatalf("InspectTokenSource = %+v", ts)
 	}
 }

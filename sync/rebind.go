@@ -26,16 +26,20 @@ type RebindSummary struct {
 	LocalWins       int      `json:"local_wins"`
 	Conflicts       int      `json:"conflicts"`
 	Dropped         int      `json:"dropped"`
+	// LocalEditsPreserved counts edits found in shared tables that were made
+	// while sync capture was off (so no outbox row existed). They are replayed
+	// through the same rebind merge as captured edits instead of being
+	// silently replaced by the remote baseline.
+	LocalEditsPreserved int      `json:"local_edits_preserved,omitempty"`
+	LocalEditTables     []string `json:"local_edit_tables,omitempty"`
 }
 
 // rebindNonSyncedTables are the device-local (never synced) business tables
 // carried over wholesale from the old database on rebind. They are device
 // local authority: no cross-device merge happens.
 var rebindNonSyncedTables = []string{
-	"canon", "canon_items",
-	"idea_comments", "doc_records", "daily_notes", "events", "threads",
-	"thread_items", "inject_log", "agent_profiles", "agent_status",
-	"audit_log", "graph_edges", "session_summaries",
+	"events", "inject_log", "agent_profiles", "agent_status",
+	"audit_log", "session_summaries",
 }
 
 // isRebindScenario reports whether a Bind with an existing local database is a
@@ -50,6 +54,11 @@ func isRebindScenario(cfg Config, st RemoteStatus, projectID, serverURL string, 
 	}
 	if !sameServerURL(cfg.ServerURL, serverURL) {
 		return false
+	}
+	// A changed server identity (rotate-instance / restored backup) is a
+	// rebind condition even when the baseline epoch happens to be unchanged.
+	if identityMismatch(cfg.ServerID, cfg.InstanceGeneration, st.ServerID, st.InstanceGeneration) {
+		return true
 	}
 	if cfg.BaselineEpoch <= 0 {
 		// A master whose `sync enable` crashed after bootstrap but before the
@@ -198,6 +207,9 @@ func applyRebindPreservation(db *sql.DB, oldDBPath string, baselineSeq int64) (s
 	}
 	if err := pmdb.RebuildFTS5Index(db); err != nil {
 		return sum, fmt.Errorf("rebuild fts: %w", err)
+	}
+	if err := pmdb.PruneOrphanedVectors(db); err != nil {
+		u.LogShared("REBIND", "prune orphaned vectors: %v", err)
 	}
 	return sum, nil
 }
@@ -393,6 +405,29 @@ func replayRebindOutbox(tx *sql.Tx, baselineSeq int64, sum *RebindSummary) error
 		return err
 	}
 	arows.Close()
+
+	// Edits made to shared tables while capture was disabled have no outbox
+	// rows. Detect them against the old device's last synced base_json and
+	// replay them with the same merge/conflict semantics instead of letting
+	// the freshly installed baseline silently overwrite them.
+	existing := make(map[string]bool, len(latest))
+	for k := range latest {
+		existing[k] = true
+	}
+	synthetic, editTables, err := collectUncapturedSharedEdits(tx, existing)
+	if err != nil {
+		return err
+	}
+	for _, r := range synthetic {
+		k := r.table + "\x00" + r.key
+		order = append(order, k)
+		latest[k] = r
+		txnByKey[k] = ""
+	}
+	if len(synthetic) > 0 {
+		sum.LocalEditsPreserved += len(synthetic)
+		sum.LocalEditTables = editTables
+	}
 
 	var actions []rebindAction
 	for _, k := range order {
@@ -594,4 +629,204 @@ func replayRebindOutbox(tx *sql.Tx, baselineSeq int64, sum *RebindSummary) error
 	}
 	sum.ReplayedOps = len(actions)
 	return nil
+}
+
+// qualifyWhereSchema qualifies the commit_tasks subquery table reference so
+// spec.where evaluates against the intended schema (old vs main).
+func qualifyWhereSchema(where, schema string) string {
+	if where == "" {
+		return ""
+	}
+	return strings.ReplaceAll(where, "FROM commits c", "FROM "+schema+".commits c")
+}
+
+// collectUncapturedSharedEdits finds rows in the old live database's shared
+// tables that differ from the new remote baseline because the user edited
+// them while capture was disabled (enabled=0 means triggers write no outbox
+// row and leave _aipmc_sync_revisions.base_json at the last synced snapshot).
+//
+// Detection:
+//   - full capture: old row == old base_json → local did not edit it; any
+//     difference from the new baseline is remote progress (including remote
+//     delete) and is kept as remote truth. Old row != base_json (or no
+//     revision / a deleted revision) → local insert/update, synthesized.
+//   - key capture (discussion_log, task_notes): old-only inserts are
+//     synthesized; updates cannot be distinguished from remote changes
+//     without a base snapshot and are left to the remote baseline.
+func collectUncapturedSharedEdits(tx *sql.Tx, existing map[string]bool) ([]rebindOutboxRow, []string, error) {
+	var out []rebindOutboxRow
+	tables := map[string]bool{}
+	for _, spec := range syncedTables {
+		okOld, err := sqliteTableExistsTx(tx, "old", spec.name)
+		if err != nil {
+			return nil, nil, err
+		}
+		okMain, err := sqliteTableExistsTx(tx, "main", spec.name)
+		if err != nil {
+			return nil, nil, err
+		}
+		if !okOld || !okMain {
+			continue
+		}
+		oldCols, err := sqliteTableColsTx(tx, "old", spec.name)
+		if err != nil {
+			return nil, nil, err
+		}
+		mainCols, err := sqliteTableColsTx(tx, "main", spec.name)
+		if err != nil {
+			return nil, nil, err
+		}
+		if !sameColumnSet(oldCols, mainCols) {
+			return nil, nil, fmt.Errorf("column mismatch for %s between old and new db", spec.name)
+		}
+
+		revBase := map[string]*string{}
+		revVer := map[string]int64{}
+		revDeleted := map[string]bool{}
+		if spec.capture == "full" {
+			rrows, err := tx.Query(`SELECT record_key, version, deleted, base_json FROM old._aipmc_sync_revisions WHERE table_name=?`, spec.name)
+			if err != nil {
+				return nil, nil, err
+			}
+			for rrows.Next() {
+				var key string
+				var ver int64
+				var del int
+				var base sql.NullString
+				if err := rrows.Scan(&key, &ver, &del, &base); err != nil {
+					rrows.Close()
+					return nil, nil, err
+				}
+				revVer[key] = ver
+				revDeleted[key] = del != 0
+				if base.Valid {
+					v := base.String
+					revBase[key] = &v
+				}
+			}
+			if err := rrows.Err(); err != nil {
+				rrows.Close()
+				return nil, nil, err
+			}
+			rrows.Close()
+		}
+
+		mainPayload := map[string]string{}
+		mainKeys := map[string]bool{}
+		mq := "SELECT " + keySQL(spec)
+		if spec.capture == "full" {
+			mq += ", " + rebindJSONObjectExpr(mainCols)
+		}
+		mq += " FROM main." + quoteIdent(spec.name)
+		if spec.where != "" {
+			mq += " WHERE " + qualifyWhereSchema(spec.where, "main")
+		}
+		mrows, err := tx.Query(mq)
+		if err != nil {
+			return nil, nil, err
+		}
+		for mrows.Next() {
+			var key string
+			if spec.capture == "full" {
+				var payload string
+				if err := mrows.Scan(&key, &payload); err != nil {
+					mrows.Close()
+					return nil, nil, err
+				}
+				mainPayload[key] = payload
+				mainKeys[key] = true
+			} else {
+				if err := mrows.Scan(&key); err != nil {
+					mrows.Close()
+					return nil, nil, err
+				}
+				mainKeys[key] = true
+			}
+		}
+		if err := mrows.Err(); err != nil {
+			mrows.Close()
+			return nil, nil, err
+		}
+		mrows.Close()
+
+		oq := "SELECT " + keySQL(spec)
+		if spec.capture == "full" {
+			oq += ", " + rebindJSONObjectExpr(oldCols)
+		}
+		oq += " FROM old." + quoteIdent(spec.name)
+		if spec.where != "" {
+			oq += " WHERE " + qualifyWhereSchema(spec.where, "old")
+		}
+		orows, err := tx.Query(oq)
+		if err != nil {
+			return nil, nil, err
+		}
+		var pending []rebindOutboxRow
+		for orows.Next() {
+			var key string
+			var oldPayload string
+			if spec.capture == "full" {
+				if err := orows.Scan(&key, &oldPayload); err != nil {
+					orows.Close()
+					return nil, nil, err
+				}
+			} else {
+				if err := orows.Scan(&key); err != nil {
+					orows.Close()
+					return nil, nil, err
+				}
+			}
+			if existing[spec.name+"\x00"+key] {
+				continue
+			}
+			if spec.capture == "full" {
+				mainP, inMain := mainPayload[key]
+				if inMain && jsonPayloadsEqual(oldPayload, mainP) {
+					continue
+				}
+				base := revBase[key]
+				baseUnchanged := base != nil && !revDeleted[key] && jsonPayloadsEqual(oldPayload, *base)
+				if baseUnchanged {
+					// Local row is still the last synced snapshot: the
+					// difference comes from remote progress (or a remote
+					// delete); keep the remote baseline.
+					continue
+				}
+				op := "update"
+				baseVer := int64(0)
+				if !inMain {
+					op = "insert"
+				} else if v, ok := revVer[key]; ok && !revDeleted[key] {
+					baseVer = v
+				}
+				p := oldPayload
+				pending = append(pending, rebindOutboxRow{
+					opID: NewID("op"), table: spec.name, key: key, op: op,
+					baseVersion: baseVer, payload: sql.NullString{String: p, Valid: true},
+				})
+			} else {
+				if mainKeys[key] {
+					continue
+				}
+				pending = append(pending, rebindOutboxRow{
+					opID: NewID("op"), table: spec.name, key: key, op: "insert", baseVersion: 0,
+				})
+			}
+		}
+		if err := orows.Err(); err != nil {
+			orows.Close()
+			return nil, nil, err
+		}
+		orows.Close()
+		if len(pending) > 0 {
+			tables[spec.name] = true
+			out = append(out, pending...)
+		}
+	}
+	names := make([]string, 0, len(tables))
+	for t := range tables {
+		names = append(names, t)
+	}
+	sort.Strings(names)
+	return out, names, nil
 }

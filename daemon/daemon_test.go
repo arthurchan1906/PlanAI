@@ -18,6 +18,15 @@ import (
 	syncpkg "aipmc/sync"
 )
 
+// setDaemonTestToken installs the sync token in the in-memory credential store
+// (environment token overrides are not supported).
+func setDaemonTestToken(t *testing.T, tok string) {
+	t.Helper()
+	prev := pmdb.GetCredentialStore()
+	t.Cleanup(func() { pmdb.SetCredentialStore(prev) })
+	pmdb.SetCredentialStore(&pmdb.CredentialStore{Keys: map[string]string{syncpkg.SyncTokenKey: tok}})
+}
+
 type reportCapture struct {
 	mu      sync.Mutex
 	reports []syncpkg.DeviceReport
@@ -103,7 +112,7 @@ func TestDaemonOnceSyncsAndReports(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
-	t.Setenv("AIPMC_SYNC_TOKEN", "tok")
+	setDaemonTestToken(t, "tok")
 	cap := &reportCapture{}
 	srv := newDaemonTestServer(t, cap)
 	defer srv.Close()
@@ -139,7 +148,7 @@ func TestDaemonSkipsProjectWhenOwnerLockHeld(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
-	t.Setenv("AIPMC_SYNC_TOKEN", "tok")
+	setDaemonTestToken(t, "tok")
 	cap := &reportCapture{}
 	srv := newDaemonTestServer(t, cap)
 	defer srv.Close()
@@ -163,7 +172,7 @@ func TestDaemonContinuousReportsAndStops(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
-	t.Setenv("AIPMC_SYNC_TOKEN", "tok")
+	setDaemonTestToken(t, "tok")
 	cap := &reportCapture{}
 	srv := newDaemonTestServer(t, cap)
 	defer srv.Close()
@@ -220,7 +229,7 @@ func TestDaemonGlobalSingletonLock(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
-	t.Setenv("AIPMC_SYNC_TOKEN", "tok")
+	setDaemonTestToken(t, "tok")
 	cap := &reportCapture{}
 	srv := newDaemonTestServer(t, cap)
 	defer srv.Close()

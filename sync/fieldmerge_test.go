@@ -650,12 +650,25 @@ func TestTaskNotesSyncAppendOnly(t *testing.T) {
 	}
 	assertRow(t, dB, "SELECT content FROM task_notes WHERE id='tn1'", "note from A")
 	assertRow(t, dB, "SELECT task_id FROM task_notes WHERE id='tn1'", "t1")
-	// task_notes are append-only: local UPDATE/DELETE must not be captured.
+	// task_notes updates stay append-only (not captured); v17 captures DELETE
+	// so hard deletion of note content propagates to other devices.
 	execT(t, dA, `UPDATE task_notes SET content='changed' WHERE id='tn1'`)
-	execT(t, dA, `DELETE FROM task_notes WHERE id='tn1'`)
 	if st, _ := LocalStateOf(dA); st.Outbox != 0 {
-		t.Fatalf("task_notes update/delete captured %d outbox rows, want 0", st.Outbox)
+		t.Fatalf("task_notes update captured %d outbox rows, want 0", st.Outbox)
 	}
+	execT(t, dA, `DELETE FROM task_notes WHERE id='tn1'`)
+	var op string
+	var payload sql.NullString
+	if err := dA.QueryRow(`SELECT op, payload_json FROM _aipmc_sync_outbox WHERE table_name='task_notes' AND record_key='["tn1"]'`).Scan(&op, &payload); err != nil || op != "delete" || payload.Valid {
+		t.Fatalf("task_notes delete outbox op=%q payload=%v err=%v", op, payload, err)
+	}
+	if sum, err := engA.PushOnce(ctx, 0); err != nil || sum.Accepted != 1 {
+		t.Fatalf("A push note delete: %+v %v", sum, err)
+	}
+	if sum, err := engB.PullOnce(ctx, 0); err != nil || sum.Applied != 1 {
+		t.Fatalf("B pull note delete: %+v %v", sum, err)
+	}
+	assertCount(t, dB, "SELECT COUNT(*) FROM task_notes WHERE id='tn1'", 0)
 }
 
 // TestResolveFieldSelectErrors covers Claude 17:35 #7: invalid choices, unknown
