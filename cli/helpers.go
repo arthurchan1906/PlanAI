@@ -60,7 +60,8 @@ MCP TOOLS (Agent primary — always visible in tool list):
 
 CLI (legacy / debug):
   aipmc search|start|next|status|context|inbox|analyze|briefing
-  aipmc sync status|enable|disable|bind|conflicts|resolve   Remote-DB incremental sync (see docs/SYNC.md)
+  aipmc sync status|stats|audit|summaries|enable|disable|bind|conflicts|resolve   Remote-DB incremental sync (see docs/SYNC.md)
+  aipmc backup create|list|restore|delete   Encrypted full-database backup channel (see docs/BACKUP.md)
   aipmc brief confirm [--reason <note>]    Confirm current-work source fingerprints
   aipmc task|commit|plan|bug|decision|idea|roadmap|principle [CRUD]
   aipmc doctor|info|event|link|daily|docs|canon

@@ -3,7 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
-	"database/sql"
+
 	"embed"
 	"encoding/json"
 	"errors"
@@ -79,6 +79,11 @@ func main() {
 		return
 	case "sync":
 		if code := syncCommand(os.Args[2:]); code != 0 {
+			os.Exit(code)
+		}
+		return
+	case "backup":
+		if code := backupCommand(os.Args[2:]); code != 0 {
 			os.Exit(code)
 		}
 		return
@@ -424,7 +429,7 @@ func main() {
 				fmt.Fprintf(os.Stderr, "eval: %v\n", merr)
 				os.Exit(1)
 			}
-			db, err = sql.Open("sqlite", dbPath+"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(15000)&_pragma=synchronous(NORMAL)")
+			db, err = pmdb.OpenProjectSQL(dbPath, "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(15000)&_pragma=synchronous(NORMAL)")
 		}
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "eval: %v\n", err)
@@ -898,14 +903,14 @@ func serveCommand() int {
 	u.SetLogProject(projectName)
 	u.LogShared("BOOT", "version=%s pid=%d go=%s", u.BuildVersion, os.Getpid(), runtime.Version())
 
-	// If sync is enabled and the token lives only in the encrypted credential
-	// store (no env / sync.json token), unlock it once at serve startup so the
-	// sync worker and web API can resolve it. Prompts for the master password
-	// (or reads AIPMC_MASTER_PASSWORD). Gateway-spawned workers have no
-	// terminal prompt and rely on the env var instead.
+	// If sync is enabled, unlock the encrypted credential store once at serve
+	// startup so the sync worker and web API can resolve the stored token.
+	// Prompts for the master password (or reads AIPMC_MASTER_PASSWORD).
+	// Gateway-spawned workers have no terminal prompt and rely on the env var
+	// instead.
 	if !opts.worker {
 		if cfg, cerr := syncpkg.LoadConfig(projectPath); cerr == nil && cfg.Enabled && cfg.ServerURL != "" && cfg.ProjectID != "" {
-			if strings.TrimSpace(os.Getenv("AIPMC_SYNC_TOKEN")) == "" && !pmdb.IsUnlocked() {
+			if !pmdb.IsUnlocked() {
 				profile := os.Getenv("AIPMC_CREDENTIALS_PROFILE")
 				if profile == "" {
 					profile = "default"
@@ -1045,11 +1050,11 @@ func serveCommand() int {
 	syncCtl := &syncWorkerController{}
 	apiHandler := gateway.NewHandler(projectPath, newAPIHandler(projectPath, syncCtl), gwManager)
 	srv := web.NewServer(staticFS, apiHandler, "127.0.0.1", webPort, proxyHandler, projectName, projectPath)
-	// R6: the legacy full local Web is retired by default; only the
-	// diagnostic page + /pmai APIs + /__proxy debug routes remain. Set
-	// AIPMC_LEGACY_LOCAL_WEB=1 to temporarily re-enable the old full UI.
-	legacyLocalWeb := os.Getenv("AIPMC_LEGACY_LOCAL_WEB") == "1"
-	if opts.diagnosticWS || !legacyLocalWeb {
+	// Design §14 retirement order: keep the full local Web as the default until
+	// the server-side management Web reaches parity (R6 handoff). Opt in to
+	// the slim diagnostic page with --diagnostic-web.
+	diagnosticWeb := opts.diagnosticWS
+	if diagnosticWeb {
 		srv.SetDiagnosticOnly(true)
 	}
 	defer gwManager.Close()
@@ -1130,7 +1135,7 @@ func (c *syncWorkerController) start() {
 	}
 	token := syncpkg.ResolveToken(cfg)
 	if token == "" && !pmdb.CredentialsExist() {
-		u.LogShared("SYNC", "worker skipped: no token (set AIPMC_SYNC_TOKEN or `aipmc key set aipmc-sync <token>`)")
+		u.LogShared("SYNC", "worker skipped: no token (run `aipmc sync token set` to store one in the encrypted credential store)")
 		return
 	}
 	if token == "" {
