@@ -175,6 +175,16 @@ func (r *ModelRouter) Resolve(virtualModel string, protocol string) (*Route, err
 					token = strings.TrimSpace(store.Get(pmdb.GatewayCredentialKey))
 				}
 				if token == "" {
+					// A running proxy loaded the credential store at startup;
+					// re-read the profile with the current session password so a
+					// `aipmc gateway setup` done while the proxy runs takes
+					// effect without restarting it.
+					if reloaded := reloadCredentialStoreBestEffort(); reloaded != nil {
+						store = reloaded
+						token = strings.TrimSpace(store.Get(pmdb.GatewayCredentialKey))
+					}
+				}
+				if token == "" {
 					if explicitErr == nil {
 						explicitErr = unavailable(rt, "gateway device credential is locked or missing — unlock credentials or run `aipmc gateway setup`")
 					}
@@ -343,6 +353,29 @@ func maskKeyStr(key string) string {
 		return key[:2] + "***"
 	}
 	return key[:6] + "..." + key[len(key)-4:]
+}
+
+// reloadCredentialStoreBestEffort re-reads the current credential profile
+// from disk using the session password of the unlocked store, so newly
+// written credentials (e.g. `aipmc gateway setup`) are picked up without a
+// proxy restart. Returns the current/refreshed store or nil.
+func reloadCredentialStoreBestEffort() *pmdb.CredentialStore {
+	cur := pmdb.GetCredentialStore()
+	if cur == nil {
+		return nil
+	}
+	pw := cur.SessionPassword()
+	if len(pw) == 0 {
+		return cur
+	}
+	profile := cur.Profile
+	st, err := pmdb.LoadCredentialsProfile(pw, profile)
+	if err != nil || st == nil {
+		return cur
+	}
+	st.UnlockSession(pw)
+	pmdb.SetCredentialStore(st)
+	return st
 }
 
 // ShouldPassthrough checks whether a virtual model supports Anthropic protocol

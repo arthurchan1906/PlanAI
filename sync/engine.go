@@ -658,6 +658,7 @@ func (e *Engine) applyPushResults(ctx context.Context, sum pushSummary, pending 
 	// preventing batch-wide memory amplification. A fetch failure aborts the
 	// cycle with the outbox intact (retried next time).
 	omitPath := map[int]string{}
+	deferred := map[int]bool{}
 	var spilled []string
 	defer func() {
 		for _, p := range spilled {
@@ -671,9 +672,15 @@ func (e *Engine) applyPushResults(ctx context.Context, sum pushSummary, pending 
 		if r.Status != "conflict" || !r.PayloadOmitted || r.CurrentPayload != nil {
 			continue
 		}
+		// Over-budget omitted conflicts are deferred to a later sync cycle
+		// instead of failing the whole batch: their outbox rows stay untouched
+		// and are re-pushed next cycle. Conflict rows created for the other
+		// keys pause those keys immediately, so each cycle makes progress and
+		// a 17+ conflict batch can never wedge sync permanently.
 		omittedCount++
 		if omittedCount > maxOmittedConflictsPerPush {
-			return sum, fmt.Errorf("push has more than %d omitted conflict payloads; resolve conflicts before syncing again", maxOmittedConflictsPerPush)
+			deferred[i] = true
+			continue
 		}
 		p := pending[i]
 		path, size, err := e.fetchOmittedConflictToFile(ctx, p.op.Table, p.op.Key, r.Version)
@@ -683,7 +690,8 @@ func (e *Engine) applyPushResults(ctx context.Context, sum pushSummary, pending 
 		omittedBytes += size
 		if omittedBytes > maxOmittedConflictBytesPerPush {
 			_ = os.Remove(path)
-			return sum, fmt.Errorf("omitted conflict payloads exceed %d bytes in one push; resolve conflicts before syncing again", maxOmittedConflictBytesPerPush)
+			deferred[i] = true
+			continue
 		}
 		spilled = append(spilled, path)
 		omitPath[i] = path
@@ -695,6 +703,10 @@ func (e *Engine) applyPushResults(ctx context.Context, sum pushSummary, pending 
 	defer tx.Rollback()
 	var processedDeletes [][2]string
 	for i, r := range results {
+		if deferred[i] {
+			// Leave this op in the outbox (and unapplied) for the next cycle.
+			continue
+		}
 		p := pending[i]
 		if path, ok := omitPath[i]; ok {
 			raw, rerr := os.ReadFile(path)

@@ -200,15 +200,22 @@ func handleResponsesPassthroughStream(w http.ResponseWriter, r *http.Request, bo
 	var captureBuf cappedBuffer
 	captureBuf.limit = captureMaxEventsBytes
 	feed := newSSELineFeed(false)
-	if len(aliases) > 0 && strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream") {
+	isSSE := strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream")
+	if isSSE {
 		reader := bufio.NewReader(resp.Body)
+		sawTerminal := false
 		for {
 			line, err := readBoundedLine(reader, proxyMaxSSELineBytes)
 			if len(line) > 0 {
-				if bytes.HasPrefix(line, []byte("data:")) {
+				if len(aliases) > 0 && bytes.HasPrefix(line, []byte("data:")) {
 					raw := bytes.TrimSpace(line[5:])
 					if fixed := aliases.restore(raw); !bytes.Equal(fixed, raw) {
 						line = bytes.Replace(line, raw, fixed, 1)
+					}
+				}
+				if data, ok := bytes.CutPrefix(bytes.TrimSpace(line), []byte("data:")); ok {
+					if responsesSSETerminal(bytes.TrimSpace(data)) {
+						sawTerminal = true
 					}
 				}
 				captureBuf.Write(line)
@@ -223,11 +230,12 @@ func handleResponsesPassthroughStream(w http.ResponseWriter, r *http.Request, bo
 			if err != nil {
 				if err != io.EOF {
 					log.Printf("[RESPONSES] stream line stopped: %v", err)
-					msg, _ := json.Marshal("upstream stream interrupted: " + err.Error())
-					fmt.Fprintf(w, "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"server_error\",\"message\":%s}}\n\n", msg)
-					if flusher != nil {
-						flusher.Flush()
-					}
+					writeResponsesStreamError(w, flusher, "upstream stream interrupted: "+err.Error())
+				} else if !sawTerminal {
+					// Clean EOF without response.completed/failed/incomplete
+					// means the stream was truncated: surface an error frame
+					// instead of letting the client see a normal end.
+					writeResponsesStreamError(w, flusher, "upstream stream ended without terminal event")
 				}
 				break
 			}
@@ -255,4 +263,36 @@ func handleResponsesPassthroughStream(w http.ResponseWriter, r *http.Request, bo
 	usage := feed.result()
 	finishCapture(capID, resp.StatusCode, time.Since(startTime), nil, captureBuf.String(), "")
 	recordUsage(r, capID, agent, sessionID, model, startTime, usage)
+}
+
+// responsesSSETerminal reports whether a Responses SSE data payload is a
+// terminal event (response.completed/failed/incomplete or [DONE]).
+func responsesSSETerminal(data []byte) bool {
+	data = bytes.TrimSpace(data)
+	if len(data) == 0 {
+		return false
+	}
+	if string(data) == "[DONE]" {
+		return true
+	}
+	var ev struct {
+		Type string `json:"type"`
+	}
+	if json.Unmarshal(data, &ev) != nil {
+		return false
+	}
+	switch ev.Type {
+	case "response.completed", "response.failed", "response.incomplete":
+		return true
+	}
+	return false
+}
+
+// writeResponsesStreamError emits a Responses-style SSE error frame.
+func writeResponsesStreamError(w io.Writer, flusher http.Flusher, msg string) {
+	enc, _ := json.Marshal(msg)
+	_, _ = fmt.Fprintf(w, "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"server_error\",\"message\":%s}}\n\n", enc)
+	if flusher != nil {
+		flusher.Flush()
+	}
 }

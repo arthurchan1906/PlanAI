@@ -156,3 +156,48 @@ func TestForwardToUpstreamGatewayRoute(t *testing.T) {
 	}
 }
 
+
+// A running proxy picks up a gateway credential written by `aipmc gateway
+// setup` (same master password) without a restart.
+func TestGatewayCredentialLiveReload(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	prev := pmdb.GetCredentialStore()
+	t.Cleanup(func() { pmdb.SetCredentialStore(prev) })
+	initStore := &pmdb.CredentialStore{Keys: map[string]string{"deepseek": "sk-x"}, Profile: "default"}
+	if err := pmdb.SaveCredentialsToProfile(initStore, []byte("pw"), "default"); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := pmdb.LoadCredentialsProfile([]byte("pw"), "default")
+	if err != nil || loaded == nil {
+		t.Fatalf("load profile: %v", err)
+	}
+	loaded.UnlockSession([]byte("pw"))
+	pmdb.SetCredentialStore(loaded)
+	if err := pmdb.SaveGatewayBinding(&pmdb.GatewayBinding{ServerURL: "http://127.0.0.1:8787", ProjectID: "prj_a"}); err != nil {
+		t.Fatal(err)
+	}
+	reg := gatewayTestRegistry()
+	if err := reg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	r := &ModelRouter{registry: reg}
+	if _, err := r.Resolve("e2e-mock", "openai"); err == nil {
+		t.Fatal("expected fail-closed without gateway credential")
+	}
+	// Simulate `aipmc gateway setup` writing the credential while the proxy runs.
+	upd, err := pmdb.LoadCredentialsProfile([]byte("pw"), "default")
+	if err != nil || upd == nil {
+		t.Fatal(err)
+	}
+	upd.Set(pmdb.GatewayCredentialKey, "aipm_dev_live")
+	upd.Profile = "default"
+	if err := pmdb.SaveCredentialsToProfile(upd, []byte("pw"), "default"); err != nil {
+		t.Fatal(err)
+	}
+	route, err := r.Resolve("e2e-mock", "openai")
+	if err != nil || route == nil || route.GatewayToken != "aipm_dev_live" {
+		t.Fatalf("live credential reload route=%+v err=%v", route, err)
+	}
+}

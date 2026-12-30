@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -67,5 +69,87 @@ func TestPushConflictFetchesOmittedPayload(t *testing.T) {
 			}
 			return len(*list[0].RemoteJSON)
 		}())
+	}
+}
+
+// A push with more omitted conflicts than the per-batch budget must defer the
+// overflow to later sync cycles (paused conflict keys free up the next push)
+// instead of failing the whole batch and wedging sync forever.
+func TestOmittedConflictBudgetDefersInsteadOfStalling(t *testing.T) {
+	d := newTestDB(t)
+	if err := InitLocal(d, 1); err != nil {
+		t.Fatal(err)
+	}
+	const total = 17
+	for i := 0; i < total; i++ {
+		execT(t, d, `INSERT INTO discussion_log (id, session_id, role, source, content, created_at) VALUES (?, 's1','user','claude-code','local','2026-01-01')`, fmt.Sprintf("d-budget-%d", i))
+	}
+	var mu sync.Mutex
+	var pushSizes [][]string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/sync/push"):
+			var req struct {
+				Ops []Op `json:"ops"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, err.Error(), 400)
+				return
+			}
+			mu.Lock()
+			keys := make([]string, len(req.Ops))
+			for i, op := range req.Ops {
+				keys[i] = op.Key
+			}
+			pushSizes = append(pushSizes, keys)
+			call := len(pushSizes)
+			mu.Unlock()
+			results := make([]OpResult, len(req.Ops))
+			for i, op := range req.Ops {
+				if call == 1 {
+					results[i] = OpResult{OpID: op.OpID, Status: "conflict", Version: 2, PayloadOmitted: true}
+				} else {
+					cp := `{"id":"x"}`
+					results[i] = OpResult{OpID: op.OpID, Status: "conflict", Version: 2, CurrentPayload: &cp}
+				}
+			}
+			_ = json.NewEncoder(w).Encode(PushResult{Results: results, HeadSeq: 2, BaselineSeq: 1, BaselineEpoch: 1})
+		case strings.HasSuffix(r.URL.Path, "/sync/current-chunk"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"index": 0, "total": 1, "data": base64.StdEncoding.EncodeToString([]byte(`{"id":"x"}`))})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	eng := &Engine{DB: d, ProjectID: "prj_test", Client: NewClient(srv.URL, "tok"), BaselineEpoch: 1}
+	sum1, err := eng.PushOnce(context.Background(), 0)
+	if err != nil {
+		t.Fatalf("push1: %v", err)
+	}
+	if sum1.Conflict != maxOmittedConflictsPerPush {
+		t.Fatalf("push1 conflicts = %d, want %d (17th deferred)", sum1.Conflict, maxOmittedConflictsPerPush)
+	}
+	list, err := ListConflicts(d)
+	if err != nil || len(list) != maxOmittedConflictsPerPush {
+		t.Fatalf("conflicts after push1 = %d err=%v", len(list), err)
+	}
+	sum2, err := eng.PushOnce(context.Background(), 0)
+	if err != nil {
+		t.Fatalf("push2 (deferred) failed: %v", err)
+	}
+	if sum2.Conflict != 1 {
+		t.Fatalf("push2 conflicts = %d, want 1", sum2.Conflict)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(pushSizes) != 2 {
+		t.Fatalf("push calls = %d, want 2", len(pushSizes))
+	}
+	if len(pushSizes[1]) != 1 {
+		t.Fatalf("second push sent %d ops, want only the deferred one", len(pushSizes[1]))
+	}
+	list, err = ListConflicts(d)
+	if err != nil || len(list) != total {
+		t.Fatalf("conflicts after push2 = %d err=%v, want %d", len(list), err, total)
 	}
 }

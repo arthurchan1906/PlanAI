@@ -342,7 +342,9 @@ func forwardToUpstreamStream(endpoint string, body any, apiKey string, virtualMo
 	original := bodyJSON
 	// Chat Completions only sends final usage when requested. Preserve
 	// explicit opt-outs and any provider-specific stream options.
-	if endpoint == "chat/completions" {
+	if endpoint == "chat/completions" && gateway == nil {
+		// Gateway invokes manage stream_options/include_usage server-side (and
+		// may retry without it); only direct upstreams get the client hint.
 		bodyJSON = withStreamUsage(bodyJSON)
 	}
 	for {

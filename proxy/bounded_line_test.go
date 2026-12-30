@@ -46,3 +46,23 @@ func TestParseUpstreamSSEEmitsErrorOnMissingTerminator(t *testing.T) {
 		t.Fatalf("sawError=%v sawDone=%v; truncated stream must not look like a normal Done", sawError, sawDone)
 	}
 }
+
+func TestResponsesSSETerminal(t *testing.T) {
+	cases := []struct {
+		data string
+		want bool
+	}{
+		{`{"type":"response.completed"}`, true},
+		{`{"type":"response.failed"}`, true},
+		{`{"type":"response.incomplete"}`, true},
+		{`[DONE]`, true},
+		{`{"type":"response.output_text.delta","delta":"response.completed"}`, false},
+		{`{"type":"response.created"}`, false},
+		{`not json`, false},
+	}
+	for _, c := range cases {
+		if got := responsesSSETerminal([]byte(c.data)); got != c.want {
+			t.Errorf("responsesSSETerminal(%q) = %v, want %v", c.data, got, c.want)
+		}
+	}
+}

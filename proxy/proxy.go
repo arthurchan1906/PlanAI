@@ -310,6 +310,7 @@ func handleProxyReload(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	reloadCredentialStoreBestEffort()
 	// Read GlobalConfig from disk and atomically swap proxy configuration.
 	// This allows the web UI to change upstream/model without restarting the proxy.
 	gcfg := pmdb.LoadGlobalConfig()
@@ -335,6 +336,7 @@ func handleModelsReload(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	reloadCredentialStoreBestEffort()
 	router := loadCfg().router
 	if router == nil {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": "router not initialized"})
