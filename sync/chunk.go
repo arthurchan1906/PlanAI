@@ -65,7 +65,7 @@ func (c *Client) PushChunk(ctx context.Context, projectID string, schemaVersion 
 		return res, apiError(resp)
 	}
 	defer resp.Body.Close()
-	if err := decodeJSONBounded(resp.Body, syncChunkResponseLimit, &res); err != nil {
+	if err := decodeJSONBounded(resp.Body, syncPushResponseLimit, &res); err != nil {
 		return res, err
 	}
 	return res, nil

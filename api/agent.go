@@ -693,6 +693,9 @@ func launchInTerminal(cmd *exec.Cmd, envOverrides []string) error {
 	if err != nil {
 		return fmt.Errorf("write launch spec: %w", err)
 	}
+	// Best-effort TTL cleanup: if the terminal never executes the helper, the
+	// 0600 spec must not linger in the temp directory indefinitely.
+	time.AfterFunc(10*time.Minute, func() { _ = os.RemoveAll(filepath.Dir(specPath)) })
 	fail := func(err error) error {
 		_ = os.RemoveAll(filepath.Dir(specPath))
 		return err

@@ -197,6 +197,7 @@ func handleResponsesPassthroughStream(w http.ResponseWriter, r *http.Request, bo
 	flusher, _ := w.(http.Flusher)
 	var captureBuf cappedBuffer
 	captureBuf.limit = captureMaxEventsBytes
+	feed := newSSELineFeed(false)
 	if len(aliases) > 0 && strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream") {
 		reader := bufio.NewReader(resp.Body)
 		for {
@@ -208,6 +209,7 @@ func handleResponsesPassthroughStream(w http.ResponseWriter, r *http.Request, bo
 				}
 			}
 			captureBuf.Write(line)
+			feed.write(line)
 			if _, werr := w.Write(line); werr != nil {
 				break
 			}
@@ -224,6 +226,7 @@ func handleResponsesPassthroughStream(w http.ResponseWriter, r *http.Request, bo
 		for {
 			n, err := tee.Read(buf)
 			if n > 0 {
+				feed.write(buf[:n])
 				if _, werr := w.Write(buf[:n]); werr != nil {
 					// Client went away — stop reading the upstream stream.
 					break
@@ -237,6 +240,7 @@ func handleResponsesPassthroughStream(w http.ResponseWriter, r *http.Request, bo
 			}
 		}
 	}
+	usage := feed.result()
 	finishCapture(capID, resp.StatusCode, time.Since(startTime), nil, captureBuf.String(), "")
-	recordUsage(r, capID, agent, sessionID, model, startTime, nativeUsage(captureBuf.String(), false))
+	recordUsage(r, capID, agent, sessionID, model, startTime, usage)
 }

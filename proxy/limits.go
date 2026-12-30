@@ -23,6 +23,8 @@ const (
 	captureMaxBodyBytes = 128 << 10
 	// captureMaxEventsBytes bounds a captured SSE event stream.
 	captureMaxEventsBytes = 256 << 10
+	// captureMaxStreamEvents bounds the number of retained unified stream events.
+	captureMaxStreamEvents = 4096
 	// captureMaxTotalBytes bounds total in-memory capture storage.
 	captureMaxTotalBytes = 64 << 20
 )
@@ -71,7 +73,14 @@ func truncateCapture(s string, limit int) string {
 }
 
 func captureEntryBytes(e captureEntry) int {
-	return len(e.ReqBody) + len(e.ReqUnified) + len(e.RespBody) + len(e.RespEvents)
+	n := len(e.ReqBody) + len(e.ReqUnified) + len(e.RespBody) + len(e.RespEvents)
+	for k, v := range e.ReqHeaders {
+		n += len(k) + len(v)
+	}
+	for k, v := range e.RespHeaders {
+		n += len(k) + len(v)
+	}
+	return n
 }
 
 // isLoopbackRequestHost reports whether a Host header / URL host is loopback.
@@ -87,28 +96,34 @@ func isLoopbackRequestHost(hostport string) bool {
 }
 
 // allowLocalModelRequest blocks browser-originated requests that do not come
-// from a loopback origin/host (CSRF / DNS-rebinding defense). CLI and agent
-// requests send no Origin/Referer/Sec-Fetch-Site headers and are unaffected.
+// from the proxy's own origin (CSRF / DNS-rebinding defense). Browser requests
+// must be loopback same-origin; CLI and agent requests send no
+// Origin/Referer/Sec-Fetch-Site headers and are unaffected. Tightening to
+// same-origin keeps other local dev pages (e.g. localhost:8720) from borrowing
+// the proxy's provider/server-gateway credentials via the browser.
 func allowLocalModelRequest(r *http.Request) bool {
 	browser := false
 	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
 		browser = true
 		u, err := url.Parse(origin)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || !isLoopbackRequestHost(u.Host) {
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return false
+		}
+		if !isLoopbackRequestHost(u.Host) || !strings.EqualFold(u.Host, r.Host) {
 			return false
 		}
 	}
 	if ref := strings.TrimSpace(r.Header.Get("Referer")); ref != "" {
 		browser = true
 		u, err := url.Parse(ref)
-		if err != nil || !isLoopbackRequestHost(u.Host) {
+		if err != nil || !isLoopbackRequestHost(u.Host) || !strings.EqualFold(u.Host, r.Host) {
 			return false
 		}
 	}
 	if sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); sfs != "" {
 		browser = true
 		switch sfs {
-		case "same-origin", "same-site", "none":
+		case "same-origin", "none":
 		default:
 			return false
 		}

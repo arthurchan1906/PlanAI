@@ -396,19 +396,33 @@ func handleInspectPage(w http.ResponseWriter, r *http.Request) {
 // =============================================================================
 
 // captureStreamResponse reads SSE events from a channel, accumulates them as
-// JSON for the capture log, and returns the full response text.
+// JSON for the capture log, and returns the full response text. Storage is
+// bounded (event count + total JSON bytes): after the limit, further events
+// are still forwarded/processed by the caller but not retained for display.
 type streamCapture struct {
-	Events  []UnifiedStreamEvent
-	RawJSON strings.Builder
+	Events    []UnifiedStreamEvent
+	RawJSON   strings.Builder
+	MaxEvents int
+	MaxBytes  int
+	bytes     int
+	truncated bool
 }
 
 func newStreamCapture() *streamCapture {
-	return &streamCapture{}
+	return &streamCapture{MaxEvents: captureMaxStreamEvents, MaxBytes: captureMaxEventsBytes}
 }
 
 func (c *streamCapture) addEvent(event UnifiedStreamEvent) {
-	c.Events = append(c.Events, event)
+	if c.truncated {
+		return
+	}
 	b, _ := json.Marshal(event)
+	if (c.MaxEvents > 0 && len(c.Events) >= c.MaxEvents) || (c.MaxBytes > 0 && c.bytes+len(b) > c.MaxBytes) {
+		c.truncated = true
+		return
+	}
+	c.Events = append(c.Events, event)
+	c.bytes += len(b)
 	if c.RawJSON.Len() > 0 {
 		c.RawJSON.WriteString(",\n")
 	}

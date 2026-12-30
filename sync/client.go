@@ -136,12 +136,16 @@ const (
 	syncDownloadTimeout    = 30 * time.Minute
 	syncSmallResponseLimit = 4 << 20
 	syncPullResponseLimit  = 64 << 20
+	// Push responses can echo a full conflicting CurrentPayload (chunked
+	// records up to 64 MiB), so they get a larger cap than other JSON calls.
+	syncPushResponseLimit  = 96 << 20
 	syncChunkResponseLimit = 4 << 20
 	// chunked pull reassembly bounds
 	syncPullChunkTotalMax = 4096
 	syncPullChunkBytesMax = 128 << 20
-	// absolute download cap when the server omits the size header
-	syncDownloadMaxBytes = int64(8) << 30
+	// Absolute download cap (aligned with the server upload range; headers
+	// from the server are untrusted hints and can never raise this limit).
+	syncDownloadMaxBytes = int64(4) << 30
 )
 
 func withSyncTimeout(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
@@ -176,6 +180,32 @@ func parseSizeHeader(header string) (int64, bool, error) {
 		return 0, false, fmt.Errorf("invalid size header %q", header)
 	}
 	return n, true, nil
+}
+
+// downloadSizeLimit resolves the byte cap for a file download. The server's
+// size header and Content-Length are untrusted hints: they can never exceed
+// the absolute client maximum and must agree when both are present.
+func downloadSizeLimit(sizeHeader string, contentLength int64) (int64, bool, error) {
+	limit := syncDownloadMaxBytes
+	have := false
+	if n, ok, err := parseSizeHeader(sizeHeader); err != nil {
+		return 0, false, err
+	} else if ok {
+		if n > syncDownloadMaxBytes {
+			return 0, false, fmt.Errorf("declared download size %d exceeds client maximum %d", n, syncDownloadMaxBytes)
+		}
+		if contentLength >= 0 && contentLength != n {
+			return 0, false, fmt.Errorf("size header %d disagrees with Content-Length %d", n, contentLength)
+		}
+		limit, have = n, true
+	}
+	if !have && contentLength >= 0 {
+		if contentLength > syncDownloadMaxBytes {
+			return 0, false, fmt.Errorf("Content-Length %d exceeds client maximum %d", contentLength, syncDownloadMaxBytes)
+		}
+		limit, have = contentLength, true
+	}
+	return limit, have, nil
 }
 
 // SetExpectedInstance pins the server identity this client asserts on every
@@ -362,7 +392,7 @@ func (c *Client) Push(ctx context.Context, projectID string, schemaVersion int, 
 		return res, apiError(resp)
 	}
 	defer resp.Body.Close()
-	if err := decodeJSONBounded(resp.Body, syncSmallResponseLimit, &res); err != nil {
+	if err := decodeJSONBounded(resp.Body, syncPushResponseLimit, &res); err != nil {
 		return res, err
 	}
 	return res, nil
@@ -514,13 +544,9 @@ func (c *Client) DownloadBaseline(ctx context.Context, projectID, destPath strin
 	if expected == "" {
 		return "", 0, errors.New("baseline response missing X-Snapshot-SHA256")
 	}
-	sizeLimit := syncDownloadMaxBytes
-	haveSize := false
-	if n, ok, perr := parseSizeHeader(resp.Header.Get("X-Snapshot-Size")); perr != nil {
-		return "", 0, perr
-	} else if ok {
-		sizeLimit = n
-		haveSize = true
+	sizeLimit, haveSize, serr := downloadSizeLimit(resp.Header.Get("X-Snapshot-Size"), resp.ContentLength)
+	if serr != nil {
+		return "", 0, serr
 	}
 	var epoch int64
 	if es := resp.Header.Get("X-Baseline-Epoch"); es != "" {

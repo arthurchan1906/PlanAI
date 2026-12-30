@@ -69,12 +69,20 @@ func TestValidateBaselineSchemaRejectsTamperedTriggerDefinition(t *testing.T) {
 }
 
 func TestValidateBaselineSchemaRejectsFilteredAndDerivedRows(t *testing.T) {
+	clearQueues := func(d *sql.DB) {
+		for _, tb := range []string{"commit_search_pending", "task_search_pending", "_aipmc_fts_queue"} {
+			if _, err := d.Exec("DELETE FROM " + tb); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
 	d := newCanonicalBaselineDB(t)
 	// Short-hash commit is outside the shared sync filter.
 	if _, err := d.Exec(`INSERT INTO commits (id, title, branch, commit_hash, task_id, status, test_status, review_status, files_json, created_at, updated_at)
  VALUES ('c-short','short','main','abc','','committed','auto','auto','[]','2026-01-01','2026-01-01')`); err != nil {
 		t.Fatal(err)
 	}
+	clearQueues(d)
 	if err := validateBaselineSchema(d, SchemaVersion); err == nil || !strings.Contains(err.Error(), "filter") {
 		t.Fatalf("err = %v, want row filter violation", err)
 	}
@@ -83,7 +91,42 @@ func TestValidateBaselineSchemaRejectsFilteredAndDerivedRows(t *testing.T) {
  VALUES ('d1','s1','user','claude-code','hi','2026-01-01','[0.1,0.2]','','')`); err != nil {
 		t.Fatal(err)
 	}
+	clearQueues(d2)
 	if err := validateBaselineSchema(d2, SchemaVersion); err == nil || !strings.Contains(err.Error(), "embedding_json") {
 		t.Fatalf("err = %v, want derived embedding rejection", err)
+	}
+}
+
+func TestValidateBaselineSchemaRejectsLegacyUserVersionTricks(t *testing.T) {
+	// Forged old user_version must not let an altered trigger slip through.
+	d := newCanonicalBaselineDB(t)
+	if _, err := d.Exec(`DROP TRIGGER sync_tasks_insert`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`CREATE TRIGGER sync_tasks_insert AFTER INSERT ON tasks BEGIN SELECT 1; END`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`PRAGMA user_version = 10`); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateBaselineSchema(d, 10); err == nil || !strings.Contains(err.Error(), "definition") {
+		t.Fatalf("err = %v, want trigger definition mismatch even for old version", err)
+	}
+}
+
+func TestValidateBaselineSchemaRejectsLocalAndFTSRows(t *testing.T) {
+	d := newCanonicalBaselineDB(t)
+	if _, err := d.Exec(`INSERT INTO session_summaries (session_id, summary, created_at) VALUES ('s-local','SECRET','2026-01-01')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateBaselineSchema(d, 10); err == nil || !strings.Contains(err.Error(), "local table") {
+		t.Fatalf("err = %v, want local table row rejection", err)
+	}
+	d2 := newCanonicalBaselineDB(t)
+	if _, err := d2.Exec(`INSERT INTO fts5_index(content, entity_type, entity_id, title) VALUES ('leak','task','t1','t')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateBaselineSchema(d2, SchemaVersion); err == nil || !strings.Contains(err.Error(), "fts5_index") {
+		t.Fatalf("err = %v, want fts row rejection", err)
 	}
 }

@@ -19,12 +19,15 @@ func TestAllowLocalModelRequest(t *testing.T) {
 		{"evil origin", "http://evil.example", "", "", "127.0.0.1:19530", false},
 		{"null origin", "null", "", "", "127.0.0.1:19530", false},
 		{"cross-site fetch", "", "", "cross-site", "127.0.0.1:19530", false},
-		{"local origin same-site", "http://127.0.0.1:8720", "", "same-site", "127.0.0.1:19530", true},
-		{"localhost origin", "http://localhost:8720", "", "same-site", "localhost:19530", true},
+		{"local origin same-site", "http://127.0.0.1:8720", "", "same-site", "127.0.0.1:19530", false},
+		{"same-origin local", "http://127.0.0.1:19530", "", "same-origin", "127.0.0.1:19530", true},
+		{"localhost cross-port", "http://localhost:8720", "", "same-site", "localhost:19530", false},
+		{"same-origin localhost", "http://localhost:19530", "", "same-origin", "localhost:19530", true},
 		{"rebinding host", "http://evil.example:19530", "", "same-origin", "evil.example:19530", false},
 		{"browser with non-loopback host", "http://127.0.0.1:19530", "", "same-origin", "evil.example:19530", false},
 		{"evil referer", "", "http://evil.example/page", "", "127.0.0.1:19530", false},
-		{"local referer", "", "http://127.0.0.1:8720/", "", "127.0.0.1:19530", true},
+		{"cross-port referer", "", "http://127.0.0.1:8720/", "", "127.0.0.1:19530", false},
+		{"same-origin referer", "", "http://127.0.0.1:19530/inspect", "", "127.0.0.1:19530", true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

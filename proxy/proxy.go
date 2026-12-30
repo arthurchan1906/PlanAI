@@ -819,7 +819,11 @@ func handleModelsList(w http.ResponseWriter, r *http.Request) {
 	}
 	defer resp.Body.Close()
 
-	body, _ := io.ReadAll(resp.Body)
+	body, rerr := io.ReadAll(io.LimitReader(resp.Body, proxyMaxResponseBytes+1))
+	if rerr != nil || len(body) > proxyMaxResponseBytes {
+		http.Error(w, "upstream models response too large or unreadable", http.StatusBadGateway)
+		return
+	}
 
 	// Parse upstream response (OpenAI standard format or llama.cpp format)
 	var upstream struct {

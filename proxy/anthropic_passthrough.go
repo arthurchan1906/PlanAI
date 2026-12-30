@@ -122,6 +122,7 @@ func handleAnthropicPassthrough(w http.ResponseWriter, r *http.Request) {
 	flusher, _ := w.(http.Flusher)
 	var captureBuf cappedBuffer
 	captureBuf.limit = captureMaxEventsBytes
+	feed := newSSELineFeed(true)
 	tee := io.TeeReader(resp.Body, &captureBuf)
 	buf := make([]byte, 4096)
 	var totalBytes int
@@ -129,6 +130,7 @@ func handleAnthropicPassthrough(w http.ResponseWriter, r *http.Request) {
 		n, err := tee.Read(buf)
 		if n > 0 {
 			w.Write(buf[:n])
+			feed.write(buf[:n])
 			totalBytes += n
 			if flusher != nil {
 				flusher.Flush()
@@ -139,8 +141,10 @@ func handleAnthropicPassthrough(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// 11. Complete capture with actual response body
+	// 11. Complete capture with actual response body (display may be
+	// truncated); usage comes from the incremental parser, not the capture.
+	usage := feed.result()
 	finishCapture(capID, resp.StatusCode, time.Since(startTime), nil, captureBuf.String(), "")
 
-	recordUsage(r, capID, agent, sessionID, effectiveModelName, startTime, nativeUsage(captureBuf.String(), true))
+	recordUsage(r, capID, agent, sessionID, effectiveModelName, startTime, usage)
 }

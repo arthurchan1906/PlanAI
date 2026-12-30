@@ -445,13 +445,9 @@ func (c *Client) DownloadBackup(ctx context.Context, projectID, backupID, destPa
 	if id := resp.Header.Get("X-Backup-ID"); id != "" && id != backupID {
 		return "", 0, fmt.Errorf("backup id mismatch: requested %s got %s", backupID, id)
 	}
-	sizeLimit := syncDownloadMaxBytes
-	haveSize := false
-	if n, ok, perr := parseSizeHeader(resp.Header.Get("X-Backup-Size")); perr != nil {
-		return "", 0, perr
-	} else if ok {
-		sizeLimit = n
-		haveSize = true
+	sizeLimit, haveSize, serr := downloadSizeLimit(resp.Header.Get("X-Backup-Size"), resp.ContentLength)
+	if serr != nil {
+		return "", 0, serr
 	}
 	f, err := os.OpenFile(destPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {

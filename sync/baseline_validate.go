@@ -156,7 +156,11 @@ func validateBaselineSchema(d *sql.DB, baseVersion int) error {
 			if wantTbl := canon.triggerTable[o.name]; o.tbl != wantTbl {
 				return fmt.Errorf("baseline trigger %s targets %s, want %s", o.name, o.tbl, wantTbl)
 			}
-			if strict && normalizeBaselineSQL(o.sql) != wantSQL {
+			// Trigger SQL is always checked against the canonical definition: a
+			// forged older user_version must not let an attacker keep a trigger
+			// with a canonical name but arbitrary body (CREATE TRIGGER IF NOT
+			// EXISTS during post-install upgrade would keep it).
+			if normalizeBaselineSQL(o.sql) != wantSQL {
 				return fmt.Errorf("baseline trigger %s definition does not match canonical schema", o.name)
 			}
 		case "table":
@@ -217,6 +221,34 @@ func validateBaselineSchema(d *sql.DB, baseVersion int) error {
 			}
 		}
 	}
+	// Device-local tables (business tables outside the shared registry plus
+	// derived queues / sync-internal tables) must arrive empty in a shared
+	// baseline; otherwise local data is silently shipped/installed.
+	// Exception: the server's Bootstrap deliberately rebuilds
+	// _aipmc_sync_revisions (one version-1 row per shared row) in the served
+	// baseline, so that table is expected to be populated.
+	for name := range snapshotEmptyTables {
+		if name == "_aipmc_sync_revisions" {
+			continue
+		}
+		if !presentTables[name] {
+			continue
+		}
+		var n int
+		if err := d.QueryRow("SELECT COUNT(*) FROM " + quoteIdent(name)).Scan(&n); err != nil {
+			return fmt.Errorf("baseline local table %s probe: %w", name, err)
+		}
+		if n != 0 {
+			return fmt.Errorf("baseline local table %s contains %d rows, must be empty", name, n)
+		}
+	}
+	// The FTS index must be in its canonical empty state (no indexed content
+	// from a local device in the shared baseline).
+	if presentTables["fts5_index"] {
+		if err := validateEmptyBaselineFTS(d); err != nil {
+			return err
+		}
+	}
 	// Shared row filters: rows excluded from sync must never ship in a baseline.
 	for _, spec := range syncedTables {
 		if spec.where == "" || !presentTables[spec.name] {
@@ -245,6 +277,37 @@ func validateBaselineSchema(d *sql.DB, baseVersion int) error {
 			if bad > 0 {
 				return fmt.Errorf("baseline discussion_log contains %d rows with derived embedding_json", bad)
 			}
+		}
+	}
+	return nil
+}
+
+// validateEmptyBaselineFTS checks the FTS5 virtual table and its shadow
+// tables are in the canonical empty state produced by snapshot scrubbing.
+func validateEmptyBaselineFTS(d *sql.DB) error {
+	var n int
+	if err := d.QueryRow(`SELECT COUNT(*) FROM fts5_index`).Scan(&n); err != nil {
+		return fmt.Errorf("baseline fts5_index probe: %w", err)
+	}
+	if n != 0 {
+		return fmt.Errorf("baseline fts5_index contains %d rows, must be empty", n)
+	}
+	for _, tc := range []struct {
+		table string
+		want  int
+	}{
+		{"fts5_index_config", 1},
+		{"fts5_index_content", 0},
+		{"fts5_index_data", 2},
+		{"fts5_index_docsize", 0},
+		{"fts5_index_idx", 0},
+	} {
+		var c int
+		if err := d.QueryRow("SELECT COUNT(*) FROM " + quoteIdent(tc.table)).Scan(&c); err != nil {
+			return fmt.Errorf("baseline %s probe: %w", tc.table, err)
+		}
+		if c != tc.want {
+			return fmt.Errorf("baseline %s has %d rows, want canonical empty %d", tc.table, c, tc.want)
 		}
 	}
 	return nil
