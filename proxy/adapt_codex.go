@@ -40,22 +40,23 @@ func (a *CodexAdapter) ParseRequest(r *http.Request) (*UnifiedReq, error) {
 	}
 	u := a.toUnified(&req)
 	// Prefer the persistent hook-written session -> project mapping (session ID
-	// is attribution only, never authentication). Fall back to request paths
-	// and finally the proxy process project only when nothing else resolves.
+	// is attribution only, never authentication). Fall back to request paths.
+	// If nothing resolves (or the body mentions multiple projects), leave
+	// ProjectRoot empty so the emitter skips writing instead of guessing the
+	// proxy process project — an unattributable request must not be recorded
+	// into whichever project happens to be current.
 	if a.SessionID != "" {
 		if e, ok := sessionmap.Lookup(a.SessionID); ok && e.ProjectRoot != "" {
 			a.ProjectRoot = e.ProjectRoot
 			return u, nil
 		}
 	}
-	// If the body mentions multiple projects (ambiguous) leave ProjectRoot
-	// empty so the emitter skips writing instead of guessing.
 	if root, mixed := requestProjectRoots(body); mixed {
 		a.ProjectRoot = ""
 	} else if root != "" {
 		a.ProjectRoot = root
-	} else if a.ProjectRoot == "" {
-		a.ProjectRoot = currentInjectProject()
+	} else {
+		a.ProjectRoot = ""
 	}
 
 	return u, nil

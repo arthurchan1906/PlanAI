@@ -5,15 +5,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
-
-	"aipmc/u"
 )
 
 // =============================================================================
@@ -92,30 +88,7 @@ func startCapture(agent, method, path, model string, reqBody []byte, reqHeaders 
 	if len(captureLog) > maxCapture {
 		captureLog = captureLog[len(captureLog)-maxCapture:]
 	}
-	persistCaptureBody(id, reqBody)
 	return id
-}
-
-// persistCaptureBody writes the request body to disk when AIPMC_CAPTURE_DIR is
-// set. 8/18: capture 环形缓冲重启即失，P1/P2/P3 的 body 因此丢失，32768 断点
-// 无法追查；落盘用于复测时逐请求 diff 相邻 body（注入后、去重后）。仅调试
-// 取证用，默认关闭。
-func persistCaptureBody(id string, body []byte) {
-	dir := os.Getenv("AIPMC_CAPTURE_DIR")
-	if dir == "" {
-		return
-	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return
-	}
-	// 文件名带 pid：capture 序号在重启后重置，避免新实例覆盖旧实例证据
-	// （8/18 实测 cap_1..N 同名覆盖，P1/P2 时代证据即因重启丢失）。
-	path := filepath.Join(dir, fmt.Sprintf("%s_%d.json", id, os.Getpid()))
-	if err := os.WriteFile(path, body, 0o644); err != nil {
-		u.LogShared("CAPTURE", "persist_err id=%s err=%v", id, err)
-		return
-	}
-	u.LogShared("CAPTURE", "persist id=%s bytes=%d path=%s", id, len(body), path)
 }
 
 // Update the counters together so polling cannot see a partial result.
@@ -229,7 +202,7 @@ func handleCaptureList(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"captures":      list,
-		"dedup_enabled": dedupSwitchState() == "on",
+		"dedup_enabled": true,
 		"total":         total,
 		"page":          page,
 		"per_page":      perPage,
@@ -469,9 +442,9 @@ function renderCache(rows,enabled){
   card.title='按当前列表逐请求累计，同一历史可能重复计入。按每 2 个字符约 1 Token 粗估。';
   card.textContent='讨论去重 · '+rows.length+' 次请求';
   const value=document.createElement('strong');
-  value.textContent=enabled?counter(totals.blocks)+' 条':'已关闭';
+  value.textContent=counter(totals.blocks)+' 条';
   const detail=document.createElement('small');
-  detail.textContent=enabled?'节省 '+savings(totals):'AIPMC_DEDUP=0';
+  detail.textContent='节省 '+savings(totals);
   card.append(value,detail);
   root.append(card);
 }

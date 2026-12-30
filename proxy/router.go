@@ -20,6 +20,25 @@ type Route struct {
 	Auth      string // explicit auth mode from the model route ("none" strips inbound auth)
 }
 
+// RouteUnavailableError reports that a registered virtual model matches a
+// configured explicit route (gateway, or local/direct device_secret) that
+// cannot be served by this local proxy right now. Callers must fail closed
+// with an actionable error instead of falling back to the global upstream.
+type RouteUnavailableError struct {
+	Model    string
+	Provider string
+	Route    string
+	Auth     string
+	Reason   string
+}
+
+func (e *RouteUnavailableError) Error() string {
+	if e.Reason != "" {
+		return fmt.Sprintf("model %q route %s/%s (provider %s) is unavailable: %s", e.Model, e.Route, e.Auth, e.Provider, e.Reason)
+	}
+	return fmt.Sprintf("model %q route %s/%s (provider %s) is unavailable", e.Model, e.Route, e.Auth, e.Provider)
+}
+
 // ModelRouter resolves virtual model names to provider destinations.
 type ModelRouter struct {
 	registry *pmdb.ModelRegistry
@@ -67,49 +86,132 @@ func (r *ModelRouter) IsActive() bool {
 }
 
 // Resolve maps a virtual model + target protocol to a Route.
-// It iterates the model's Routes in priority order, picking the first route
-// whose provider has an API key in the credential store.
 //
-// If the router is not active, returns nil (caller falls back).
-// If the virtual model isn't found, returns nil.
-// If no route has a credential-store key, falls back to the first route
-// with any non-empty API key (from legacy env) or returns nil.
+// Routes with an explicit Route/Auth pair (R4 route/auth separation) are
+// chosen by their declared transport class instead of by "which provider has
+// a key in the credential store":
+//   - local/none         always selectable; no key attached; inbound auth stripped
+//   - local/device_secret needs the local encrypted credential (locked = unavailable)
+//   - direct/device_secret needs the local encrypted credential
+//   - gateway/device_session is served by aipmc-server, never resolved locally
 //
-// Strategy extension point: future per-request routing strategies
-// (e.g. "cheapest", "best-match") can be plugged in here before the
-// priority-ordered loop.
-func (r *ModelRouter) Resolve(virtualModel string, protocol string) *Route {
+// Legacy routes (Route and Auth both empty) keep the credential-driven
+// selection: first provider with a credential-store key, else first route with
+// an env key.
+//
+// Return values:
+//   - (nil, nil): router inactive or the model is not a registered virtual
+//     model — the caller keeps its legacy upstream path.
+//   - (route, nil): destination resolved.
+//   - (nil, *RouteUnavailableError): the model has an explicit route/auth
+//     configuration that cannot be served locally right now (gateway route,
+//     or a device_secret credential that is locked/missing). Callers must
+//     fail closed instead of silently sending the request to the global
+//     upstream.
+func (r *ModelRouter) Resolve(virtualModel string, protocol string) (*Route, error) {
 	if !r.IsActive() {
-		return nil
+		return nil, nil
 	}
 	reg := r.getRegistry()
 	store := pmdb.GetCredentialStore()
 
 	vm := reg.FindModel(virtualModel)
 	if vm == nil {
-		return nil
+		return nil, nil
 	}
 
-	// Try each route in priority order: pick the first one whose provider
-	// has an API key in the credential store.
-	var firstRoute *pmdb.ModelRoute
+	unavailable := func(rt *pmdb.ModelRoute, reason string) *RouteUnavailableError {
+		return &RouteUnavailableError{
+			Model: virtualModel, Provider: rt.Provider, Route: rt.Route, Auth: rt.Auth, Reason: reason,
+		}
+	}
+	var explicitErr *RouteUnavailableError
+	resolveRoute := func(rt *pmdb.ModelRoute, apiKey string) (*Route, error) {
+		route := r.buildRoute(reg, rt, protocol, apiKey)
+		if route == nil {
+			if explicitErr == nil {
+				explicitErr = unavailable(rt, "provider is not configured")
+			}
+			return nil, nil
+		}
+		return route, nil
+	}
+
+	var firstLegacy *pmdb.ModelRoute
 	for i := range vm.Routes {
 		rt := &vm.Routes[i]
-		if firstRoute == nil {
-			firstRoute = rt
+		if rt.Route != "" || rt.Auth != "" {
+			switch rt.Route {
+			case "gateway":
+				// Served by the remote gateway (aipmc-server), not by local
+				// provider keys; never fall back to the global upstream.
+				if explicitErr == nil {
+					explicitErr = unavailable(rt, "gateway route is served by aipmc-server and is not available in the local proxy")
+				}
+			case "local":
+				switch rt.Auth {
+				case "none":
+					if route, err := resolveRoute(rt, ""); err != nil || route != nil {
+						return route, err
+					}
+				case "device_secret":
+					if store != nil {
+						if k := store.Get(rt.Provider); k != "" {
+							if route, err := resolveRoute(rt, k); err != nil || route != nil {
+								return route, err
+							}
+							continue
+						}
+					}
+					if explicitErr == nil {
+						explicitErr = unavailable(rt, fmt.Sprintf("credential for provider %q is locked or missing", rt.Provider))
+					}
+				default:
+					if explicitErr == nil {
+						explicitErr = unavailable(rt, "unsupported auth mode")
+					}
+				}
+			case "direct":
+				if rt.Auth == "device_secret" {
+					if store != nil {
+						if k := store.Get(rt.Provider); k != "" {
+							if route, err := resolveRoute(rt, k); err != nil || route != nil {
+								return route, err
+							}
+							continue
+						}
+					}
+					if explicitErr == nil {
+						explicitErr = unavailable(rt, fmt.Sprintf("credential for provider %q is locked or missing", rt.Provider))
+					}
+				} else if explicitErr == nil {
+					explicitErr = unavailable(rt, "unsupported auth mode")
+				}
+			default:
+				if explicitErr == nil {
+					explicitErr = unavailable(rt, "unsupported route")
+				}
+			}
+			continue
+		}
+		if firstLegacy == nil {
+			firstLegacy = rt
 		}
 		// Check if the current credential profile has a key for this provider.
 		if store != nil && store.Get(rt.Provider) != "" {
-			return r.buildRoute(reg, rt, protocol, store.Get(rt.Provider))
+			return r.buildRoute(reg, rt, protocol, store.Get(rt.Provider)), nil
 		}
 	}
 
-	// No route has a key in the store. Fall back to the first route with
-	// a legacy (env-based) key, or the very first route.
-	if firstRoute != nil {
-		apiKey := reg.ResolveAPIKey(firstRoute.Provider)
+	// Legacy behavior: no legacy route had a store key; fall back to the first
+	// legacy route with an env key, or the very first one when the store is
+	// locked/unavailable (preserves pre-R4 keyless local usage).
+	if firstLegacy != nil {
+		apiKey := reg.ResolveAPIKey(firstLegacy.Provider)
 		if apiKey != "" || store == nil {
-			return r.buildRoute(reg, firstRoute, protocol, apiKey)
+			if route := r.buildRoute(reg, firstLegacy, protocol, apiKey); route != nil {
+				return route, nil
+			}
 		}
 	}
 
@@ -117,11 +219,16 @@ func (r *ModelRouter) Resolve(virtualModel string, protocol string) *Route {
 	if vm.Provider != "" {
 		prov := reg.FindProvider(vm.Provider)
 		if prov != nil {
-			return r.buildLegacyRoute(reg, vm, prov, protocol)
+			if route := r.buildLegacyRoute(reg, vm, prov, protocol); route != nil {
+				return route, nil
+			}
 		}
 	}
 
-	return nil
+	if explicitErr != nil {
+		return nil, explicitErr
+	}
+	return nil, nil
 }
 
 // buildRoute constructs a Route from a ModelRoute entry.

@@ -52,7 +52,7 @@ func TestClaudeNativeTurn(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
-	t.Setenv("AIPMC_INJECT", "0")
+	t.Setenv("PMAI_HOME", t.TempDir())
 	dir := filepath.Join(home, ".aipmc")
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		t.Fatal(err)

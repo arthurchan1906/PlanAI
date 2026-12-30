@@ -135,9 +135,10 @@ func TestLocalTokenSharedFile(t *testing.T) {
 	if again := LocalToken(); again != tok {
 		t.Fatalf("LocalToken not stable: %q vs %q", again, tok)
 	}
-	// Environment override wins.
+	// Environment token overrides are intentionally not supported; the shared
+	// 0600 file is the single source of truth.
 	t.Setenv("AIPMC_PROXY_TOKEN", "env-token-override")
-	if got := LocalToken(); got != "env-token-override" {
-		t.Fatalf("env override = %q", got)
+	if got := LocalToken(); got != tok {
+		t.Fatalf("env must not override LocalToken: got %q want %q", got, tok)
 	}
 }

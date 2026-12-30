@@ -35,7 +35,7 @@ func TestCopyUpstreamHeadersOverridesAllInboundAuth(t *testing.T) {
 
 	// auth=none strips every inbound auth header (local model without auth).
 	dst3 := http.Header{}
-	copyUpstreamHeadersWithAuth(dst3, src, "real-upstream-key", true)
+	copyUpstreamHeadersWithAuth(dst3, src, "real-upstream-key", true, true)
 	for _, h := range []string{"Authorization", "X-Api-Key", "X-Goog-Api-Key", "Cookie"} {
 		if v := dst3.Get(h); v != "" {
 			t.Fatalf("auth=none leaked %s: %q", h, v)
@@ -43,5 +43,19 @@ func TestCopyUpstreamHeadersOverridesAllInboundAuth(t *testing.T) {
 	}
 	if dst3.Get("Content-Type") != "application/json" {
 		t.Fatalf("auth=none Content-Type = %q", dst3.Get("Content-Type"))
+	}
+
+	// An inbound placeholder key is NOT a route-resolved key: when no route
+	// key was resolved, a real X-Api-Key sent alongside Authorization must be
+	// preserved instead of overwritten with the placeholder bearer token.
+	dst4 := http.Header{}
+	copyUpstreamHeadersWithAuth(dst4, src, "placeholder-bearer", false, false)
+	if dst4.Get("Authorization") != "Bearer local" || dst4.Get("X-Api-Key") != "local" {
+		t.Fatalf("inbound auth overwritten without route key: %v", dst4)
+	}
+	dst5 := http.Header{}
+	copyUpstreamHeadersWithAuth(dst5, src, "route-key", false, true)
+	if dst5.Get("Authorization") != "Bearer route-key" || dst5.Get("X-Api-Key") != "route-key" || dst5.Get("Cookie") != "" {
+		t.Fatalf("route key did not override inbound auth: %v", dst5)
 	}
 }

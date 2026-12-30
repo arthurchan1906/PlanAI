@@ -21,8 +21,7 @@ func isolateUsage(t *testing.T) {
 	t.Cleanup(func() { usageHome = prev })
 	t.Setenv("USERPROFILE", home)
 	t.Setenv("HOME", home)
-	t.Setenv("AIPMC_PROXY_TOKEN", "test-secret")
-	t.Setenv("AIPMC_INJECT", "0")
+	t.Setenv("PMAI_HOME", t.TempDir())
 }
 
 func TestHourlyRetentionAndConcurrency(t *testing.T) {

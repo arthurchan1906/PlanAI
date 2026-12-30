@@ -3,6 +3,7 @@ package proxy
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -83,7 +84,9 @@ func unifiedToOpenAI(req *UnifiedReq) *OpenAIRequest {
 // resolveVirtualRoute applies virtual model routing to the request URL, body, and API key.
 // It modifies url, bodyJSON, and apiKey in-place. When virtual routing is inactive
 // or the model is unknown, the parameters are left unchanged.
-func resolveVirtualRoute(virtualModel, endpoint, agent string, bodyJSON []byte, apiKey *string) (url string, body []byte, auth string) {
+// keyFromRoute reports whether apiKey was replaced by a route-resolved key
+// (callers must not treat the agent's inbound placeholder key as authoritative).
+func resolveVirtualRoute(virtualModel, endpoint, agent string, bodyJSON []byte, apiKey *string) (url string, body []byte, auth string, keyFromRoute bool, err error) {
 	url = loadCfg().upstreamURL + "/" + endpoint
 	body = bodyJSON
 
@@ -101,7 +104,11 @@ func resolveVirtualRoute(virtualModel, endpoint, agent string, bodyJSON []byte, 
 	if router == nil || !router.IsActive() {
 		return
 	}
-	route := router.Resolve(virtualModel, "openai")
+	route, rerr := router.Resolve(virtualModel, "openai")
+	if rerr != nil {
+		err = rerr
+		return
+	}
 	if route == nil {
 		return
 	}
@@ -110,8 +117,28 @@ func resolveVirtualRoute(virtualModel, endpoint, agent string, bodyJSON []byte, 
 	auth = route.Auth
 	if route.APIKey != "" {
 		*apiKey = route.APIKey
+		keyFromRoute = true
 	}
 	return
+}
+
+// stripInboundAuthHeaders removes every credential-bearing header an agent
+// might send so it is never leaked to a local (auth=none) or key-overridden
+// upstream.
+func stripInboundAuthHeaders(h http.Header) {
+	for _, k := range []string{"Authorization", "X-Api-Key", "X-Goog-Api-Key", "Cookie", "Proxy-Authorization"} {
+		h.Del(k)
+	}
+}
+
+// upstreamErrorStatus maps route-resolution failures to 503 (fail closed with
+// an actionable diagnostic) and other upstream failures to 502.
+func upstreamErrorStatus(err error) int {
+	var re *RouteUnavailableError
+	if errors.As(err, &re) {
+		return http.StatusServiceUnavailable
+	}
+	return http.StatusBadGateway
 }
 
 // copyUpstreamHeaders copies headers from the original agent request to the
@@ -119,32 +146,37 @@ func resolveVirtualRoute(virtualModel, endpoint, agent string, bodyJSON []byte, 
 // When apiKey is non-empty, it overrides Authorization with the real key.
 // When src is nil, only Content-Type and Authorization (if apiKey) are set.
 func copyUpstreamHeaders(dst http.Header, src http.Header, apiKey string) {
-	copyUpstreamHeadersWithAuth(dst, src, apiKey, false)
+	copyUpstreamHeadersWithAuth(dst, src, apiKey, false, apiKey != "")
 }
 
 // copyUpstreamHeadersWithAuth is copyUpstreamHeaders with an explicit
 // auth-none mode: authNone strips every inbound auth header (placeholders such
 // as Authorization: Bearer local / X-Api-Key) and sends no upstream auth.
-func copyUpstreamHeadersWithAuth(dst http.Header, src http.Header, apiKey string, authNone bool) {
+// routeKey reports whether apiKey was resolved from a route; only then does it
+// override inbound auth headers. When false, inbound auth is preserved as-is
+// (an inbound placeholder must never overwrite a real X-Api-Key).
+func copyUpstreamHeadersWithAuth(dst http.Header, src http.Header, apiKey string, authNone, routeKey bool) {
 	dst.Set("Content-Type", "application/json")
 	if authNone {
+		stripInboundAuthHeaders(dst)
 		return
 	}
 	if src == nil {
-		if apiKey != "" {
+		if apiKey != "" && routeKey {
 			dst.Set("Authorization", "Bearer "+apiKey)
 		}
 		return
 	}
-	if apiKey != "" {
+	if apiKey != "" && routeKey {
 		// Route resolved a real key — override every inbound auth header with
 		// it (Anthropic-compatible upstreams may read X-Api-Key instead of
 		// Authorization; forwarding the agent's placeholder would leak it and
 		// cause 401s).
+		stripInboundAuthHeaders(dst)
 		dst.Set("Authorization", "Bearer "+apiKey)
 		dst.Set("X-Api-Key", apiKey)
 	} else {
-		// No resolved key — forward the agent's own auth headers as-is.
+		// No route-resolved key — forward the agent's own auth headers as-is.
 		if auth := src.Get("Authorization"); auth != "" {
 			dst.Set("Authorization", auth)
 		}
@@ -154,22 +186,28 @@ func copyUpstreamHeadersWithAuth(dst http.Header, src http.Header, apiKey string
 	}
 }
 
-func prepareChatUpstream(virtualModel, endpoint, agent string, body any, apiKey *string) (string, []byte, string) {
+func prepareChatUpstream(virtualModel, endpoint, agent string, body any, apiKey *string) (string, []byte, string, bool, error) {
 	bodyJSON, _ := json.Marshal(body)
-	url, bodyJSON, auth := resolveVirtualRoute(virtualModel, endpoint, agent, bodyJSON, apiKey)
+	url, bodyJSON, auth, keyFromRoute, err := resolveVirtualRoute(virtualModel, endpoint, agent, bodyJSON, apiKey)
+	if err != nil {
+		return "", nil, "", false, err
+	}
 	if bytes.Contains(bodyJSON, []byte(`"tools"`)) && useDeepSeekPrefix(peekModel(bodyJSON)) {
 		bodyJSON = deepSeekPrefix(bodyJSON, "")
 	}
-	return url, bodyJSON, auth
+	return url, bodyJSON, auth, keyFromRoute, nil
 }
 
 // forwardToUpstream sends a non-streaming POST request to the upstream endpoint.
 // origReq is the original agent request, used to copy relevant headers.
 func forwardToUpstream(endpoint string, body any, apiKey string, virtualModel, agent string, origReq *http.Request) ([]byte, error) {
-	url, bodyJSON, auth := prepareChatUpstream(virtualModel, endpoint, agent, body, &apiKey)
+	url, bodyJSON, auth, routeKey, err := prepareChatUpstream(virtualModel, endpoint, agent, body, &apiKey)
+	if err != nil {
+		return nil, err
+	}
 
 	req, _ := http.NewRequest("POST", url, strings.NewReader(string(bodyJSON)))
-	copyUpstreamHeadersWithAuth(req.Header, origReq.Header, apiKey, auth == "none")
+	copyUpstreamHeadersWithAuth(req.Header, origReq.Header, apiKey, auth == "none", routeKey)
 	resp, err := upstreamHTTPClient.Do(req)
 	if err != nil {
 		return nil, err
@@ -192,7 +230,10 @@ func forwardToUpstream(endpoint string, body any, apiKey string, virtualModel, a
 // The caller MUST close the returned body when done.
 // origReq is the original agent request, used to copy relevant headers.
 func forwardToUpstreamStream(endpoint string, body any, apiKey string, virtualModel, agent string, origReq *http.Request) (io.ReadCloser, error) {
-	url, bodyJSON, auth := prepareChatUpstream(virtualModel, endpoint, agent, body, &apiKey)
+	url, bodyJSON, auth, routeKey, err := prepareChatUpstream(virtualModel, endpoint, agent, body, &apiKey)
+	if err != nil {
+		return nil, err
+	}
 
 	original := bodyJSON
 	// Chat Completions only sends final usage when requested. Preserve
@@ -205,7 +246,7 @@ func forwardToUpstreamStream(endpoint string, body any, apiKey string, virtualMo
 		if err != nil {
 			return nil, err
 		}
-		copyUpstreamHeadersWithAuth(req.Header, origReq.Header, apiKey, auth == "none")
+		copyUpstreamHeadersWithAuth(req.Header, origReq.Header, apiKey, auth == "none", routeKey)
 		resp, err := upstreamHTTPClient.Do(req)
 		if err != nil {
 			return nil, err

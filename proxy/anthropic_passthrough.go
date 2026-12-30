@@ -29,7 +29,12 @@ func handleAnthropicPassthrough(w http.ResponseWriter, r *http.Request) {
 	var route *Route
 	if router := loadCfg().router; router != nil && router.IsActive() {
 		if peekedModel != "" {
-			route = router.Resolve(peekedModel, "anthropic")
+			var rerr error
+			route, rerr = router.Resolve(peekedModel, "anthropic")
+			if rerr != nil {
+				http.Error(w, rerr.Error(), upstreamErrorStatus(rerr))
+				return
+			}
 		}
 	}
 	if route != nil {
@@ -87,9 +92,11 @@ func handleAnthropicPassthrough(w http.ResponseWriter, r *http.Request) {
 	// Code's "gzip, deflate, br, zstd" makes upstream return zstd-compressed SSE,
 	// so capture records binary garbage and usage parsing reads 0 tokens.
 	proxyReq.Header.Set("Accept-Encoding", "identity")
-	if apiKey != "" {
-		proxyReq.Header.Del("X-Api-Key")
-		proxyReq.Header.Del("Authorization")
+	if route != nil && route.Auth == "none" {
+		// Explicit local/none route: never forward inbound agent credentials.
+		stripInboundAuthHeaders(proxyReq.Header)
+	} else if apiKey != "" {
+		stripInboundAuthHeaders(proxyReq.Header)
 		proxyReq.Header.Set("X-Api-Key", apiKey)
 		proxyReq.Header.Set("Authorization", "Bearer "+apiKey)
 	}

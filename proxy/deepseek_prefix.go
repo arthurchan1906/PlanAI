@@ -3,13 +3,12 @@ package proxy
 import (
 	"bytes"
 	"encoding/json"
-	"os"
 	"slices"
 	"strings"
 )
 
 func useDeepSeekPrefix(model string) bool {
-	return strings.HasPrefix(strings.ToLower(model), "deepseek-") && os.Getenv("AIPMC_DEEPSEEK_PREFIX") != "0"
+	return strings.HasPrefix(strings.ToLower(model), "deepseek-")
 }
 
 // Only native Responses receives a block. Keep it out of instructions and

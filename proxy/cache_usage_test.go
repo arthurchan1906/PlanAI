@@ -13,7 +13,7 @@ func TestAnthropicPassthroughRequestsIdentityEncoding(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
-	t.Setenv("AIPMC_INJECT", "0")
+	t.Setenv("PMAI_HOME", t.TempDir())
 
 	var acceptEncoding string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

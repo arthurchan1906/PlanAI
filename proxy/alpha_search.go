@@ -21,7 +21,12 @@ func handleAlphaSearch(w http.ResponseWriter, r *http.Request, body []byte) {
 	}
 	var route *Route
 	if router := loadCfg().router; router != nil && model != "" && router.ShouldPassthroughResponses(model) {
-		route = router.Resolve(model, "responses")
+		var rerr error
+		route, rerr = router.Resolve(model, "responses")
+		if rerr != nil {
+			http.Error(w, rerr.Error(), upstreamErrorStatus(rerr))
+			return
+		}
 	}
 	if route == nil || DeepSeekCodexModel(route.RealModel) == nil {
 		http.Error(w, "Alpha Search requires a DeepSeek Responses route", 400)
@@ -35,10 +40,12 @@ func handleAlphaSearch(w http.ResponseWriter, r *http.Request, body []byte) {
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
-	if route.APIKey != "" {
-		req.Header.Set("Authorization", "Bearer "+route.APIKey)
-	} else if auth := r.Header.Get("Authorization"); auth != "" {
-		req.Header.Set("Authorization", auth)
+	if route.Auth != "none" {
+		if route.APIKey != "" {
+			req.Header.Set("Authorization", "Bearer "+route.APIKey)
+		} else if auth := r.Header.Get("Authorization"); auth != "" {
+			req.Header.Set("Authorization", auth)
+		}
 	}
 	resp, err := upstreamHTTPClient.Do(req)
 	if err != nil {

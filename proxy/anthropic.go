@@ -455,7 +455,7 @@ func handleAnthropicNonStream(w http.ResponseWriter, req *AnthropicRequest, mode
 	respBody, err := forwardToUpstream("chat/completions", chatReq, apiKey, "", "claude", r)
 	if err != nil {
 		log.Printf("[ANTHROPIC] ERROR upstream: %v", err)
-		http.Error(w, err.Error(), http.StatusBadGateway)
+		http.Error(w, err.Error(), upstreamErrorStatus(err))
 		return
 	}
 
@@ -478,7 +478,7 @@ func handleAnthropicStream(w http.ResponseWriter, req *AnthropicRequest, model, 
 	respBody, err := forwardToUpstreamStream("chat/completions", chatReq, apiKey, "", "claude", r)
 	if err != nil {
 		log.Printf("[ANTHROPIC] ERROR upstream stream: %v", err)
-		http.Error(w, err.Error(), http.StatusBadGateway)
+		http.Error(w, err.Error(), upstreamErrorStatus(err))
 		return
 	}
 	defer respBody.Close()

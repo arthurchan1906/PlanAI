@@ -231,7 +231,9 @@ func (e *CodexEmitter) Done(finishReason string, usage *UnifiedUsage) {
 		// another project's discussion DB.
 		if text != "" && e.projectRoot != "" {
 			meta := fmt.Sprintf(`{"_type":"proxy_capture","source":"codex_proxy"}`)
-			store.LogDiscussionForProject(e.projectRoot, e.sessionID, "assistant", "codex-cli", text, meta)
+			if _, err := store.LogDiscussionForProject(e.projectRoot, e.sessionID, "assistant", "codex-cli", text, meta); err != nil {
+				log.Printf("[CODEX_EMIT] discussion capture failed project=%s session=%s: %v", e.projectRoot, e.sessionID, err)
+			}
 		}
 	}
 

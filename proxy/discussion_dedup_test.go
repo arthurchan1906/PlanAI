@@ -258,8 +258,7 @@ func TestDedupeCodexMCPWrapper(t *testing.T) {
 	}
 }
 
-func TestDedupeRequestBodySwitch(t *testing.T) {
-	// AIPMC_DEDUP=0 关闭。
+func TestDedupeRequestBody(t *testing.T) {
 	wrapped := func() string {
 		mcpJSON, _ := json.Marshal([]map[string]string{{"type": "text", "text": "讨论记录: 2 条\n\n" + blockA + blockB}})
 		return "Wall time: 0.0039 seconds\nOutput:\n" + string(mcpJSON)
@@ -273,20 +272,9 @@ func TestDedupeRequestBodySwitch(t *testing.T) {
 	}
 	body, _ := json.Marshal(payload)
 
-	t.Setenv("AIPMC_DEDUP", "0")
-	if out, _ := dedupeRequestBody(body, "codex"); !bytes.Equal(out, body) {
-		t.Fatal("AIPMC_DEDUP=0: body must pass through unchanged")
-	}
-	t.Setenv("AIPMC_DEDUP", "")
-	if out, stats := dedupeRequestBody(body, "codex"); bytes.Equal(out, body) || !stats.Enabled || stats.Blocks != 2 || stats.Chars <= 0 {
-		t.Fatal("default should collapse identical tool output and record savings")
-	}
-	t.Setenv("AIPMC_DEDUP", "1")
-	if out, _ := dedupeRequestBody(body, "codex"); bytes.Equal(out, body) {
-		t.Fatal("AIPMC_DEDUP=1: dedup must run and rewrite the body")
-	}
-	if dedupSwitchState() != "on" {
-		t.Fatalf("dedupSwitchState with AIPMC_DEDUP=1 = %q, want on", dedupSwitchState())
+	out, stats := dedupeRequestBody(body, "codex")
+	if bytes.Equal(out, body) || !stats.Enabled || stats.Blocks != 2 || stats.Chars <= 0 {
+		t.Fatal("dedup should collapse identical tool output and record savings")
 	}
 }
 
@@ -307,8 +295,6 @@ func TestDiscussionDedupKeepsChangesAndUserText(t *testing.T) {
 }
 
 func TestDedupCaptureSummaryAndDetail(t *testing.T) {
-	t.Setenv("AIPMC_CAPTURE_DIR", "")
-	t.Setenv("AIPMC_DEDUP", "1")
 	original := "讨论记录: 2 条\n\n" + blockA + blockA
 	body, _ := json.Marshal(map[string]any{"messages": []any{map[string]string{"role": "tool", "content": original}}})
 	body = bytes.ReplaceAll(body, []byte("讨论记录"), []byte(`\u8ba8\u8bba\u8bb0\u5f55`))

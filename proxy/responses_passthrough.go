@@ -30,8 +30,17 @@ func handleResponsesPassthrough(w http.ResponseWriter, r *http.Request, block st
 	var route *Route
 	if router := loadCfg().router; router != nil && router.IsActive() {
 		if peekedModel != "" {
-			route = router.Resolve(peekedModel, "responses")
+			var rerr error
+			route, rerr = router.Resolve(peekedModel, "responses")
+			if rerr != nil {
+				http.Error(w, rerr.Error(), upstreamErrorStatus(rerr))
+				return
+			}
 		}
+	}
+	auth := ""
+	if route != nil {
+		auth = route.Auth
 	}
 	if route != nil {
 		body = replaceModelInBody(body, route.RealModel)
@@ -76,7 +85,7 @@ func handleResponsesPassthrough(w http.ResponseWriter, r *http.Request, block st
 	}
 
 	if isStreamingResponses(body) {
-		handleResponsesPassthroughStream(w, r, body, targetURL, apiKey, capID, effectiveModelName, startTime, agent, aliases)
+		handleResponsesPassthroughStream(w, r, body, targetURL, apiKey, auth, capID, effectiveModelName, startTime, agent, aliases)
 		return
 	}
 
@@ -89,9 +98,10 @@ func handleResponsesPassthrough(w http.ResponseWriter, r *http.Request, block st
 	proxyReq.Header = r.Header.Clone()
 	// Keep upstream responses uncompressed so SSE capture and usage parsing see plaintext.
 	proxyReq.Header.Set("Accept-Encoding", "identity")
-	if apiKey != "" {
-		proxyReq.Header.Del("X-Api-Key")
-		proxyReq.Header.Del("Authorization")
+	if auth == "none" {
+		stripInboundAuthHeaders(proxyReq.Header)
+	} else if apiKey != "" {
+		stripInboundAuthHeaders(proxyReq.Header)
 		proxyReq.Header.Set("Authorization", "Bearer "+apiKey)
 	}
 	resp, err := upstreamHTTPClient.Do(proxyReq)
@@ -137,7 +147,7 @@ func isStreamingResponses(body []byte) bool {
 }
 
 // handleResponsesPassthroughStream 字节级 SSE 透传 streaming 响应。
-func handleResponsesPassthroughStream(w http.ResponseWriter, r *http.Request, body []byte, targetURL, apiKey, capID string, model string, startTime time.Time, agent string, aliases codexToolAliases) {
+func handleResponsesPassthroughStream(w http.ResponseWriter, r *http.Request, body []byte, targetURL, apiKey, auth, capID string, model string, startTime time.Time, agent string, aliases codexToolAliases) {
 	sessionID := extractSessionID(body, r.Header)
 	proxyReq, err := http.NewRequest(r.Method, targetURL, bytes.NewReader(body))
 	if err != nil {
@@ -149,9 +159,10 @@ func handleResponsesPassthroughStream(w http.ResponseWriter, r *http.Request, bo
 	if len(aliases) > 0 {
 		proxyReq.Header.Set("Accept-Encoding", "identity")
 	}
-	if apiKey != "" {
-		proxyReq.Header.Del("X-Api-Key")
-		proxyReq.Header.Del("Authorization")
+	if auth == "none" {
+		stripInboundAuthHeaders(proxyReq.Header)
+	} else if apiKey != "" {
+		stripInboundAuthHeaders(proxyReq.Header)
 		proxyReq.Header.Set("Authorization", "Bearer "+apiKey)
 	}
 	resp, err := upstreamHTTPClient.Do(proxyReq)

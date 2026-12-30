@@ -469,6 +469,21 @@ func (r *ModelRegistry) Validate() error {
 			if r.FindProvider(rt.Provider) == nil {
 				return fmt.Errorf("model %s route references unknown provider: %s", m.ID, rt.Provider)
 			}
+			// Explicit route/auth separation (design §13): only the four
+			// declared combinations are valid; route and auth must be set
+			// together (both empty keeps the legacy credential-driven route).
+			if rt.Route != "" || rt.Auth != "" {
+				switch {
+				case rt.Route == "" || rt.Auth == "":
+					return fmt.Errorf("model %s route %s: route and auth must be set together", m.ID, rt.Provider)
+				case rt.Route == "local" && rt.Auth == "none",
+					rt.Route == "local" && rt.Auth == "device_secret",
+					rt.Route == "gateway" && rt.Auth == "device_session",
+					rt.Route == "direct" && rt.Auth == "device_secret":
+				default:
+					return fmt.Errorf("model %s route %s: unsupported route/auth combination %s/%s", m.ID, rt.Provider, rt.Route, rt.Auth)
+				}
+			}
 		}
 	}
 	seenProviders := map[string]bool{}

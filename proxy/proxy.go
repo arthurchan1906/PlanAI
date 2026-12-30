@@ -30,9 +30,10 @@ import (
 )
 
 // proxyToken can be overridden in tests. Production code resolves the shared
-// local management token via LocalToken(): AIPMC_PROXY_TOKEN env or the 0600
-// file ~/.aipmc/proxy.token (created on first use), so that `aipmc serve`,
-// `aipmc proxy` and CLI/API forwarders in other processes agree on one token.
+// local management token via LocalToken(): the 0600 file ~/.aipmc/proxy.token
+// (created on first use), so that `aipmc serve`, `aipmc proxy` and CLI/API
+// forwarders in other processes agree on one token. Environment overrides are
+// not supported.
 var proxyToken = ""
 
 // LocalToken returns the shared local management token guarding /__proxy/*
@@ -40,9 +41,6 @@ var proxyToken = ""
 func LocalToken() string {
 	if proxyToken != "" {
 		return proxyToken
-	}
-	if v := strings.TrimSpace(os.Getenv("AIPMC_PROXY_TOKEN")); v != "" {
-		return v
 	}
 	home, _ := os.UserHomeDir()
 	path := filepath.Join(home, ".aipmc", "proxy.token")
@@ -204,7 +202,7 @@ func Run(opts Options) error {
 	os.WriteFile(pidPath, []byte(strconv.Itoa(os.Getpid())), 0644)
 	defer os.Remove(pidPath)
 
-	u.LogShared("BOOT", "component=proxy version=%s pid=%d upstream=%s dedup=%s inject=%s", u.BuildVersion, os.Getpid(), loadCfg().upstreamURL, dedupSwitchState(), injectSwitchState())
+	u.LogShared("BOOT", "component=proxy version=%s pid=%d upstream=%s", u.BuildVersion, os.Getpid(), loadCfg().upstreamURL)
 	log.Printf("[PROXY] listening on %s, upstream=%s", addr, loadCfg().upstreamURL)
 	return http.Serve(ln, h)
 }
@@ -1005,8 +1003,8 @@ func handleUnifiedNonStream(w http.ResponseWriter, r *http.Request, adapter Prot
 	respBody, err := forwardToUpstream("chat/completions", openaiReq, apiKey, req.VirtualModel, agent, r)
 	if err != nil {
 		log.Printf("[UNIFIED] ERROR upstream: %v", err)
-		finishCapture(capID, http.StatusBadGateway, time.Since(startTime), nil, err.Error(), "")
-		http.Error(w, err.Error(), http.StatusBadGateway)
+		finishCapture(capID, upstreamErrorStatus(err), time.Since(startTime), nil, err.Error(), "")
+		http.Error(w, err.Error(), upstreamErrorStatus(err))
 		return
 	}
 
@@ -1123,8 +1121,8 @@ func handleUnifiedStream(w http.ResponseWriter, r *http.Request, adapter Protoco
 	respBody, err := forwardToUpstreamStream("chat/completions", openaiReq, apiKey, req.VirtualModel, agent, r)
 	if err != nil {
 		log.Printf("[UNIFIED] ERROR upstream stream: %v", err)
-		finishCapture(capID, http.StatusBadGateway, time.Since(startTime), nil, err.Error(), "")
-		http.Error(w, err.Error(), http.StatusBadGateway)
+		finishCapture(capID, upstreamErrorStatus(err), time.Since(startTime), nil, err.Error(), "")
+		http.Error(w, err.Error(), upstreamErrorStatus(err))
 		return
 	}
 	defer respBody.Close()
@@ -1246,8 +1244,8 @@ func handleOpenAIChatPassthrough(w http.ResponseWriter, r *http.Request) {
 		respBytes, err := forwardToUpstream("chat/completions", reqBody, apiKey, virtualModel, agent, r)
 		if err != nil {
 			log.Printf("[OPENAICHAT] ERROR upstream: %v", err)
-			finishCapture(capID, http.StatusBadGateway, time.Since(startTime), nil, "", "")
-			http.Error(w, err.Error(), http.StatusBadGateway)
+			finishCapture(capID, upstreamErrorStatus(err), time.Since(startTime), nil, "", "")
+			http.Error(w, err.Error(), upstreamErrorStatus(err))
 			return
 		}
 
@@ -1265,8 +1263,8 @@ func handleOpenAIChatPassthrough(w http.ResponseWriter, r *http.Request) {
 	respBody, err := forwardToUpstreamStream("chat/completions", reqBody, apiKey, virtualModel, agent, r)
 	if err != nil {
 		log.Printf("[OPENAICHAT] ERROR upstream stream: %v", err)
-		finishCapture(capID, http.StatusBadGateway, time.Since(startTime), nil, "", "")
-		http.Error(w, err.Error(), http.StatusBadGateway)
+		finishCapture(capID, upstreamErrorStatus(err), time.Since(startTime), nil, "", "")
+		http.Error(w, err.Error(), upstreamErrorStatus(err))
 		return
 	}
 	defer respBody.Close()

@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"os"
 	"regexp"
 	"strings"
 	"unicode/utf8"
@@ -461,10 +460,7 @@ func dedupeTextWithSeen(text string, seen map[string]bool) (string, int, int) {
 // forwarding, logging [DEDUP] only when duplicates were actually collapsed
 // (keeps steady-state logs quiet). Returns the (possibly rewritten) body.
 func dedupeRequestBody(rawBody []byte, agent string) ([]byte, dedupStats) {
-	stats := dedupStats{Enabled: dedupSwitchState() == "on"}
-	if !stats.Enabled {
-		return rawBody, stats
-	}
+	stats := dedupStats{Enabled: true}
 	db, blocks, saved := DedupeDiscussionContent(rawBody, agent)
 	if blocks > 0 {
 		stats.Blocks, stats.Chars = blocks, saved
@@ -482,12 +478,4 @@ type dedupStats struct {
 // dedupSummary formats the [DEDUP] observability log line.
 func dedupSummary(agent string, blocks, saved int) string {
 	return fmt.Sprintf("agent=%s blocks=%d saved_chars=%d", agent, blocks, saved)
-}
-
-// dedupSwitchState 返回 AIPMC_DEDUP 开关状态，用于 BOOT 日志核验。
-func dedupSwitchState() string {
-	if os.Getenv("AIPMC_DEDUP") != "0" {
-		return "on"
-	}
-	return "off"
 }

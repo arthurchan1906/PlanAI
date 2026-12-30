@@ -224,7 +224,6 @@ func TestInjectSessionContextClaudeHeader(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PMAI_HOME", dir)
-	t.Setenv("AIPMC_INJECT", "1")
 	if _, err := pmdb.Bootstrap(); err != nil {
 		t.Fatalf("Bootstrap: %v", err)
 	}
@@ -326,22 +325,6 @@ func TestBuildContextBlockFileAssocSubBudget(t *testing.T) {
 	}
 	if len(block) > maxInjectChars {
 		t.Fatalf("block %d exceeds cap %d", len(block), maxInjectChars)
-	}
-}
-
-func TestInjectSwitchDisabled(t *testing.T) {
-	// A/B 开关：AIPMC_INJECT=0 时必须原样透传，不触碰 DB。
-	body := []byte(`{"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"看下 proxy/discussion_dedup.go"}]}],"instructions":"You are a coding agent"}`)
-	t.Setenv("AIPMC_INJECT", "0")
-	if out := InjectSessionContext(body, "codex", nil); !bytes.Equal(out, body) {
-		t.Fatal("AIPMC_INJECT=0: body must pass through unchanged")
-	}
-	if injectSwitchState() != "off" {
-		t.Fatalf("injectSwitchState with AIPMC_INJECT=0 = %q, want off", injectSwitchState())
-	}
-	t.Setenv("AIPMC_INJECT", "1")
-	if injectSwitchState() != "on" {
-		t.Fatalf("injectSwitchState with AIPMC_INJECT=1 = %q, want on", injectSwitchState())
 	}
 }
 
@@ -472,7 +455,6 @@ func TestInjectSameContentStillInjectsBlock(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PMAI_HOME", dir)
-	t.Setenv("AIPMC_INJECT", "1")
 	// 先 Bootstrap 建库（避免注入写库失败在测试中产生 write_err 日志噪音）
 	if _, err := pmdb.Bootstrap(); err != nil {
 		t.Fatalf("Bootstrap: %v", err)
@@ -508,7 +490,6 @@ func TestInjectWritesInjectLog(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PMAI_HOME", dir)
-	t.Setenv("AIPMC_INJECT", "1")
 	// 先 Bootstrap 建库（inject_log 表依赖 schema v4）
 	if _, err := pmdb.Bootstrap(); err != nil {
 		t.Fatalf("Bootstrap: %v", err)
@@ -938,7 +919,6 @@ func TestInjectRejectsForeignProject(t *testing.T) {
 	root := t.TempDir()
 	t.Cleanup(pmdb.ResetSharedForTest)
 	a, b := filepath.Join(root, "A"), filepath.Join(root, "B")
-	t.Setenv("AIPMC_INJECT", "1")
 	if err := os.MkdirAll(filepath.Join(b, ".pmai"), 0700); err != nil {
 		t.Fatal(err)
 	}

@@ -223,11 +223,6 @@ func InjectSessionContext(body []byte, agent string, header http.Header) []byte 
 }
 
 func sessionContextBlock(body []byte, agent string, header http.Header) string {
-	// A/B 开关（8/17 实验）：AIPMC_INJECT=0 关闭注入，默认开启（生产不变）。
-	// 关闭用于隔离「注入 SP 抖动」对 deepseek prefix cache 的独立影响。
-	if os.Getenv("AIPMC_INJECT") == "0" {
-		return ""
-	}
 	proj := injectProjectForRequest(body)
 	if proj == "" || proj != currentInjectProject() {
 		u.LogShared("INJECT", "skip agent=%s reason=project_mismatch", agent)
@@ -1299,12 +1294,4 @@ func injectOpenAI(body []byte, block string) []byte {
 	raw["messages"] = messages
 	b, _ := json.Marshal(raw)
 	return b
-}
-
-// injectSwitchState 返回 AIPMC_INJECT 开关状态，用于 BOOT 日志核验。
-func injectSwitchState() string {
-	if os.Getenv("AIPMC_INJECT") == "0" {
-		return "off"
-	}
-	return "on"
 }
