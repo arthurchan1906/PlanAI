@@ -30,3 +30,19 @@ func TestParseUpstreamSSEEmitsErrorOnOverlongLine(t *testing.T) {
 		t.Fatal("overlong SSE line must surface a StreamError (not a silent stop)")
 	}
 }
+
+func TestParseUpstreamSSEEmitsErrorOnMissingTerminator(t *testing.T) {
+	stream := "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n"
+	sawError, sawDone := false, false
+	for ev := range parseUpstreamSSE(strings.NewReader(stream)) {
+		if ev.Type == StreamError {
+			sawError = true
+		}
+		if ev.Type == StreamDone {
+			sawDone = true
+		}
+	}
+	if !sawError || sawDone {
+		t.Fatalf("sawError=%v sawDone=%v; truncated stream must not look like a normal Done", sawError, sawDone)
+	}
+}

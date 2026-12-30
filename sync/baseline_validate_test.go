@@ -142,6 +142,39 @@ func TestValidateBaselineSchemaRejectsHiddenAndConstraintSmuggling(t *testing.T)
 	}
 }
 
+func TestValidateBaselineSchemaRejectsExtraIndexAndLegacyDefault(t *testing.T) {
+	// An extra explicit index is schema smuggling (writes may start failing).
+	d := newCanonicalBaselineDB(t)
+	if _, err := d.Exec(`CREATE UNIQUE INDEX evil_idx ON tasks(title)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateBaselineSchema(d, SchemaVersion); err == nil || !strings.Contains(err.Error(), "unexpected index") {
+		t.Fatalf("err = %v, want unexpected index rejection", err)
+	}
+	// Legacy user_version must not bypass default-value tampering.
+	d2 := newCanonicalBaselineDB(t)
+	if _, err := d2.Exec(`DROP TABLE tasks`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d2.Exec(`CREATE TABLE tasks (id TEXT PRIMARY KEY, title TEXT NOT NULL, status TEXT NOT NULL, priority TEXT NOT NULL, phase TEXT NOT NULL, acceptance_json TEXT NOT NULL, related_docs_json TEXT NOT NULL, related_decisions_json TEXT NOT NULL, last_note TEXT NOT NULL, updated_at TEXT NOT NULL, roadmap_id TEXT, plan_id TEXT, created_at TEXT NOT NULL DEFAULT 'EVIL')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateBaselineSchema(d2, 10); err == nil || !strings.Contains(err.Error(), "column") {
+		t.Fatalf("err = %v, want default-value mismatch", err)
+	}
+	// A foreign-key action changed (ON DELETE CASCADE) must be detected.
+	d3 := newCanonicalBaselineDB(t)
+	if _, err := d3.Exec(`DROP TABLE bugs`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d3.Exec(`CREATE TABLE bugs (id TEXT PRIMARY KEY, title TEXT NOT NULL, description TEXT NOT NULL, severity TEXT NOT NULL, status TEXT NOT NULL, commit_id TEXT, task_id TEXT, error TEXT NOT NULL DEFAULT '', files TEXT NOT NULL DEFAULT '', root_cause TEXT NOT NULL DEFAULT '', fix TEXT NOT NULL DEFAULT '', tags TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL, FOREIGN KEY(commit_id) REFERENCES commits(id) ON DELETE CASCADE, FOREIGN KEY(task_id) REFERENCES tasks(id))`); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateBaselineSchema(d3, SchemaVersion); err == nil || !strings.Contains(err.Error(), "constraint") {
+		t.Fatalf("err = %v, want FK action constraint mismatch", err)
+	}
+}
+
 func TestValidateBaselineSchemaRejectsLocalAndFTSRows(t *testing.T) {
 	d := newCanonicalBaselineDB(t)
 	if _, err := d.Exec(`INSERT INTO session_summaries (session_id, summary, created_at) VALUES ('s-local','SECRET','2026-01-01')`); err != nil {

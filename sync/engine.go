@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"sort"
 	"strings"
 
@@ -597,50 +598,95 @@ func (e *Engine) poisonOversizedOp(p pendingOp, msg string) error {
 	return err
 }
 
-// maxOmittedConflictBytes bounds a conflict payload fetched via chunked
-// current-chunk reads (matches the server's chunked push cap of 64 MiB).
-const maxOmittedConflictBytes = 64 << 20
+// Bounds for omitted conflict payloads fetched via chunked current-chunk
+// reads. Payloads are spooled to temp files (not materialized together in
+// memory) and one push may spill at most maxOmittedConflictsPerPush conflicts
+// / maxOmittedConflictBytesPerPush bytes.
+const (
+	maxOmittedConflictBytes        = 64 << 20
+	maxOmittedConflictsPerPush     = 16
+	maxOmittedConflictBytesPerPush = 256 << 20
+)
 
-// fetchOmittedConflictPayload downloads a conflict's current payload that the
-// push response omitted (current_payload_omitted=true) because of size.
-func (e *Engine) fetchOmittedConflictPayload(ctx context.Context, table, key string, version int64) (*string, error) {
-	var buf bytes.Buffer
+// fetchOmittedConflictToFile downloads a conflict's current payload that the
+// push response omitted (current_payload_omitted=true) into a temp file,
+// streaming chunk by chunk so the full payload is not held in memory.
+func (e *Engine) fetchOmittedConflictToFile(ctx context.Context, table, key string, version int64) (string, int64, error) {
+	f, err := os.CreateTemp("", "aipmc-conflict-*.json")
+	if err != nil {
+		return "", 0, err
+	}
+	path := f.Name()
+	cleanup := func(e2 error) (string, int64, error) {
+		f.Close()
+		_ = os.Remove(path)
+		return "", 0, e2
+	}
+	var written int64
 	for idx := 0; idx <= syncPullChunkTotalMax; idx++ {
 		part, total, err := e.Client.CurrentChunk(ctx, e.ProjectID, table, key, version, e.BaselineEpoch, idx)
 		if err != nil {
-			return nil, err
+			return cleanup(err)
 		}
 		if total <= 0 || total > syncPullChunkTotalMax {
-			return nil, fmt.Errorf("current payload chunk total %d out of range", total)
+			return cleanup(fmt.Errorf("current payload chunk total %d out of range", total))
 		}
-		if buf.Len()+len(part) > maxOmittedConflictBytes {
-			return nil, fmt.Errorf("current payload exceeds %d bytes", maxOmittedConflictBytes)
+		if written+int64(len(part)) > maxOmittedConflictBytes {
+			return cleanup(fmt.Errorf("current payload exceeds %d bytes", maxOmittedConflictBytes))
 		}
-		buf.Write(part)
+		n, werr := f.Write(part)
+		if werr != nil {
+			return cleanup(werr)
+		}
+		written += int64(n)
 		if idx+1 >= total {
 			break
 		}
 	}
-	s := buf.String()
-	return &s, nil
+	if err := f.Close(); err != nil {
+		_ = os.Remove(path)
+		return "", 0, err
+	}
+	return path, written, nil
 }
 
 func (e *Engine) applyPushResults(ctx context.Context, sum pushSummary, pending []pendingOp, results []OpResult) (pushSummary, error) {
 	// The server omits large conflict payloads from the push response
-	// (current_payload_omitted); fetch them BEFORE opening the DB transaction
-	// so the write lock is never held across network I/O. A fetch failure
-	// aborts the cycle with the outbox intact (retried next time).
+	// (current_payload_omitted). Fetch them BEFORE opening the DB transaction
+	// (so the write lock is never held across network I/O), spooling each to a
+	// temp file: only one payload is materialized at a time inside the loop,
+	// preventing batch-wide memory amplification. A fetch failure aborts the
+	// cycle with the outbox intact (retried next time).
+	omitPath := map[int]string{}
+	var spilled []string
+	defer func() {
+		for _, p := range spilled {
+			_ = os.Remove(p)
+		}
+	}()
+	omittedCount := 0
+	var omittedBytes int64
 	for i := range results {
 		r := &results[i]
 		if r.Status != "conflict" || !r.PayloadOmitted || r.CurrentPayload != nil {
 			continue
 		}
+		omittedCount++
+		if omittedCount > maxOmittedConflictsPerPush {
+			return sum, fmt.Errorf("push has more than %d omitted conflict payloads; resolve conflicts before syncing again", maxOmittedConflictsPerPush)
+		}
 		p := pending[i]
-		payload, err := e.fetchOmittedConflictPayload(ctx, p.op.Table, p.op.Key, r.Version)
+		path, size, err := e.fetchOmittedConflictToFile(ctx, p.op.Table, p.op.Key, r.Version)
 		if err != nil {
 			return sum, fmt.Errorf("fetch omitted conflict payload %s %s: %w", p.op.Table, p.op.Key, err)
 		}
-		r.CurrentPayload = payload
+		omittedBytes += size
+		if omittedBytes > maxOmittedConflictBytesPerPush {
+			_ = os.Remove(path)
+			return sum, fmt.Errorf("omitted conflict payloads exceed %d bytes in one push; resolve conflicts before syncing again", maxOmittedConflictBytesPerPush)
+		}
+		spilled = append(spilled, path)
+		omitPath[i] = path
 	}
 	tx, err := e.DB.Begin()
 	if err != nil {
@@ -650,6 +696,16 @@ func (e *Engine) applyPushResults(ctx context.Context, sum pushSummary, pending 
 	var processedDeletes [][2]string
 	for i, r := range results {
 		p := pending[i]
+		if path, ok := omitPath[i]; ok {
+			raw, rerr := os.ReadFile(path)
+			if rerr != nil {
+				return sum, fmt.Errorf("read spilled conflict payload: %w", rerr)
+			}
+			_ = os.Remove(path)
+			payload := string(raw)
+			r.CurrentPayload = &payload
+			results[i].CurrentPayload = r.CurrentPayload
+		}
 		switch r.Status {
 		case "accepted", "duplicate":
 			if r.Status == "accepted" {
@@ -901,6 +957,9 @@ func (e *Engine) applyPushResults(ctx context.Context, sum pushSummary, pending 
 		// the server returned a conflict/error; refresh derived indexes now.
 		if p.op.Op == "delete" {
 			processedDeletes = append(processedDeletes, [2]string{p.op.Table, p.op.Key})
+		}
+		if _, ok := omitPath[i]; ok {
+			results[i].CurrentPayload = nil
 		}
 	}
 	if err := tx.Commit(); err != nil {

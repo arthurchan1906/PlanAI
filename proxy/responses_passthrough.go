@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -222,6 +223,11 @@ func handleResponsesPassthroughStream(w http.ResponseWriter, r *http.Request, bo
 			if err != nil {
 				if err != io.EOF {
 					log.Printf("[RESPONSES] stream line stopped: %v", err)
+					msg, _ := json.Marshal("upstream stream interrupted: " + err.Error())
+					fmt.Fprintf(w, "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"server_error\",\"message\":%s}}\n\n", msg)
+					if flusher != nil {
+						flusher.Flush()
+					}
 				}
 				break
 			}

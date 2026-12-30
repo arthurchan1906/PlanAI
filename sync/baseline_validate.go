@@ -214,6 +214,33 @@ func tableConstraintSignature(sqlText string) []string {
 			}
 		case "AUTOINCREMENT":
 			out = append(out, "AUTOINCREMENT")
+		case "ON":
+			kw, after := readWord(next)
+			if kw == "DELETE" || kw == "UPDATE" {
+				act, after2 := readWord(after)
+				clause := "ON" + kw + ":" + act
+				if act == "SET" || act == "NO" {
+					act2, after3 := readWord(after2)
+					clause += act2
+					after2 = after3
+				}
+				out = append(out, clause)
+				i = after2
+				continue
+			}
+		case "NOT":
+			if kw, after := readWord(next); kw == "DEFERRABLE" {
+				out = append(out, "NOTDEFERRABLE")
+				i = after
+				continue
+			}
+		case "DEFERRABLE", "DEFERRED", "IMMEDIATE", "STRICT":
+			out = append(out, w)
+		case "INITIALLY", "MATCH":
+			kw, after := readWord(next)
+			out = append(out, w+":"+kw)
+			i = after
+			continue
 		}
 		i = next
 	}
@@ -226,10 +253,12 @@ func normalizeBaselineSQL(s string) string {
 }
 
 type canonicalBaselineSchema struct {
-	tables        map[string]string            // table name -> normalized CREATE SQL
-	columns       map[string][]baselineColumnDef
-	triggers      map[string]string            // trigger name -> normalized CREATE TRIGGER SQL
-	triggerTable  map[string]string            // trigger name -> tbl_name
+	tables       map[string]string            // table name -> normalized CREATE SQL
+	columns      map[string][]baselineColumnDef
+	triggers     map[string]string            // trigger name -> normalized CREATE TRIGGER SQL
+	triggerTable map[string]string            // trigger name -> tbl_name
+	indexes      map[string]string            // explicit index name -> normalized CREATE INDEX SQL
+	indexTable   map[string]string            // index name -> tbl_name
 }
 
 // loadCanonicalBaselineSchema builds the current canonical client schema in a
@@ -251,6 +280,8 @@ func loadCanonicalBaselineSchema() (*canonicalBaselineSchema, error) {
 		columns:      map[string][]baselineColumnDef{},
 		triggers:     map[string]string{},
 		triggerTable: map[string]string{},
+		indexes:      map[string]string{},
+		indexTable:   map[string]string{},
 	}
 	rows, err := d.Query(`SELECT type, name, tbl_name, COALESCE(sql,'') FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'`)
 	if err != nil {
@@ -283,6 +314,12 @@ func loadCanonicalBaselineSchema() (*canonicalBaselineSchema, error) {
 		case "trigger":
 			cs.triggers[o.name] = normalizeBaselineSQL(o.sql)
 			cs.triggerTable[o.name] = o.tbl
+		case "index":
+			if strings.HasPrefix(o.name, "sqlite_autoindex_") || strings.TrimSpace(o.sql) == "" {
+				continue
+			}
+			cs.indexes[o.name] = normalizeBaselineSQL(o.sql)
+			cs.indexTable[o.name] = o.tbl
 		}
 	}
 	return cs, nil
@@ -341,6 +378,20 @@ func validateBaselineSchema(d *sql.DB, baseVersion int) error {
 			if normalizeBaselineSQL(o.sql) != wantSQL {
 				return fmt.Errorf("baseline trigger %s definition does not match canonical schema", o.name)
 			}
+		case "index":
+			if strings.HasPrefix(o.name, "sqlite_autoindex_") {
+				continue
+			}
+			wantSQL, ok := canon.indexes[o.name]
+			if !ok {
+				return fmt.Errorf("baseline contains unexpected index %q on %s", o.name, o.tbl)
+			}
+			if wantTbl := canon.indexTable[o.name]; o.tbl != wantTbl {
+				return fmt.Errorf("baseline index %s targets %s, want %s", o.name, o.tbl, wantTbl)
+			}
+			if normalizeBaselineSQL(o.sql) != wantSQL {
+				return fmt.Errorf("baseline index %s definition does not match canonical schema", o.name)
+			}
 		case "table":
 			if o.name == snapshotMetaTable {
 				continue
@@ -393,7 +444,8 @@ func validateBaselineSchema(d *sql.DB, baseVersion int) error {
 						return fmt.Errorf("baseline table %s has unexpected column %s", o.name, c.name)
 					}
 					if strings.ToUpper(strings.TrimSpace(c.typ)) != strings.ToUpper(strings.TrimSpace(cc.typ)) ||
-						c.pk != cc.pk || c.notNull != cc.notNull || c.hidden != cc.hidden {
+						c.pk != cc.pk || c.notNull != cc.notNull || c.hidden != cc.hidden ||
+						strings.Join(strings.Fields(c.dflt), " ") != strings.Join(strings.Fields(cc.dflt), " ") {
 						return fmt.Errorf("baseline table %s column %s definition does not match canonical schema", o.name, c.name)
 					}
 				}

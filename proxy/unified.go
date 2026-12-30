@@ -173,6 +173,7 @@ func parseUpstreamSSE(r io.Reader) <-chan UnifiedStreamEvent {
 			latestFinishReason string
 			latestUsage        *UnifiedUsage
 			seenToolIndices    = map[int]bool{}
+			sawTerminal        bool
 		)
 
 		for scanner.Scan() {
@@ -183,6 +184,7 @@ func parseUpstreamSSE(r io.Reader) <-chan UnifiedStreamEvent {
 			data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
 
 			if data == "[DONE]" {
+				sawTerminal = true
 				// Emit final usage info if we tracked any
 				usage := latestUsage
 				if usage == nil {
@@ -234,6 +236,7 @@ func parseUpstreamSSE(r io.Reader) <-chan UnifiedStreamEvent {
 
 			// Track finish_reason
 			if fr, ok := choice["finish_reason"].(string); ok && fr != "" {
+				sawTerminal = true
 				latestFinishReason = fr
 			}
 
@@ -326,6 +329,16 @@ func parseUpstreamSSE(r io.Reader) <-chan UnifiedStreamEvent {
 			ch <- UnifiedStreamEvent{
 				Type:  StreamError,
 				Delta: "scanner error: " + err.Error(),
+			}
+			return
+		}
+		// EOF without any terminal marker ([DONE] or finish_reason) must be
+		// surfaced as an error, never left for the caller to synthesize a
+		// normal Done(STOP) from a truncated stream.
+		if !sawTerminal {
+			ch <- UnifiedStreamEvent{
+				Type:  StreamError,
+				Delta: "upstream stream ended without terminal marker",
 			}
 		}
 	}()

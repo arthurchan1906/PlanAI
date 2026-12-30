@@ -1309,6 +1309,7 @@ func handleOpenAIChatPassthrough(w http.ResponseWriter, r *http.Request) {
 	sseBuf.limit = captureMaxEventsBytes
 	scanner := bufio.NewScanner(respBody)
 	scanner.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
+	sawTerminal := false
 
 	for scanner.Scan() {
 		line := scanner.Text()
@@ -1320,19 +1321,40 @@ func handleOpenAIChatPassthrough(w http.ResponseWriter, r *http.Request) {
 
 		if strings.HasPrefix(line, "data:") {
 			data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-			if data != "[DONE]" {
+			if data == "[DONE]" {
+				sawTerminal = true
+			} else {
 				var chunk struct {
-					Usage *OpenAIUsage `json:"usage,omitempty"`
+					Usage      *OpenAIUsage `json:"usage,omitempty"`
+					Choices    []struct {
+						FinishReason *string `json:"finish_reason"`
+					} `json:"choices"`
 				}
-				if json.Unmarshal([]byte(data), &chunk) == nil && chunk.Usage != nil {
-					lastUsage = chunk.Usage
+				if json.Unmarshal([]byte(data), &chunk) == nil {
+					if chunk.Usage != nil {
+						lastUsage = chunk.Usage
+					}
+					for _, c := range chunk.Choices {
+						if c.FinishReason != nil && *c.FinishReason != "" {
+							sawTerminal = true
+						}
+					}
 				}
 			}
 		}
 	}
 
-	if err := scanner.Err(); err != nil {
-		log.Printf("[OPENAICHAT] SSE scan error: %v", err)
+	streamErr := scanner.Err()
+	if streamErr == nil && !sawTerminal {
+		streamErr = fmt.Errorf("upstream stream ended without terminal marker")
+	}
+	if streamErr != nil {
+		log.Printf("[OPENAICHAT] SSE scan error: %v", streamErr)
+		msg, _ := json.Marshal("upstream stream interrupted: " + streamErr.Error())
+		fmt.Fprintf(w, "data: {\"error\":{\"type\":\"upstream_error\",\"message\":%s}}\n\n", msg)
+		if flusher != nil {
+			flusher.Flush()
+		}
 	}
 
 	recordUsage(r, capID, agent, sessionID, model, startTime, lastUsage.unifiedUsage())
