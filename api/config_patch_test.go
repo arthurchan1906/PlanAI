@@ -128,6 +128,42 @@ func TestConfigModelRoutesPreserveExplicitRouteWhenOmitted(t *testing.T) {
 	}
 }
 
+// A partial registry save must not overwrite a corrupt models.json with only
+// the submitted patch. Corruption must be reported and the original bytes
+// preserved so the user can recover them.
+func TestConfigPatchRefusesToOverwriteCorruptModelRegistry(t *testing.T) {
+	s := setupConfigPatchEnv(t)
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(home, ".aipmc"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(home, ".aipmc", "models.json")
+	corrupt := []byte(`{"version":1,"models":[{"id":"broken","routes":"not-an-array"}]}`)
+	if err := os.WriteFile(path, corrupt, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/pmai/config", strings.NewReader(`{
+		"providers":[{"name":"p","openai_url":"http://127.0.0.1:11434/v1"}],
+		"models":[{"id":"new","routes":[{"provider":"p","model_openai":"m"}]}]
+	}`))
+	rec := httptest.NewRecorder()
+	s.ServeHTTP(rec, req)
+	if rec.Code == http.StatusOK {
+		t.Fatalf("corrupt registry was overwritten: %s", rec.Body.String())
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != string(corrupt) {
+		t.Fatalf("corrupt models.json mutated:\n got %s\nwant %s", got, corrupt)
+	}
+}
+
 func getConfig(t *testing.T, s *Server) map[string]any {
 	t.Helper()
 	req := httptest.NewRequest(http.MethodGet, "/pmai/config", nil)

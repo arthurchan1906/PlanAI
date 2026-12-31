@@ -121,34 +121,102 @@ func LoadModelRegistryStrict() (*ModelRegistry, error) {
 		return nil, fmt.Errorf("read models.json: %w", err)
 	}
 
-	// Try new format first.
-	var reg ModelRegistry
-	if json.Unmarshal(data, &reg) == nil && len(reg.Models) > 0 {
-		// Check if any model still has legacy format (Routes empty, old Provider set in json:"-").
-		// Re-read as legacy to detect.
+	// The routes key is the new-format marker. If it is present, a decode
+	// error is corruption and must not fall back to the legacy DTO (which
+	// would silently discard routes and let a later save overwrite them).
+	hasRoutes, err := modelRegistryHasRoutes(data)
+	if err != nil {
+		return nil, fmt.Errorf("parse models.json: %w", err)
+	}
+	if !hasRoutes {
 		var legacy legacyModelRegistry
-		if json.Unmarshal(data, &legacy) == nil {
-			needsMigration := false
-			for i := range reg.Models {
-				if len(reg.Models[i].Routes) == 0 && legacyModelsFindProvider(&legacy, reg.Models[i].ID) != "" {
-					needsMigration = true
-					break
-				}
-			}
-			if needsMigration {
-				migrateLegacyToRoutes(&reg, &legacy)
-			}
+		if err := json.Unmarshal(data, &legacy); err != nil {
+			return nil, fmt.Errorf("parse models.json: %w", err)
 		}
+		reg := migrateLegacyToRoutes(&ModelRegistry{Version: legacy.Version, Providers: legacy.Providers}, &legacy)
 		return &reg, nil
 	}
 
-	// Try legacy format.
-	var legacy legacyModelRegistry
-	if err := json.Unmarshal(data, &legacy); err != nil {
+	var reg ModelRegistry
+	if err := json.Unmarshal(data, &reg); err != nil {
 		return nil, fmt.Errorf("parse models.json: %w", err)
 	}
-	reg = migrateLegacyToRoutes(&ModelRegistry{Version: legacy.Version, Providers: legacy.Providers}, &legacy)
+	// Support mixed registries: models that do not declare routes can still
+	// use the old flat provider fields and are migrated individually.
+	var envelope struct {
+		Models []json.RawMessage `json:"models"`
+	}
+	if err := json.Unmarshal(data, &envelope); err != nil {
+		return nil, fmt.Errorf("parse models.json: %w", err)
+	}
+	if len(envelope.Models) != len(reg.Models) {
+		return nil, fmt.Errorf("parse models.json: model count mismatch")
+	}
+	for i, rawModel := range envelope.Models {
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(rawModel, &fields); err != nil {
+			return nil, fmt.Errorf("parse models.json: model[%d]: %w", i, err)
+		}
+		if _, ok := fields["routes"]; ok {
+			continue
+		}
+		var lm legacyVirtualModel
+		if err := json.Unmarshal(rawModel, &lm); err != nil {
+			return nil, fmt.Errorf("parse models.json: model[%d]: %w", i, err)
+		}
+		if lm.Provider != "" {
+			reg.Models[i] = legacyToVirtualModel(lm)
+		}
+	}
 	return &reg, nil
+}
+
+func modelRegistryHasRoutes(data []byte) (bool, error) {
+	var envelope struct {
+		Models []map[string]json.RawMessage `json:"models"`
+	}
+	if err := json.Unmarshal(data, &envelope); err != nil {
+		return false, err
+	}
+	for _, model := range envelope.Models {
+		if _, ok := model["routes"]; ok {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// legacyToVirtualModel converts one old flat model entry to the routes shape.
+func legacyToVirtualModel(lm legacyVirtualModel) VirtualModel {
+	return VirtualModel{
+		ID:          lm.ID,
+		DisplayName: lm.DisplayName,
+		Tags:        lm.Tags,
+		VisibleTo:   lm.VisibleTo,
+		Priority:    lm.Priority,
+		Routes: []ModelRoute{{
+			Provider:       lm.Provider,
+			ModelOpenAI:    lm.OpenAI,
+			ModelAnthropic: lm.Anthropic,
+		}},
+		// Keep legacy fields for in-memory fallback.
+		Provider:  lm.Provider,
+		Anthropic: lm.Anthropic,
+		OpenAI:    lm.OpenAI,
+	}
+}
+
+// migrateLegacyToRoutes converts old flat-format models to Routes-based format.
+func migrateLegacyToRoutes(reg *ModelRegistry, legacy *legacyModelRegistry) ModelRegistry {
+	reg.Version = legacy.Version
+	if reg.Providers == nil {
+		reg.Providers = legacy.Providers
+	}
+	reg.Models = make([]VirtualModel, 0, len(legacy.Models))
+	for _, lm := range legacy.Models {
+		reg.Models = append(reg.Models, legacyToVirtualModel(lm))
+	}
+	return *reg
 }
 
 // LoadModelRegistry is the backward-compatible lenient loader. Callers that
@@ -160,44 +228,6 @@ func LoadModelRegistry() *ModelRegistry {
 		return &ModelRegistry{}
 	}
 	return reg
-}
-
-func legacyModelsFindProvider(legacy *legacyModelRegistry, id string) string {
-	for _, m := range legacy.Models {
-		if m.ID == id {
-			return m.Provider
-		}
-	}
-	return ""
-}
-
-// migrateLegacyToRoutes converts old flat-format models to Routes-based format.
-func migrateLegacyToRoutes(reg *ModelRegistry, legacy *legacyModelRegistry) ModelRegistry {
-	reg.Version = legacy.Version
-	if reg.Providers == nil {
-		reg.Providers = legacy.Providers
-	}
-	reg.Models = make([]VirtualModel, 0, len(legacy.Models))
-	for _, lm := range legacy.Models {
-		vm := VirtualModel{
-			ID:          lm.ID,
-			DisplayName: lm.DisplayName,
-			Tags:        lm.Tags,
-			VisibleTo:   lm.VisibleTo,
-			Priority:    lm.Priority,
-			Routes: []ModelRoute{{
-				Provider:       lm.Provider,
-				ModelOpenAI:    lm.OpenAI,
-				ModelAnthropic: lm.Anthropic,
-			}},
-			// Keep legacy fields for in-memory fallback.
-			Provider:  lm.Provider,
-			Anthropic: lm.Anthropic,
-			OpenAI:    lm.OpenAI,
-		}
-		reg.Models = append(reg.Models, vm)
-	}
-	return *reg
 }
 
 // SaveModelRegistry writes models.json.

@@ -547,17 +547,10 @@ func reloadCredentialStoreBestEffort() *pmdb.CredentialStore {
 	if cur == nil {
 		return nil
 	}
-	pw := cur.SessionPassword()
-	if len(pw) == 0 {
-		return cur
-	}
-	profile := cur.Profile
-	st, err := pmdb.LoadCredentialsProfile(pw, profile)
+	st, err := pmdb.ReloadCredentialStoreFromDisk()
 	if err != nil || st == nil {
 		return cur
 	}
-	st.UnlockSession(pw)
-	pmdb.SetCredentialStore(st)
 	return st
 }
 

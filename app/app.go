@@ -1,7 +1,12 @@
 package app
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,8 +23,10 @@ import (
 
 // App holds runtime services shared by CLI, web API, and MCP.
 type App struct {
-	mu sync.RWMutex
-	ai *ai.Client
+	mu      sync.RWMutex
+	ai      *ai.Client
+	aiKey   string
+	aiReady bool
 }
 
 // New creates an application instance.
@@ -29,6 +36,15 @@ func New() *App {
 
 // AI returns the current AI client in a thread-safe manner.
 func (a *App) AI() *ai.Client {
+	key := a.aiCacheKey()
+	a.mu.RLock()
+	if a.aiReady && a.aiKey == key {
+		client := a.ai
+		a.mu.RUnlock()
+		return client
+	}
+	a.mu.RUnlock()
+	a.ReloadAI()
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	return a.ai
@@ -36,15 +52,78 @@ func (a *App) AI() *ai.Client {
 
 // ReloadAI reads config and (re)initializes the AI client.
 func (a *App) ReloadAI() {
+	if _, err := pmdb.ReloadCredentialStoreFromDisk(); err != nil {
+		u.LogShared("AI", "credential store refresh failed: %v", err)
+	}
 	cfg := pmdb.LoadConfig()
 	projectRoot := ""
 	if dbPath, err := pmdb.FindPath(); err == nil {
 		projectRoot = pmdb.ProjectRoot(dbPath)
 	}
 	client := resolveAIClient(projectRoot, cfg, true, "aipmc")
+	key := a.aiCacheKey()
 	a.mu.Lock()
 	a.ai = client
+	a.aiKey = key
+	a.aiReady = true
 	a.mu.Unlock()
+}
+
+// aiCacheKey captures every local input that can invalidate a resolved AI
+// client: the credential-session identity, encrypted profile contents, model
+// registry, project config, gateway binding, and project sync binding.
+func (a *App) aiCacheKey() string {
+	cwd, _ := os.Getwd()
+	runtimeDir, _ := pmdb.RuntimeDir()
+	projectRoot := ""
+	if dbPath, err := pmdb.FindPath(); err == nil {
+		projectRoot = pmdb.ProjectRoot(dbPath)
+	}
+	store := pmdb.GetCredentialStore()
+	profile := os.Getenv("AIPMC_CREDENTIALS_PROFILE")
+	if store != nil && strings.TrimSpace(store.Profile) != "" {
+		profile = store.Profile
+	}
+	if strings.TrimSpace(profile) == "" {
+		profile = "default"
+	}
+	credPath := ""
+	if path, err := pmdb.CredentialStorePath(profile); err == nil {
+		credPath = path
+	}
+	home, _ := os.UserHomeDir()
+
+	paths := []string{
+		filepath.Join(runtimeDir, "config.json"),
+		filepath.Join(projectRoot, ".pmai", "sync.json"),
+		filepath.Join(home, ".aipmc", "models.json"),
+		filepath.Join(home, ".aipmc", "gateway.json"),
+		credPath,
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "cwd=%s\x00store=%p\x00", cwd, store)
+	for _, path := range paths {
+		b.WriteString(path)
+		b.WriteByte('=')
+		b.WriteString(fileDigest(path))
+		b.WriteByte(0)
+	}
+	return b.String()
+}
+
+func fileDigest(path string) string {
+	if strings.TrimSpace(path) == "" {
+		return ""
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "missing"
+		}
+		return "error:" + err.Error()
+	}
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
 }
 
 // SummarizerFor builds an AI summarizer from the given project's own
@@ -163,7 +242,7 @@ func resolveAIBackend(reg *pmdb.ModelRegistry, model, projectRoot, kind, agent s
 
 // RunMCP starts the MCP stdio server with project services wired in.
 func (a *App) RunMCP() error {
-	return mcp.NewServer(a.AI(),
+	return mcp.NewServer(a.AI,
 		func(q string, l int) map[string]any {
 			result := search.ProjectContext(q, l)
 			if hits, ok := result["results"].([]search.Hit); ok {

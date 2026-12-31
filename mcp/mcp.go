@@ -105,7 +105,7 @@ type mcpServer struct {
 	handlers   map[string]mcpToolHandler
 	reader     *bufio.Reader
 	writer     io.Writer
-	ai         *ai.Client
+	aiProvider func() *ai.Client
 	clientInfo *mcpClientInfo // captured from initialize — the client's "user agent"
 	// Search functions injected from root
 	searchContext     func(string, int) map[string]any
@@ -115,7 +115,7 @@ type mcpServer struct {
 	searchDiscussions func(string, string, string, string, string, string, int, int) ([]map[string]any, int, error)
 }
 
-func NewServer(aiClient *ai.Client,
+func NewServer(aiProvider func() *ai.Client,
 	searchContext func(string, int) map[string]any,
 	searchFTS5 func(string, int) interface{},
 	searchLinear func(string) interface{},
@@ -127,7 +127,7 @@ func NewServer(aiClient *ai.Client,
 		handlers:          make(map[string]mcpToolHandler),
 		reader:            bufio.NewReader(os.Stdin),
 		writer:            os.Stdout,
-		ai:                aiClient,
+		aiProvider:        aiProvider,
 		searchContext:     searchContext,
 		searchFTS5:        searchFTS5,
 		searchLinear:      searchLinear,
@@ -136,6 +136,13 @@ func NewServer(aiClient *ai.Client,
 	}
 	s.registerTools()
 	return s
+}
+
+func (s *mcpServer) currentAI() *ai.Client {
+	if s == nil || s.aiProvider == nil {
+		return nil
+	}
+	return s.aiProvider()
 }
 
 // registerTools registers all MCP tools with descriptions and schemas.
@@ -777,7 +784,7 @@ func (s *mcpServer) handleBriefing(args map[string]interface{}) mcpToolResult {
 		level = "full"
 	}
 	args["level"] = level
-	briefing, eventIDs := analyze.BuildBriefingLevel(s.ai, buildBriefingGraph(), level)
+	briefing, eventIDs := analyze.BuildBriefingLevel(s.currentAI(), buildBriefingGraph(), level)
 	report := analyze.RunFullAnalysis()
 
 	// W2（8/13）事件→动作漏斗 surfaced 记录：简报展示了哪些 unconsumed 事件、发给谁。
@@ -2239,7 +2246,7 @@ func (s *mcpServer) handleSmartSearch(args map[string]interface{}) mcpToolResult
 	}
 
 	// AI rerank when available
-	if s.ai != nil && s.ai.EmbeddingEnabled() && results != nil {
+	if client := s.currentAI(); client != nil && client.EmbeddingEnabled() && results != nil {
 		if reranked := s.aiRerank(query, limit, results); reranked != nil {
 			if arr, ok := reranked.([]map[string]interface{}); ok {
 				results = arr

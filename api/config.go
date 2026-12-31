@@ -197,17 +197,26 @@ func (s *Server) handlePostConfig(w http.ResponseWriter, body map[string]any) {
 	}
 	// Handle models.json as a partial registry patch. route/auth is preserved
 	// for unchanged fields and validated before publication.
-	if reg, changed, err := applyModelRegistryPatch(body, pmdb.LoadModelRegistry()); err != nil {
-		web.SendError(w, 400, err.Error())
-		return
-	} else if changed {
-		if err := reg.Validate(); err != nil {
+	if body["providers"] != nil || body["models"] != nil {
+		existing, err := pmdb.LoadModelRegistryStrict()
+		if err != nil {
+			web.SendError(w, http.StatusConflict, "existing models.json is invalid; refusing partial save so it is not overwritten: "+err.Error())
+			return
+		}
+		reg, changed, err := applyModelRegistryPatch(body, existing)
+		if err != nil {
 			web.SendError(w, 400, err.Error())
 			return
 		}
-		if err := pmdb.SaveModelRegistry(reg); err != nil {
-			web.SendError(w, 500, err.Error())
-			return
+		if changed {
+			if err := reg.Validate(); err != nil {
+				web.SendError(w, 400, err.Error())
+				return
+			}
+			if err := pmdb.SaveModelRegistry(reg); err != nil {
+				web.SendError(w, 500, err.Error())
+				return
+			}
 		}
 	}
 

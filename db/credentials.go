@@ -362,6 +362,53 @@ func CredentialsExistForProfile(profile string) bool {
 	return err == nil
 }
 
+// CredentialStorePath returns the validated on-disk path for a profile. It is
+// useful for callers that detect cross-process credential updates without
+// reading or logging the encrypted payload.
+func CredentialStorePath(profile string) (string, error) {
+	return credentialsFilePath(profile)
+}
+
+// ReloadCredentialStoreFromDisk refreshes the current unlocked profile using
+// its in-memory session password. It is used by long-lived processes to pick
+// up credentials written by another process (for example `aipmc gateway
+// setup` or token rotation) without restarting.
+//
+// Locked sessions are left untouched. If the profile file was deleted, the
+// in-memory session is cleared so a deleted credential cannot remain usable.
+func ReloadCredentialStoreFromDisk() (*CredentialStore, error) {
+	cur := GetCredentialStore()
+	if cur == nil {
+		return nil, nil
+	}
+	pw := cur.SessionPassword()
+	if len(pw) == 0 {
+		return cur, nil
+	}
+	defer clearBytes(pw)
+	path, err := credentialsFilePath(cur.Profile)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+		Lock()
+		return nil, nil
+	} else if err != nil {
+		return nil, err
+	}
+	st, err := LoadCredentialsProfile(pw, cur.Profile)
+	if err != nil {
+		return nil, err
+	}
+	if st == nil {
+		Lock()
+		return nil, nil
+	}
+	st.UnlockSession(pw)
+	SetCredentialStore(st)
+	return st, nil
+}
+
 // CredentialsExist returns true if any credentials file exists (old path or new profiles).
 func CredentialsExist() bool {
 	profiles := ListProfiles()

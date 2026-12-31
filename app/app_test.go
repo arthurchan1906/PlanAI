@@ -473,5 +473,74 @@ func TestReloadAIRejectsCorruptModelRegistry(t *testing.T) {
 	}
 }
 
+// App.AI is long-lived in serve/MCP processes. It must notice credential
+// changes (unlock, update from another process, lock) instead of returning a
+// stale client forever after the startup ReloadAI.
+func TestAppAIReloadsWhenCredentialStoreChanges(t *testing.T) {
+	home := setupAppAITest(t)
+	var auth string
+	provider := newChatTestServer(t, "fresh-ai", func(r *http.Request, _ map[string]any) {
+		auth = r.Header.Get("Authorization")
+	})
+	project := filepath.Join(home, "dynamic-ai")
+	writeProjectAI(t, project, `{"ai_chat_model":"chat-v"}`)
+	saveTestModelRegistry(t, &pmdb.ModelRegistry{
+		Version:   1,
+		Providers: []pmdb.Provider{{Name: "cloud", OpenAIURL: provider.URL}},
+		Models: []pmdb.VirtualModel{{
+			ID: "chat-v",
+			Routes: []pmdb.ModelRoute{{
+				Provider: "cloud", ModelOpenAI: "real-chat", Route: "direct", Auth: "device_secret",
+			}},
+		}},
+	})
+	t.Chdir(project)
+
+	pass := []byte("master-pw")
+	if err := pmdb.SaveCredentialsToProfile(&pmdb.CredentialStore{
+		Keys: map[string]string{}, Profile: "default",
+	}, pass, "default"); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := pmdb.LoadCredentialsProfile(pass, "default")
+	if err != nil || loaded == nil {
+		t.Fatalf("load profile: %v", err)
+	}
+	loaded.UnlockSession(pass)
+	prev := pmdb.GetCredentialStore()
+	pmdb.SetCredentialStore(loaded)
+	t.Cleanup(func() { pmdb.SetCredentialStore(prev) })
+
+	a := New()
+	a.ReloadAI()
+	if a.AI() != nil {
+		t.Fatal("AI client unexpectedly enabled without the provider credential")
+	}
+
+	// Simulate another process (e.g. gateway setup/token set) updating the
+	// encrypted profile. The in-memory store pointer stays the same.
+	fresh := &pmdb.CredentialStore{Keys: map[string]string{"cloud": "provider-key"}, Profile: "default"}
+	if err := pmdb.SaveCredentialsToProfile(fresh, pass, "default"); err != nil {
+		t.Fatal(err)
+	}
+	client := a.AI()
+	if client == nil || !client.Enabled() {
+		t.Fatal("AI() stayed stale after the credential profile changed on disk")
+	}
+	if _, err := client.Summarize("hello", "summarize"); err != nil {
+		t.Fatalf("Summarize after credential refresh: %v", err)
+	}
+	if auth != "Bearer provider-key" {
+		t.Fatalf("auth = %q, want refreshed provider key", auth)
+	}
+
+	// Locking the credential session must also disable a previously cached
+	// client rather than leaving it callable.
+	pmdb.Lock()
+	if a.AI() != nil {
+		t.Fatal("AI() returned a cached client after credentials were locked")
+	}
+}
+
 // Silence unused-import error if db ends up unused in a future edit.
 var _ = pmdb.Config{}
