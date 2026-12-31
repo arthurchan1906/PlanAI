@@ -18,6 +18,7 @@ type Route struct {
 	BaseURL   string // provider's base URL for the target protocol
 	APIKey    string // resolved API key
 	Auth      string // explicit auth mode from the model route ("none" strips inbound auth)
+	Route     string // explicit route class from the model route: "local" | "direct" | "gateway" | "" (legacy)
 
 	// Gateway route (route=gateway, auth=device_session): the local proxy
 	// forwards to aipmc-server's /device/v1/models/{GatewayModel}/invoke with
@@ -145,13 +146,44 @@ func (r *ModelRouter) Resolve(virtualModel string, protocol string) (*Route, err
 			}
 			return nil, nil
 		}
+		// Explicit local routes may only target loopback endpoints (design
+		// §13). Validate() rejects such configs on load, but hand-edited or
+		// unvalidated registries must fail closed here too — immediately, so
+		// a rejected local route can never fall through to a remote route.
+		if rt.Route == "local" && !pmdb.IsLoopbackURL(route.BaseURL) {
+			return nil, unavailable(rt, "local route must target a loopback address")
+		}
 		return route, nil
 	}
 
+	// A model with any explicit route/auth entry is resolved only by its
+	// explicit routes: it never falls back to legacy credential-driven
+	// selection, and never crosses transport classes (local never
+	// auto-forwards to a remote model and vice versa — design §13
+	// "永不自动将同一请求转发至远程模型，反向也一样").
+	hasExplicit := false
+	for i := range vm.Routes {
+		if vm.Routes[i].Route != "" || vm.Routes[i].Auth != "" {
+			hasExplicit = true
+			break
+		}
+	}
+	var explicitClass string
 	var firstLegacy *pmdb.ModelRoute
 	for i := range vm.Routes {
 		rt := &vm.Routes[i]
 		if rt.Route != "" || rt.Auth != "" {
+			cls := rt.Route
+			if cls == "" {
+				cls = "invalid"
+			}
+			if explicitClass == "" {
+				explicitClass = cls
+			} else if cls != explicitClass {
+				// Different transport class: no automatic fallback across
+				// classes (local <-> direct <-> gateway).
+				continue
+			}
 			switch rt.Route {
 			case "gateway":
 				// Served by aipmc-server: local proxy forwards to
@@ -198,6 +230,7 @@ func (r *ModelRouter) Resolve(virtualModel string, protocol string) (*Route, err
 					Provider:        rt.Provider,
 					RealModel:       gm,
 					Auth:            rt.Auth,
+					Route:           rt.Route,
 					Gateway:         true,
 					GatewayModel:    gm,
 					GatewayServer:   strings.TrimRight(strings.TrimSpace(binding.ServerURL), "/"),
@@ -252,6 +285,11 @@ func (r *ModelRouter) Resolve(virtualModel string, protocol string) (*Route, err
 			}
 			continue
 		}
+		if hasExplicit {
+			// Explicit routes are authoritative; legacy credential-driven
+			// routes are ignored for this model.
+			continue
+		}
 		if firstLegacy == nil {
 			firstLegacy = rt
 		}
@@ -261,24 +299,26 @@ func (r *ModelRouter) Resolve(virtualModel string, protocol string) (*Route, err
 		}
 	}
 
-	// Legacy behavior: no legacy route had a store key; fall back to the first
-	// legacy route with an env key, or the very first one when the store is
-	// locked/unavailable (preserves pre-R4 keyless local usage).
-	if firstLegacy != nil {
-		apiKey := reg.ResolveAPIKey(firstLegacy.Provider)
-		if apiKey != "" || store == nil {
-			if route := r.buildRoute(reg, firstLegacy, protocol, apiKey); route != nil {
-				return route, nil
+	if !hasExplicit {
+		// Legacy behavior: no legacy route had a store key; fall back to the first
+		// legacy route with an env key, or the very first one when the store is
+		// locked/unavailable (preserves pre-R4 keyless local usage).
+		if firstLegacy != nil {
+			apiKey := reg.ResolveAPIKey(firstLegacy.Provider)
+			if apiKey != "" || store == nil {
+				if route := r.buildRoute(reg, firstLegacy, protocol, apiKey); route != nil {
+					return route, nil
+				}
 			}
 		}
-	}
 
-	// Legacy fallback: model still has old Provider field set.
-	if vm.Provider != "" {
-		prov := reg.FindProvider(vm.Provider)
-		if prov != nil {
-			if route := r.buildLegacyRoute(reg, vm, prov, protocol); route != nil {
-				return route, nil
+		// Legacy fallback: model still has old Provider field set.
+		if vm.Provider != "" {
+			prov := reg.FindProvider(vm.Provider)
+			if prov != nil {
+				if route := r.buildLegacyRoute(reg, vm, prov, protocol); route != nil {
+					return route, nil
+				}
 			}
 		}
 	}
@@ -323,6 +363,7 @@ func (r *ModelRouter) buildRoute(reg *pmdb.ModelRegistry, rt *pmdb.ModelRoute, p
 		BaseURL:   baseURL,
 		APIKey:    apiKey,
 		Auth:      rt.Auth,
+		Route:     rt.Route,
 	}
 }
 

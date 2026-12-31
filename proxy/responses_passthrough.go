@@ -88,7 +88,7 @@ func handleResponsesPassthrough(w http.ResponseWriter, r *http.Request, block st
 	}
 
 	if isStreamingResponses(body) {
-		handleResponsesPassthroughStream(w, r, body, targetURL, apiKey, auth, capID, effectiveModelName, startTime, agent, aliases)
+		handleResponsesPassthroughStream(w, r, body, targetURL, apiKey, route, capID, effectiveModelName, startTime, agent, aliases)
 		return
 	}
 
@@ -100,16 +100,14 @@ func handleResponsesPassthrough(w http.ResponseWriter, r *http.Request, block st
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	proxyReq.Header = r.Header.Clone()
-	// Keep upstream responses uncompressed so SSE capture and usage parsing see plaintext.
-	proxyReq.Header.Set("Accept-Encoding", "identity")
-	if auth == "none" {
-		stripInboundAuthHeaders(proxyReq.Header)
-	} else if apiKey != "" {
-		stripInboundAuthHeaders(proxyReq.Header)
+	// Managed routes rebuild headers from the protocol allowlist (no inbound
+	// credentials/cookies/custom auth headers leak); legacy paths clone as
+	// before. Accept-Encoding is forced to identity (plaintext SSE).
+	proxyReq.Header = passthroughHeadersForRoute(r, route, apiKey)
+	if auth != "none" && apiKey != "" {
 		proxyReq.Header.Set("Authorization", "Bearer "+apiKey)
 	}
-	resp, err := upstreamHTTPClient.Do(proxyReq)
+	resp, err := upstreamClientFor(route).Do(proxyReq)
 	if err != nil {
 		finishCapture(capID, http.StatusBadGateway, time.Since(startTime), nil, err.Error(), "")
 		http.Error(w, err.Error(), http.StatusBadGateway)
@@ -161,7 +159,11 @@ func isStreamingResponses(body []byte) bool {
 }
 
 // handleResponsesPassthroughStream 字节级 SSE 透传 streaming 响应。
-func handleResponsesPassthroughStream(w http.ResponseWriter, r *http.Request, body []byte, targetURL, apiKey, auth, capID string, model string, startTime time.Time, agent string, aliases codexToolAliases) {
+func handleResponsesPassthroughStream(w http.ResponseWriter, r *http.Request, body []byte, targetURL, apiKey string, route *Route, capID string, model string, startTime time.Time, agent string, aliases codexToolAliases) {
+	auth := ""
+	if route != nil {
+		auth = route.Auth
+	}
 	sessionID := extractSessionID(body, r.Header)
 	proxyReq, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL, bytes.NewReader(body))
 	if err != nil {
@@ -169,17 +171,14 @@ func handleResponsesPassthroughStream(w http.ResponseWriter, r *http.Request, bo
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	proxyReq.Header = r.Header.Clone()
-	if len(aliases) > 0 {
-		proxyReq.Header.Set("Accept-Encoding", "identity")
-	}
-	if auth == "none" {
-		stripInboundAuthHeaders(proxyReq.Header)
-	} else if apiKey != "" {
-		stripInboundAuthHeaders(proxyReq.Header)
+	// Managed routes rebuild headers from the protocol allowlist (no inbound
+	// credentials/cookies/custom auth headers leak); legacy paths clone as
+	// before. Accept-Encoding is forced to identity (plaintext SSE).
+	proxyReq.Header = passthroughHeadersForRoute(r, route, apiKey)
+	if auth != "none" && apiKey != "" {
 		proxyReq.Header.Set("Authorization", "Bearer "+apiKey)
 	}
-	resp, err := upstreamHTTPClient.Do(proxyReq)
+	resp, err := upstreamClientFor(route).Do(proxyReq)
 	if err != nil {
 		finishCapture(capID, http.StatusBadGateway, time.Since(startTime), nil, err.Error(), "")
 		http.Error(w, err.Error(), http.StatusBadGateway)

@@ -3,11 +3,37 @@ package db
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"aipmc/u"
 )
+
+// IsLoopbackURL reports whether rawURL is an http(s) URL targeting a
+// loopback host (localhost, 127.0.0.0/8, ::1).
+//
+// Explicit local routes (route=local) target a local inference service and
+// may only use loopback endpoints: any LAN or remote address is not "local"
+// (design §13). URLs carrying userinfo are rejected too: Go's HTTP client
+// would attach Basic auth automatically, and local/none must never send
+// authentication. WSL host access keeps a loopback URL here; the WSL fallback
+// dialer (opt-in for local routes) retries on the host gateway when the
+// loopback port is refused.
+func IsLoopbackURL(rawURL string) bool {
+	parsed, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || !parsed.IsAbs() || parsed.Host == "" {
+		return false
+	}
+	if parsed.Scheme != "http" && parsed.Scheme != "https" {
+		return false
+	}
+	if parsed.User != nil {
+		return false
+	}
+	return u.IsLoopbackHost(parsed.Hostname())
+}
 
 // ── Model Registry (virtual model routing) ──────────────────────────────────
 
@@ -487,6 +513,21 @@ func (r *ModelRegistry) Validate() error {
 					rt.Route == "direct" && rt.Auth == "device_secret":
 				default:
 					return fmt.Errorf("model %s route %s: unsupported route/auth combination %s/%s", m.ID, rt.Provider, rt.Route, rt.Auth)
+				}
+			}
+			// Explicit local routes target a local inference service and may
+			// only use loopback endpoints (design §13: 任意局域网地址不视为本机).
+			if rt.Route == "local" {
+				if prov := r.FindProvider(rt.Provider); prov != nil {
+					for _, raw := range []string{prov.OpenAIURL, prov.AnthropicURL, prov.ResponsesURL} {
+						if raw != "" && !IsLoopbackURL(raw) {
+							host := raw
+							if parsed, perr := url.Parse(strings.TrimSpace(raw)); perr == nil && parsed.Host != "" {
+								host = parsed.Host
+							}
+							return fmt.Errorf("model %s route %s: local route must target a loopback address, got %s", m.ID, rt.Provider, host)
+						}
+					}
 				}
 			}
 		}

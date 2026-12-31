@@ -41,6 +41,8 @@ import (
 	syncpkg "aipmc/sync"
 	"aipmc/u"
 	"aipmc/web"
+
+	"golang.org/x/term"
 )
 
 //go:embed frontend/dist
@@ -296,7 +298,7 @@ func main() {
 				profile = os.Args[idx]
 			}
 		}
-		loadCredentialsOnStartup(profile)
+		unlockCredentialsForProxy(profile)
 		// 启动时补写 discussion spool（P0 捕获缺口兜底，bug-20260826-154305-941881）
 		if err := store.FlushDiscussionSpool(); err != nil {
 			fmt.Fprintf(os.Stderr, "discussion spool flush warning: %v\n", err)
@@ -1604,6 +1606,54 @@ func readPasswordFromFD(fdStr string) (string, error) {
 func credentialPasswordSourceAvailable() bool {
 	return strings.TrimSpace(os.Getenv("AIPMC_MASTER_PASSWORD_FD")) != "" ||
 		os.Getenv("AIPMC_MASTER_PASSWORD") != ""
+}
+
+// unlockCredentialsForProxy prepares the credential store for `aipmc proxy`.
+//
+// Design §13: the keyless local/none route must work independently of the
+// credential store being unlocked. So when a credentials profile exists but
+// no password source is available and stdin is not a terminal (serve/daemon
+// spawned or background start), the proxy keeps running with a locked store
+// and only logs a notice — credential-backed routes fail closed on their own.
+// An explicit password source (fd/env) with a wrong password still exits, and
+// an interactive terminal still prompts; an empty password stays locked.
+func unlockCredentialsForProxy(profile string) {
+	if pmdb.IsUnlocked() || !pmdb.CredentialsExistForProfile(profile) {
+		return
+	}
+	lockedNotice := "credentials: store is locked; keyless local/none routes work, credential-backed routes fail closed"
+	if credentialPasswordSourceAvailable() {
+		loadCredentialsOnStartup(profile)
+		return
+	}
+	if !term.IsTerminal(int(os.Stdin.Fd())) {
+		fmt.Fprintln(os.Stderr, lockedNotice)
+		return
+	}
+	fmt.Print("Master password for credentials (empty = stay locked): ")
+	pw, err := pmdb.PromptPassword()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "failed to read password: %v\n", err)
+		fmt.Fprintln(os.Stderr, lockedNotice)
+		return
+	}
+	fmt.Println()
+	if strings.TrimSpace(string(pw)) == "" {
+		fmt.Fprintln(os.Stderr, lockedNotice)
+		return
+	}
+	store, err := pmdb.LoadCredentialsProfile(pw, profile)
+	for i := range pw {
+		pw[i] = 0
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "credentials: %v\n", err)
+		os.Exit(1)
+	}
+	if store != nil {
+		pmdb.SetCredentialStore(store)
+		fmt.Println("✓ credentials unlocked")
+	}
 }
 
 func loadCredentialsOnStartup(profile string) {

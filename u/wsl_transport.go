@@ -25,6 +25,13 @@ func NewModelHTTPClient(timeout time.Duration) *http.Client {
 // NewWSLFallbackTransport clones base and installs a DialContext that retries
 // loopback targets on the WSL host gateway when the local port is refused.
 func NewWSLFallbackTransport(base *http.Transport) *http.Transport {
+	return NewWSLFallbackTransportWithHost(base, WSLHostAddr)
+}
+
+// NewWSLFallbackTransportWithHost is NewWSLFallbackTransport with an explicit
+// host resolver. Returning "" disables the host fallback for that call (the
+// dialer then simply dials the original target).
+func NewWSLFallbackTransportWithHost(base *http.Transport, host func() string) *http.Transport {
 	if base == nil {
 		if t, ok := http.DefaultTransport.(*http.Transport); ok {
 			base = t.Clone()
@@ -41,7 +48,7 @@ func NewWSLFallbackTransport(base *http.Transport) *http.Transport {
 	}
 	firstDial := (&net.Dialer{Timeout: 500 * time.Millisecond}).DialContext
 	d := &wslDialer{
-		host:         WSLHostAddr,
+		host:         host,
 		dialFirst:    firstDial,
 		dialFallback: fallbackDial,
 		logf:         log.Printf,

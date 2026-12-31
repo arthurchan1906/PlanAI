@@ -58,7 +58,7 @@ func handleAlphaSearch(w http.ResponseWriter, r *http.Request, body []byte) {
 			req.Header.Set("Authorization", auth)
 		}
 	}
-	resp, err := upstreamHTTPClient.Do(req)
+	resp, err := upstreamClientFor(route).Do(req)
 	if err != nil {
 		http.Error(w, "Alpha Search upstream unavailable", 502)
 		return

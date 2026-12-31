@@ -109,6 +109,27 @@ func hostAddrFrom(mode string, routes []byte) string {
 	return parseDefaultGateway(string(routes))
 }
 
+// WSLHostAddrExplicit returns the WSL host address only when the user has
+// explicitly opted into Windows-host scope: AIPMC_WSL_HOST set to an address
+// (or "auto"), or AIPMC_WSL_HOST_FALLBACK set to an explicit enable value
+// (1/true/yes/on/auto). With neither set it returns "" even inside WSL2.
+//
+// Explicit local routes (route=local) use this resolver: crossing the WSL
+// boundary to the Windows host requires the device user to opt in (design
+// §13 step 3). The legacy shared client keeps WSLHostAddr()'s auto-detect.
+func WSLHostAddrExplicit() string {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("AIPMC_WSL_HOST_FALLBACK"))) {
+	case "0", "off", "false", "no", "none":
+		return ""
+	case "1", "true", "yes", "on", "auto":
+		return WSLHostAddr()
+	}
+	if v := strings.TrimSpace(os.Getenv("AIPMC_WSL_HOST")); v != "" {
+		return WSLHostAddr()
+	}
+	return ""
+}
+
 // IsLoopbackHost reports whether host names a loopback endpoint.
 func IsLoopbackHost(host string) bool {
 	if strings.EqualFold(host, "localhost") {

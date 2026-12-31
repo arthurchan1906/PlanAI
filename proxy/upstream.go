@@ -89,7 +89,9 @@ func unifiedToOpenAI(req *UnifiedReq) *OpenAIRequest {
 // or the model is unknown, the parameters are left unchanged.
 // keyFromRoute reports whether apiKey was replaced by a route-resolved key
 // (callers must not treat the agent's inbound placeholder key as authoritative).
-func resolveVirtualRoute(virtualModel, endpoint, agent string, bodyJSON []byte, apiKey *string) (url string, body []byte, auth string, keyFromRoute bool, gateway *Route, err error) {
+// resolved is the matched route (nil for the legacy/global upstream path); for
+// gateway routes resolved.Gateway is true and the request body is replaced.
+func resolveVirtualRoute(virtualModel, endpoint, agent string, bodyJSON []byte, apiKey *string) (url string, body []byte, auth string, keyFromRoute bool, resolved *Route, err error) {
 	url = loadCfg().upstreamURL + "/" + endpoint
 	body = bodyJSON
 
@@ -115,8 +117,8 @@ func resolveVirtualRoute(virtualModel, endpoint, agent string, bodyJSON []byte, 
 	if route == nil {
 		return
 	}
+	resolved = route
 	if route.Gateway {
-		gateway = route
 		body = replaceModelInBody(bodyJSON, route.GatewayModel)
 		return
 	}
@@ -264,16 +266,26 @@ func copyUpstreamHeadersWithAuth(dst http.Header, src http.Header, apiKey string
 	}
 }
 
+// upstreamClientFor returns the HTTP client for a resolved route. Explicit
+// local routes use the hardening client (no redirects, no system HTTP proxy);
+// every other route keeps the shared upstream client.
+func upstreamClientFor(route *Route) *http.Client {
+	if route != nil && route.Route == "local" {
+		return localUpstreamHTTPClient
+	}
+	return upstreamHTTPClient
+}
+
 func prepareChatUpstream(virtualModel, endpoint, agent string, body any, apiKey *string) (string, []byte, string, bool, *Route, error) {
 	bodyJSON, _ := json.Marshal(body)
-	url, bodyJSON, auth, keyFromRoute, gateway, err := resolveVirtualRoute(virtualModel, endpoint, agent, bodyJSON, apiKey)
+	url, bodyJSON, auth, keyFromRoute, route, err := resolveVirtualRoute(virtualModel, endpoint, agent, bodyJSON, apiKey)
 	if err != nil {
 		return "", nil, "", false, nil, err
 	}
-	if gateway == nil && bytes.Contains(bodyJSON, []byte(`"tools"`)) && useDeepSeekPrefix(peekModel(bodyJSON)) {
+	if (route == nil || !route.Gateway) && bytes.Contains(bodyJSON, []byte(`"tools"`)) && useDeepSeekPrefix(peekModel(bodyJSON)) {
 		bodyJSON = deepSeekPrefix(bodyJSON, "")
 	}
-	return url, bodyJSON, auth, keyFromRoute, gateway, nil
+	return url, bodyJSON, auth, keyFromRoute, route, nil
 }
 
 // forwardToUpstream sends a non-streaming POST request to the upstream endpoint.
@@ -281,7 +293,7 @@ func prepareChatUpstream(virtualModel, endpoint, agent string, body any, apiKey 
 // carry its context/cancellation. A bounded timeout prevents a hung upstream
 // from pinning the handler goroutine forever.
 func forwardToUpstream(endpoint string, body any, apiKey string, virtualModel, agent string, origReq *http.Request) ([]byte, error) {
-	urlStr, bodyJSON, auth, routeKey, gateway, err := prepareChatUpstream(virtualModel, endpoint, agent, body, &apiKey)
+	urlStr, bodyJSON, auth, routeKey, route, err := prepareChatUpstream(virtualModel, endpoint, agent, body, &apiKey)
 	if err != nil {
 		return nil, err
 	}
@@ -294,9 +306,10 @@ func forwardToUpstream(endpoint string, body any, apiKey string, virtualModel, a
 	ctx, cancel := context.WithTimeout(ctx, proxyNonStreamUpstreamTimeout)
 	defer cancel()
 
+	gateway := route != nil && route.Gateway
 	var req *http.Request
-	if gateway != nil {
-		req, err = newGatewayRequest(ctx, gateway, agent, bodyJSON)
+	if gateway {
+		req, err = newGatewayRequest(ctx, route, agent, bodyJSON)
 	} else {
 		req, err = http.NewRequestWithContext(ctx, "POST", urlStr, strings.NewReader(string(bodyJSON)))
 		if err == nil {
@@ -306,7 +319,7 @@ func forwardToUpstream(endpoint string, body any, apiKey string, virtualModel, a
 	if err != nil {
 		return nil, err
 	}
-	resp, err := upstreamHTTPClient.Do(req)
+	resp, err := upstreamClientFor(route).Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -321,7 +334,7 @@ func forwardToUpstream(endpoint string, body any, apiKey string, virtualModel, a
 	}
 
 	if resp.StatusCode >= 400 {
-		if gateway != nil {
+		if gateway {
 			return nil, readGatewayError(resp.StatusCode, respBody)
 		}
 		return nil, fmt.Errorf("upstream returned %d: %s", resp.StatusCode, string(respBody))
@@ -334,23 +347,24 @@ func forwardToUpstream(endpoint string, body any, apiKey string, virtualModel, a
 // The caller MUST close the returned body when done.
 // origReq is the original agent request, used to copy relevant headers.
 func forwardToUpstreamStream(endpoint string, body any, apiKey string, virtualModel, agent string, origReq *http.Request) (io.ReadCloser, error) {
-	urlStr, bodyJSON, auth, routeKey, gateway, err := prepareChatUpstream(virtualModel, endpoint, agent, body, &apiKey)
+	urlStr, bodyJSON, auth, routeKey, route, err := prepareChatUpstream(virtualModel, endpoint, agent, body, &apiKey)
 	if err != nil {
 		return nil, err
 	}
+	gateway := route != nil && route.Gateway
 
 	original := bodyJSON
 	// Chat Completions only sends final usage when requested. Preserve
 	// explicit opt-outs and any provider-specific stream options.
-	if endpoint == "chat/completions" && gateway == nil {
+	if endpoint == "chat/completions" && !gateway {
 		// Gateway invokes manage stream_options/include_usage server-side (and
 		// may retry without it); only direct upstreams get the client hint.
 		bodyJSON = withStreamUsage(bodyJSON)
 	}
 	for {
 		var req *http.Request
-		if gateway != nil {
-			req, err = newGatewayRequest(origReq.Context(), gateway, agent, bodyJSON)
+		if gateway {
+			req, err = newGatewayRequest(origReq.Context(), route, agent, bodyJSON)
 		} else {
 			req, err = http.NewRequestWithContext(origReq.Context(), "POST", urlStr, bytes.NewReader(bodyJSON))
 			if err == nil {
@@ -360,7 +374,7 @@ func forwardToUpstreamStream(endpoint string, body any, apiKey string, virtualMo
 		if err != nil {
 			return nil, err
 		}
-		resp, err := upstreamHTTPClient.Do(req)
+		resp, err := upstreamClientFor(route).Do(req)
 		if err != nil {
 			return nil, err
 		}
@@ -369,7 +383,7 @@ func forwardToUpstreamStream(endpoint string, body any, apiKey string, virtualMo
 		}
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, proxyMaxUpstreamErrorBytes))
 		resp.Body.Close()
-		if gateway != nil {
+		if gateway {
 			// Gateway errors are authoritative (401/403/404/429/quota) —
 			// never retried or redirected elsewhere.
 			return nil, readGatewayError(resp.StatusCode, msg)

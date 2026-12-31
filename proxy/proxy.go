@@ -70,6 +70,38 @@ func LocalToken() string {
 // refused (see u.NewWSLFallbackTransport).
 var upstreamHTTPClient = u.NewModelHTTPClient(0)
 
+// errLocalRouteRedirect blocks redirects for explicit local routes: a local
+// model endpoint must never bounce the request (and its prompt content) to a
+// different host (design §13: 禁止跟随重定向 / 永不自动将同一请求转发至远程模型).
+var errLocalRouteRedirect = errors.New("local route upstream attempted a redirect (blocked)")
+
+// localUpstreamHTTPClient is used for explicit local routes (route=local).
+// Unlike upstreamHTTPClient it never follows redirects and never traverses a
+// system HTTP proxy. WSL host fallback is opt-in here: crossing the WSL
+// boundary to the Windows host requires the user to explicitly enable host
+// scope (design §13 step 3); by default the loopback URL is dialed directly.
+var localUpstreamHTTPClient = newLocalUpstreamHTTPClient()
+
+func newLocalUpstreamHTTPClient() *http.Client {
+	var base *http.Transport
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
+		base = dt.Clone()
+	} else {
+		base = &http.Transport{}
+	}
+	return newLocalUpstreamHTTPClientWithBase(base, u.WSLHostAddrExplicit)
+}
+
+func newLocalUpstreamHTTPClientWithBase(base *http.Transport, wslHost func() string) *http.Client {
+	base.Proxy = nil
+	return &http.Client{
+		Transport: u.NewWSLFallbackTransportWithHost(base, wslHost),
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return errLocalRouteRedirect
+		},
+	}
+}
+
 func newProxyToken() string {
 	b := make([]byte, 16)
 	if _, err := rand.Read(b); err != nil {
@@ -1327,8 +1359,8 @@ func handleOpenAIChatPassthrough(w http.ResponseWriter, r *http.Request) {
 				sawTerminal = true
 			} else {
 				var chunk struct {
-					Usage      *OpenAIUsage `json:"usage,omitempty"`
-					Choices    []struct {
+					Usage   *OpenAIUsage `json:"usage,omitempty"`
+					Choices []struct {
 						FinishReason *string `json:"finish_reason"`
 					} `json:"choices"`
 				}
