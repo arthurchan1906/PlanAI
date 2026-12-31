@@ -28,6 +28,36 @@ func TestBuildAgentCmd_DirUsesProjectPath(t *testing.T) {
 	}
 }
 
+// Agent processes must not inherit long-term provider/device credentials from
+// ExtraEnv. They should authenticate through the local proxy instead.
+func TestAgentLaunchEnvSkipsSensitiveValues(t *testing.T) {
+	out := agentSafeEnvOverrides(map[string]string{
+		"SAFE_FLAG":         "1",
+		"OPENAI_API_KEY":    "sk-secret",
+		"MY_TOKEN":          "cred://env:global:MY_TOKEN",
+		"CUSTOM_CREDENTIAL": "cred://opaque",
+	})
+	got := map[string]bool{}
+	for _, item := range out {
+		got[item] = true
+	}
+	if !got["SAFE_FLAG=1"] {
+		t.Fatalf("safe env missing: %v", out)
+	}
+	for _, forbidden := range []string{
+		"OPENAI_API_KEY=sk-secret",
+		"MY_TOKEN=cred://env:global:MY_TOKEN",
+		"CUSTOM_CREDENTIAL=cred://opaque",
+	} {
+		if got[forbidden] {
+			t.Fatalf("sensitive env leaked to agent: %v", out)
+		}
+	}
+	if len(out) != 1 {
+		t.Fatalf("safe env output = %v, want only SAFE_FLAG", out)
+	}
+}
+
 // TestBuildAgentCmd_EmptyProjectDir falls back is caller's job — the helper
 // must not panic and still set Dir when a value is provided.
 func TestBuildAgentCmd_NoPanic(t *testing.T) {

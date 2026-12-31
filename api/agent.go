@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"time"
 
@@ -91,16 +92,10 @@ func (s *Server) handleAgentLaunch(w http.ResponseWriter, body map[string]any) {
 	}
 
 	essential := essentialSystemEnv()
-	// Apply resolved extra env vars (merged global + profile + project overrides).
-	// Sensitive values are stored as credential-store refs (cred://…).
-	for k, v := range rt.ExtraEnv {
-		val := pmdb.ResolveEnvValue(v)
-		if strings.HasPrefix(v, pmdb.SensitiveEnvRefPrefix) && val == "" {
-			u.LogShared("AGENT", "skip extra_env %s: credential store locked", k)
-			continue
-		}
-		envOverrides = append(envOverrides, k+"="+val)
-	}
+	// Apply only non-sensitive extra env vars. Long-term provider/device
+	// credentials stay in the local proxy/credential store; an agent must not
+	// inherit them through its environment or launch spec.
+	envOverrides = append(envOverrides, agentSafeEnvOverrides(rt.ExtraEnv)...)
 	cmd.Env = append(essential, envOverrides...)
 
 	if err := launchInTerminal(cmd, envOverrides); err != nil {
@@ -117,6 +112,30 @@ func (s *Server) handleAgentLaunch(w http.ResponseWriter, body map[string]any) {
 	s.sessionsMu.Unlock()
 
 	web.SendJSON(w, map[string]any{"ok": true, "agent": agentName})
+}
+
+// agentSafeEnvOverrides returns deterministic, non-sensitive ExtraEnv entries
+// for launching an agent. Sensitive-looking keys and cred:// references are
+// deliberately omitted; agents authenticate through the local proxy.
+func agentSafeEnvOverrides(extra map[string]string) []string {
+	if len(extra) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(extra))
+	for k := range extra {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := make([]string, 0, len(keys))
+	for _, k := range keys {
+		v := extra[k]
+		if pmdb.IsSensitiveEnvKey(k) || strings.HasPrefix(v, pmdb.SensitiveEnvRefPrefix) {
+			u.LogShared("AGENT", "skip sensitive extra_env %s for launch; agent must use local proxy", k)
+			continue
+		}
+		out = append(out, k+"="+pmdb.ResolveEnvValue(v))
+	}
+	return out
 }
 
 // buildAgentCmd constructs the exec.Cmd (and env overrides) that launches an AI
