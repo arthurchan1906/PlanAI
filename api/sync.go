@@ -311,12 +311,14 @@ func (s *Server) syncAPIEnable(w http.ResponseWriter, r *http.Request, body map[
 		return
 	}
 	storedToken, perr := plan.apply(root, token)
+	// EnableSync committed. Restart the worker even if token persistence
+	// failed so sync does not stay silently stopped until process restart.
+	if s.deps.SyncStart != nil {
+		s.deps.SyncStart()
+	}
 	if perr != nil {
 		web.SendError(w, 500, perr.Error()+"（同步已启用，但 token 未能保存；请重新保存 token）")
 		return
-	}
-	if s.deps.SyncStart != nil {
-		s.deps.SyncStart()
 	}
 	out := map[string]any{"ok": true, "project_id": projectID, "result": res, "token_stored": storedToken}
 	web.SendJSON(w, out)

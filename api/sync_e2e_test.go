@@ -462,3 +462,46 @@ func TestSyncEnableOwnerConflictRestartsWorker(t *testing.T) {
 		t.Fatalf("worker stop/start calls = %d/%d, want 1/1", stopCalls, startCalls)
 	}
 }
+
+// If EnableSync succeeds but persisting the token fails, the worker that was
+// stopped before the operation must still be restarted. Otherwise sync is
+// silently dead until the next process restart.
+func TestSyncEnableTokenSaveFailureRestartsWorker(t *testing.T) {
+	homeRoot := t.TempDir()
+	t.Setenv("HOME", homeRoot)
+	t.Setenv("USERPROFILE", homeRoot)
+	fake := &fakeSyncServer{tmpDir: t.TempDir()}
+	srv := httptest.NewServer(fake)
+	defer srv.Close()
+	home, _ := newSyncProjectEnv(t)
+
+	credDir := filepath.Join(homeRoot, ".aipmc", "credentials.d")
+	if err := os.MkdirAll(credDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(credDir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(credDir, 0o700) })
+
+	stopCalls, startCalls := 0, 0
+	s := New(Deps{
+		SyncStop:  func() { stopCalls++ },
+		SyncStart: func() { startCalls++ },
+	})
+	rec := syncAPICall(t, s, "POST", "/pmai/sync/enable",
+		fmt.Sprintf(`{"server_url":%q,"token":"tok","name":"p1","yes":true,"master_password":"master-pw"}`, srv.URL))
+	if rec.Code == http.StatusOK {
+		t.Fatalf("enable unexpectedly succeeded despite token save failure: %s", rec.Body.String())
+	}
+	cfg, err := syncpkg.LoadConfig(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.Enabled {
+		t.Fatal("EnableSync did not persist the enabled sync config before token save failed")
+	}
+	if stopCalls != 1 || startCalls != 1 {
+		t.Fatalf("worker stop/start calls = %d/%d, want 1/1", stopCalls, startCalls)
+	}
+}
