@@ -19,12 +19,12 @@ type streamToolAcc struct {
 // ChatStream calls /chat/completions with stream=true.
 // onContent is invoked for each text delta; may be nil.
 func (c *Client) ChatStream(messages []ChatMessage, tools []ToolDef, onContent func(string)) (*ChatResponse, error) {
-	if !c.Enabled() {
+	if c == nil || c.chat == nil {
 		return nil, fmt.Errorf("AI not configured: set ai_endpoint in .pmai/config.json")
 	}
 
 	body := map[string]any{
-		"model":    c.chatModel,
+		"model":    c.chat.Model,
 		"messages": messages,
 		"stream":   true,
 	}
@@ -32,7 +32,7 @@ func (c *Client) ChatStream(messages []ChatMessage, tools []ToolDef, onContent f
 		body["tools"] = tools
 	}
 
-	resp, err := c.streamPost(c.endpoint, "/chat/completions", body)
+	resp, err := c.chat.streamPost(body)
 	if err != nil {
 		return nil, err
 	}
@@ -126,29 +126,33 @@ func (c *Client) ChatStream(messages []ChatMessage, tools []ToolDef, onContent f
 	return out, nil
 }
 
-func (c *Client) streamPost(baseURL, path string, body any) (*http.Response, error) {
+func (b *Backend) streamPost(body any) (*http.Response, error) {
 	payload, err := json.Marshal(body)
 	if err != nil {
 		return nil, fmt.Errorf("marshal request: %w", err)
 	}
-	url := baseURL + path
-	req, err := http.NewRequest("POST", url, bytes.NewReader(payload))
+	req, err := http.NewRequest(http.MethodPost, b.Endpoint, bytes.NewReader(payload))
 	if err != nil {
 		return nil, fmt.Errorf("create request: %w", err)
 	}
+	for k, v := range b.Headers {
+		if strings.TrimSpace(k) != "" {
+			req.Header.Set(k, v)
+		}
+	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/event-stream")
-	if c.apiKey != "" {
-		req.Header.Set("Authorization", "Bearer "+c.apiKey)
+	if b.APIKey != "" {
+		req.Header.Set("Authorization", "Bearer "+b.APIKey)
 	}
-	resp, err := c.http.Do(req)
+	resp, err := b.HTTPClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("http post %s: %w", url, err)
+		return nil, fmt.Errorf("http post %s: %w", b.Endpoint, err)
 	}
 	if resp.StatusCode >= 400 {
 		data, _ := io.ReadAll(resp.Body)
 		resp.Body.Close()
-		return nil, fmt.Errorf("HTTP %d from %s: %s", resp.StatusCode, url, string(data))
+		return nil, fmt.Errorf("HTTP %d from %s: %s", resp.StatusCode, b.Endpoint, string(data))
 	}
 	return resp, nil
 }

@@ -54,8 +54,9 @@ func (e *RouteUnavailableError) Error() string {
 
 // ModelRouter resolves virtual model names to provider destinations.
 type ModelRouter struct {
-	registry *pmdb.ModelRegistry
-	mu       sync.RWMutex
+	registry    *pmdb.ModelRegistry
+	projectRoot string
+	mu          sync.RWMutex
 }
 
 // NewModelRouter loads the model registry from disk and returns a router.
@@ -77,6 +78,13 @@ func NewModelRouter() *ModelRouter {
 // credential/provider selection.
 func ResolveModel(reg *pmdb.ModelRegistry, virtualModel, protocol string) (*Route, error) {
 	return (&ModelRouter{registry: reg}).ResolveStrict(virtualModel, protocol)
+}
+
+// ResolveModelForProject resolves a model for a specific project root. Unlike
+// ResolveModel, gateway binding validation uses that project's sync config
+// instead of the process cwd.
+func ResolveModelForProject(reg *pmdb.ModelRegistry, virtualModel, protocol, projectRoot string) (*Route, error) {
+	return (&ModelRouter{registry: reg, projectRoot: projectRoot}).ResolveStrict(virtualModel, protocol)
 }
 
 // Reload re-reads models.json and swaps the registry atomically.
@@ -211,7 +219,7 @@ func (r *ModelRouter) Resolve(virtualModel string, protocol string) (*Route, err
 					}
 					continue
 				}
-				if currentProject := currentGatewayProjectID(); currentProject != "" &&
+				if currentProject := r.currentGatewayProjectID(); currentProject != "" &&
 					strings.TrimSpace(binding.ProjectID) != currentProject {
 					if explicitErr == nil {
 						explicitErr = unavailable(rt, fmt.Sprintf("gateway binding is for project %s, current project is %s", binding.ProjectID, currentProject))
@@ -349,7 +357,17 @@ func (r *ModelRouter) Resolve(virtualModel string, protocol string) (*Route, err
 // in which this proxy process is operating. It is empty for unbound/local-only
 // projects, preserving the legacy single-binding path there.
 func currentGatewayProjectID() string {
-	root := currentInjectProject()
+	return gatewayProjectIDForRoot(currentInjectProject())
+}
+
+func (r *ModelRouter) currentGatewayProjectID() string {
+	if r != nil && strings.TrimSpace(r.projectRoot) != "" {
+		return gatewayProjectIDForRoot(r.projectRoot)
+	}
+	return currentGatewayProjectID()
+}
+
+func gatewayProjectIDForRoot(root string) string {
 	if root == "" {
 		return ""
 	}

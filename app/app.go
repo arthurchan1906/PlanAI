@@ -1,6 +1,9 @@
 package app
 
 import (
+	"net/url"
+	"strconv"
+	"strings"
 	"sync"
 
 	"aipmc/ai"
@@ -8,6 +11,7 @@ import (
 	"aipmc/discussion"
 	"aipmc/mcp"
 	"aipmc/project"
+	"aipmc/proxy"
 	"aipmc/search"
 	"aipmc/u"
 )
@@ -33,70 +37,124 @@ func (a *App) AI() *ai.Client {
 // ReloadAI reads config and (re)initializes the AI client.
 func (a *App) ReloadAI() {
 	cfg := pmdb.LoadConfig()
-	endpoint := cfg.AIEndpoint
-	if endpoint == "" {
-		a.mu.Lock()
-		a.ai = nil
-		a.mu.Unlock()
-		return
+	projectRoot := ""
+	if dbPath, err := pmdb.FindPath(); err == nil {
+		projectRoot = pmdb.ProjectRoot(dbPath)
 	}
-	apiKey := cfg.AIApiKey
-	if apiKey == "" {
-		apiKey = summarizerKeyFromCredentialStore(cfg.AIChatModel)
-	}
+	client := resolveAIClient(projectRoot, cfg, true, "aipmc")
 	a.mu.Lock()
-	a.ai = ai.NewClient(endpoint, cfg.AIEmbeddingEndpoint, cfg.AIModel, cfg.AIChatModel, apiKey)
+	a.ai = client
 	a.mu.Unlock()
 }
 
 // SummarizerFor builds an AI summarizer from the given project's own
 // .pmai/config.json, so the pipeline uses the model configured for that
-// project rather than the serve instance's home project. Returns nil when the
-// project has no AI endpoint configured (L2 summary is then skipped).
+// project rather than the serve instance's home project. Returns nil when no
+// usable resolved model or legacy endpoint is configured (L2 is then skipped).
 func (a *App) SummarizerFor(projectPath string) ai.Summarizer {
 	cfg := pmdb.LoadConfigFor(projectPath)
-	if cfg.AIEndpoint == "" {
-		u.LogShared("PIPELINE", "summarizer project=%s none (no ai_endpoint)", projectPath)
+	client := resolveAIClient(projectPath, cfg, false, "summarizer")
+	if client == nil || !client.Enabled() {
+		u.LogShared("PIPELINE", "summarizer project=%s none", projectPath)
 		return nil
 	}
-	apiKey := cfg.AIApiKey
-	keySrc := "config"
-	if apiKey == "" {
-		apiKey = summarizerKeyFromCredentialStore(cfg.AIChatModel)
-		if apiKey != "" {
-			keySrc = "credential-store"
-		} else {
-			keySrc = "none"
-		}
-	}
-	u.LogShared("PIPELINE", "summarizer project=%s endpoint=%s chat_model=%s key=%s", projectPath, cfg.AIEndpoint, cfg.AIChatModel, keySrc)
-	return ai.NewClient(cfg.AIEndpoint, cfg.AIEmbeddingEndpoint, cfg.AIModel, cfg.AIChatModel, apiKey)
+	u.LogShared("PIPELINE", "summarizer project=%s ready", projectPath)
+	return client
 }
 
-// summarizerKeyFromCredentialStore resolves the API key for the configured
-// chat model through the model registry + credential store, mirroring the
-// proxy's ModelRouter.Resolve. The L2 pipeline then uses the same working key
-// as agent traffic instead of 401-ing when the project config has no explicit
-// ai_api_key (8/14: ED L2 401 root cause).
-func summarizerKeyFromCredentialStore(chatModel string) string {
-	store := pmdb.GetCredentialStore()
-	if store == nil {
-		return ""
-	}
+// resolveAIClient builds an AI client using the same strict model resolver as
+// the proxy. When virtual routing is active, a configured but unregistered or
+// unavailable model fails closed instead of falling back to legacy ai_endpoint.
+func resolveAIClient(projectRoot string, cfg pmdb.Config, includeEmbedding bool, agent string) *ai.Client {
 	reg := pmdb.LoadModelRegistry()
 	if !reg.IsActive() {
-		return ""
+		if strings.TrimSpace(cfg.AIEndpoint) == "" {
+			return nil
+		}
+		return ai.NewClient(cfg.AIEndpoint, cfg.AIEmbeddingEndpoint, cfg.AIModel, cfg.AIChatModel, cfg.AIApiKey)
 	}
-	vm := reg.FindModel(chatModel)
-	if vm == nil {
-		return ""
+
+	chat := resolveAIBackend(reg, cfg.AIChatModel, projectRoot, "chat", agent)
+	var embedding *ai.Backend
+	if includeEmbedding {
+		embedding = resolveAIBackend(reg, cfg.AIModel, projectRoot, "embedding", agent)
 	}
-	for i := range vm.Routes {
-		if k := store.Get(vm.Routes[i].Provider); k != "" {
-			return k
+	if chat == nil && embedding == nil {
+		return nil
+	}
+	return ai.NewClientWithBackends(chat, embedding)
+}
+
+func resolveAIBackend(reg *pmdb.ModelRegistry, model, projectRoot, kind, agent string) *ai.Backend {
+	model = strings.TrimSpace(model)
+	if model == "" {
+		return nil
+	}
+	route, err := proxy.ResolveModelForProject(reg, model, "openai", projectRoot)
+	if err != nil {
+		u.LogShared("AI", "resolve %s project=%s model=%s failed: %v", kind, projectRoot, model, err)
+		return nil
+	}
+	if route == nil {
+		u.LogShared("AI", "resolve %s project=%s model=%s failed: model is not registered", kind, projectRoot, model)
+		return nil
+	}
+	httpClient := proxy.HTTPClientForRoute(route)
+
+	if kind == "embedding" {
+		if route.Gateway {
+			u.LogShared("AI", "resolve embedding project=%s model=%s failed: gateway embedding route unsupported", projectRoot, model)
+			return nil
+		}
+		if strings.TrimSpace(route.BaseURL) == "" || strings.TrimSpace(route.RealModel) == "" {
+			u.LogShared("AI", "resolve embedding project=%s model=%s failed: incomplete route", projectRoot, model)
+			return nil
+		}
+		return &ai.Backend{
+			Endpoint:   strings.TrimRight(route.BaseURL, "/") + "/embeddings",
+			Model:      route.RealModel,
+			APIKey:     route.APIKey,
+			HTTPClient: httpClient,
 		}
 	}
-	return ""
+
+	if route.Gateway {
+		if strings.TrimSpace(route.GatewayServer) == "" ||
+			strings.TrimSpace(route.GatewayProject) == "" ||
+			strings.TrimSpace(route.GatewayToken) == "" ||
+			strings.TrimSpace(route.GatewayModel) == "" {
+			u.LogShared("AI", "resolve chat project=%s model=%s failed: incomplete gateway route", projectRoot, model)
+			return nil
+		}
+		headers := map[string]string{
+			"X-Aipmc-Project-Id": route.GatewayProject,
+			"X-Aipmc-Agent":      agent,
+		}
+		if route.GatewayServerID != "" {
+			headers["X-Aipmc-Expected-Server-Id"] = route.GatewayServerID
+		}
+		if route.GatewayGen > 0 {
+			headers["X-Aipmc-Expected-Instance-Generation"] = strconv.FormatInt(route.GatewayGen, 10)
+		}
+		return &ai.Backend{
+			Endpoint:   strings.TrimRight(route.GatewayServer, "/") + "/device/v1/models/" + url.PathEscape(route.GatewayModel) + "/invoke",
+			Model:      route.GatewayModel,
+			APIKey:     route.GatewayToken,
+			Headers:    headers,
+			HTTPClient: httpClient,
+		}
+	}
+
+	if strings.TrimSpace(route.BaseURL) == "" || strings.TrimSpace(route.RealModel) == "" {
+		u.LogShared("AI", "resolve chat project=%s model=%s failed: incomplete route", projectRoot, model)
+		return nil
+	}
+	return &ai.Backend{
+		Endpoint:   strings.TrimRight(route.BaseURL, "/") + "/chat/completions",
+		Model:      route.RealModel,
+		APIKey:     route.APIKey,
+		HTTPClient: httpClient,
+	}
 }
 
 // RunMCP starts the MCP stdio server with project services wired in.

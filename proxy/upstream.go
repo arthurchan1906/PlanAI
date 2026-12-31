@@ -275,6 +275,12 @@ func upstreamClientFor(route *Route) *http.Client {
 	return upstreamHTTPClient
 }
 
+// HTTPClientForRoute returns the route-specific transport policy for local AI
+// consumers, matching proxy redirect and HTTP-proxy rules.
+func HTTPClientForRoute(route *Route) *http.Client {
+	return upstreamClientFor(route)
+}
+
 func prepareChatUpstream(virtualModel, endpoint, agent string, body any, apiKey *string) (string, []byte, string, bool, *Route, error) {
 	bodyJSON, _ := json.Marshal(body)
 	url, bodyJSON, auth, keyFromRoute, route, err := resolveVirtualRoute(virtualModel, endpoint, agent, bodyJSON, apiKey)
