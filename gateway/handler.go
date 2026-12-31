@@ -59,10 +59,18 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	proxy := httputil.NewSingleHostReverseProxy(&url.URL{
+	backendURL := &url.URL{
 		Scheme: "http",
 		Host:   fmt.Sprintf("127.0.0.1:%d", port),
-	})
+	}
+	proxy := httputil.NewSingleHostReverseProxy(backendURL)
+	director := proxy.Director
+	proxy.Director = func(req *http.Request) {
+		director(req)
+		// The worker validates Host against its own listen port, so use the
+		// backend authority rather than the browser-facing gateway authority.
+		req.Host = backendURL.Host
+	}
 	// Flush immediately so Chat SSE streams are not buffered until completion.
 	proxy.FlushInterval = -1
 	proxy.ErrorHandler = func(rw http.ResponseWriter, req *http.Request, err error) {

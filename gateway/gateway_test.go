@@ -20,6 +20,7 @@ import (
 	"time"
 
 	pmdb "aipmc/db"
+	"aipmc/web"
 )
 
 type closerFunc func() error
@@ -222,6 +223,66 @@ func TestHandlerRoutesLocalProxyAndRejectsUnregistered(t *testing.T) {
 	}
 	if workerHits.Load() != 1 {
 		t.Fatalf("/pmai/projects must not be proxied, worker hits=%d", workerHits.Load())
+	}
+}
+
+// TestHandlerRewritesHostForWorkerPolicy reproduces the multi-project serve
+// path: the browser reaches the gateway on one port, while the worker rejects
+// a Host header whose port differs from its own listen port. The reverse proxy
+// must target the worker's own authority so the worker's Host policy accepts it.
+func TestHandlerRewritesHostForWorkerPolicy(t *testing.T) {
+	home := isolateHome(t)
+	selfDir := filepath.Join(home, "self")
+	otherDir := filepath.Join(home, "other")
+	mustMkdir(t, selfDir, otherDir)
+
+	worker := httptest.NewUnstartedServer(nil)
+	workerPort := worker.Listener.Addr().(*net.TCPAddr).Port
+	policy := web.LocalHostPolicy{BindHost: "127.0.0.1", BindPort: workerPort}
+	worker.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !policy.AllowsRequest(r) {
+			http.Error(w, "forbidden: host or origin not allowed", http.StatusForbidden)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		io.WriteString(w, "ok")
+	})
+	worker.Start()
+	defer worker.Close()
+
+	if err := pmdb.SaveProject(pmdb.ProjectEntry{Path: otherDir, Name: "other", WebPort: workerPort}); err != nil {
+		t.Fatal(err)
+	}
+	m := NewManager(ManagerConfig{
+		SelfPath: selfDir,
+		Health: func(port int) string {
+			if port == workerPort {
+				return otherDir
+			}
+			return ""
+		},
+		PortFree:  func(int) bool { return false },
+		Spawn:     func(string, int) (io.Closer, error) { return nil, fmt.Errorf("must not spawn") },
+		WaitReady: 100 * time.Millisecond,
+	})
+	defer m.Close()
+	h := NewHandler(selfDir, http.NotFoundHandler(), m)
+	gatewayServer := httptest.NewServer(h)
+	defer gatewayServer.Close()
+
+	req, err := http.NewRequest(http.MethodGet, gatewayServer.URL+"/pmai/web/tasks", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set(ProjectHeader, otherDir)
+	resp, err := gatewayServer.Client().Do(req)
+	if err != nil {
+		t.Fatalf("gateway request: %v", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("worker rejected proxied request: status=%d body=%s", resp.StatusCode, body)
 	}
 }
 
