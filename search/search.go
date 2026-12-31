@@ -188,10 +188,7 @@ func fts5WithDB(db *sql.DB, terms []string, query string, limit int) []Hit {
 }
 
 func indexedHits(db *sql.DB, ftsQuery string, limit int) ([]Hit, error) {
-	if err := pmdb.SyncPendingCommitSearch(db); err != nil {
-		return nil, err
-	}
-	if err := pmdb.SyncPendingTaskSearch(db); err != nil {
+	if err := pmdb.SyncPendingSearchIndexes(db); err != nil {
 		return nil, err
 	}
 	rows, err := db.Query(`

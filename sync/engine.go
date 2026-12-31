@@ -1317,6 +1317,9 @@ func (e *Engine) PullOnce(ctx context.Context, limit int) (pullSummary, error) {
 	for _, d := range appliedDeletes {
 		cleanupDerivedAfterDelete(e.DB, d[0], d[1])
 	}
+	if err := pmdb.SyncPendingSearchIndexes(e.DB); err != nil {
+		u.LogShared("SYNC", "refresh search index after pull: %v", err)
+	}
 	return sum, nil
 }
 
@@ -1448,6 +1451,9 @@ func applyChange(tx *sql.Tx, spec tableSpec, ch Change) error {
 				return rerr
 			}
 		}
+	}
+	if err := pmdb.QueueDerivedSearchRefreshTx(tx, spec.name, ch.Key); err != nil {
+		return err
 	}
 	return nil
 }

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 
 	"aipmc/u"
 )
@@ -38,6 +39,34 @@ func CheckSearchIndex(d *sql.DB) error {
 const commitSearchRows = `SELECT title || ' ' || COALESCE(summary, '') || ' ' || COALESCE(evidence_summary, '') ||
  ' ' || COALESCE(review_notes, '') || ' ' || COALESCE(NULLIF(files_json, '[]'), '') || ' ' || commit_hash,
  'commit', id, title FROM commits`
+
+type ftsProjection struct {
+	entity    string
+	idColumn  string
+	selectSQL string
+}
+
+var ftsProjections = []ftsProjection{
+	{"plan", "id", "SELECT title || ' ' || COALESCE(goal, ''), 'plan', id, title FROM plans"},
+	{"bug", "id", `SELECT title || ' ' || COALESCE(description, '') || ' ' || COALESCE(error, '') ||
+		' ' || COALESCE(root_cause, '') || ' ' || COALESCE(fix, '') || ' ' || COALESCE(tags, ''),
+		'bug', id, title FROM bugs`},
+	{"decision", "id", "SELECT title || ' ' || COALESCE(background, '') || ' ' || COALESCE(decision_text, ''), 'decision', id, title FROM decisions"},
+	{"idea", "id", "SELECT title || ' ' || COALESCE(summary, ''), 'idea', id, title FROM ideas"},
+	{"thread", "id", "SELECT title || ' ' || COALESCE(summary, ''), 'thread', id, title FROM threads"},
+	{"principle", "id", "SELECT title || ' ' || COALESCE(summary, ''), 'principle', id, title FROM principles"},
+	{"vision", "id", "SELECT title || ' ' || COALESCE(summary, ''), 'vision', id, title FROM visions"},
+	{"roadmap", "id", "SELECT title, 'roadmap', id, title FROM roadmap"},
+	{"agent", "id", "SELECT name || ' ' || COALESCE(role, ''), 'agent', id, name FROM agent_profiles"},
+}
+
+var ftsProjectionByEntity = func() map[string]ftsProjection {
+	out := make(map[string]ftsProjection, len(ftsProjections))
+	for _, p := range ftsProjections {
+		out[p.entity] = p
+	}
+	return out
+}()
 
 // Queue IDs in the same transaction as the source write. Broken FTS must
 // never block Git sync, including clients writing a batch in one transaction.
@@ -78,6 +107,155 @@ func migrateCommitSearch(d *sql.DB) error {
 
 func SyncPendingCommitSearch(d *sql.DB) error {
 	return syncPendingSearch(d, "commit", "commit_search_pending", "commit_id", "INSERT INTO fts5_index(content, entity_type, entity_id, title) "+commitSearchRows)
+}
+
+// SyncPendingSearchIndexes drains every lazy FTS refresh queue. Callers may
+// invoke it after a pull or before search; failures leave queued rows intact
+// so the next call can retry without blocking sync or local business writes.
+func SyncPendingSearchIndexes(d *sql.DB) error {
+	if err := SyncPendingTaskSearch(d); err != nil {
+		return err
+	}
+	if err := SyncPendingCommitSearch(d); err != nil {
+		return err
+	}
+	return SyncPendingFTSSearch(d)
+}
+
+// QueueDerivedSearchRefreshTx records the FTS work for a shared-table change
+// inside the change transaction. task_notes refresh their parent task; other
+// projected entities use the local-only _aipmc_fts_queue.
+func QueueDerivedSearchRefreshTx(tx *sql.Tx, table, recordKey string) error {
+	if tx == nil {
+		return nil
+	}
+	id, err := firstKeyComponent(recordKey)
+	if err != nil {
+		return err
+	}
+	if table == "task_notes" {
+		var taskID sql.NullString
+		err := tx.QueryRow(`SELECT task_id FROM task_notes WHERE id=?`, id).Scan(&taskID)
+		if errors.Is(err, sql.ErrNoRows) {
+			taskID = sql.NullString{}
+		} else if err != nil {
+			return err
+		}
+		_, err = tx.Exec(`INSERT OR IGNORE INTO task_search_pending(task_id) VALUES (?)`, taskID.String)
+		return err
+	}
+	entity, ok := ftsTableEntityTypes[table]
+	if !ok {
+		return nil
+	}
+	_, err = tx.Exec(`INSERT INTO _aipmc_fts_queue (entity_type, entity_id, op, created_at) VALUES (?, ?, 'refresh', ?)`,
+		entity, id, u.NowISO())
+	return err
+}
+
+var ftsTableEntityTypes = map[string]string{
+	"plans":      "plan",
+	"bugs":       "bug",
+	"decisions":  "decision",
+	"ideas":      "idea",
+	"threads":    "thread",
+	"principles": "principle",
+	"visions":    "vision",
+	"roadmap":    "roadmap",
+}
+
+// SyncPendingFTSSearch refreshes all non-task/non-commit entity projections
+// queued by QueueDerivedSearchRefreshTx. Rows are removed only after their
+// replacement projections are written in the same transaction.
+func SyncPendingFTSSearch(d *sql.DB) error {
+	var exists int
+	if err := d.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='_aipmc_fts_queue'`).Scan(&exists); err != nil {
+		return err
+	}
+	if exists == 0 {
+		return nil
+	}
+	return RetryBusy(func() error {
+		tx, err := d.Begin()
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		rows, err := tx.Query(`SELECT id, entity_type, entity_id FROM _aipmc_fts_queue ORDER BY id`)
+		if err != nil {
+			return err
+		}
+		type queued struct {
+			queueID    int64
+			entityType string
+			entityID   string
+		}
+		var items []queued
+		for rows.Next() {
+			var q queued
+			if err := rows.Scan(&q.queueID, &q.entityType, &q.entityID); err != nil {
+				rows.Close()
+				return err
+			}
+			items = append(items, q)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		rows.Close()
+		if len(items) == 0 {
+			return nil
+		}
+		byEntity := map[string][]string{}
+		seen := map[string]map[string]bool{}
+		queueIDs := make([]any, 0, len(items))
+		for _, it := range items {
+			queueIDs = append(queueIDs, it.queueID)
+			if seen[it.entityType] == nil {
+				seen[it.entityType] = map[string]bool{}
+			}
+			if !seen[it.entityType][it.entityID] {
+				seen[it.entityType][it.entityID] = true
+				byEntity[it.entityType] = append(byEntity[it.entityType], it.entityID)
+			}
+		}
+		for entity, ids := range byEntity {
+			proj, ok := ftsProjectionByEntity[entity]
+			if !ok || len(ids) == 0 {
+				continue
+			}
+			ph := placeholderList(len(ids))
+			args := make([]any, 0, len(ids)+1)
+			args = append(args, entity)
+			for _, id := range ids {
+				args = append(args, id)
+			}
+			if _, err := tx.Exec(`DELETE FROM fts5_index WHERE entity_type=? AND entity_id IN (`+ph+`)`, args...); err != nil {
+				return err
+			}
+			q := "INSERT INTO fts5_index(content, entity_type, entity_id, title) " + proj.selectSQL +
+				" WHERE " + proj.idColumn + " IN (" + ph + ")"
+			idArgs := make([]any, len(ids))
+			for i, id := range ids {
+				idArgs[i] = id
+			}
+			if _, err := tx.Exec(q, idArgs...); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.Exec(`DELETE FROM _aipmc_fts_queue WHERE id IN (`+placeholderList(len(queueIDs))+`)`, queueIDs...); err != nil {
+			return err
+		}
+		return tx.Commit()
+	})
+}
+
+func placeholderList(n int) string {
+	if n <= 0 {
+		return ""
+	}
+	return strings.TrimSuffix(strings.Repeat("?,", n), ",")
 }
 
 // All SQL identifiers are internal constants. The empty ID requests a full
@@ -151,32 +329,15 @@ func rebuildFTS5IndexTx(ctx context.Context, q sqlCtxExecer, fresh bool) error {
 		}
 	}
 
-	projections := []struct {
-		entity    string
-		selectSQL string
-	}{
-		{"plan", "SELECT title || ' ' || COALESCE(goal, ''), 'plan', id, title FROM plans"},
-		{"commit", commitSearchRows},
-		{"bug", `SELECT title || ' ' || COALESCE(description, '') || ' ' || COALESCE(error, '') ||
-			' ' || COALESCE(root_cause, '') || ' ' || COALESCE(fix, '') || ' ' || COALESCE(tags, ''),
-			'bug', id, title FROM bugs`},
-		{"decision", "SELECT title || ' ' || COALESCE(background, '') || ' ' || COALESCE(decision_text, ''), 'decision', id, title FROM decisions"},
-		{"idea", "SELECT title || ' ' || COALESCE(summary, ''), 'idea', id, title FROM ideas"},
-		{"thread", "SELECT title || ' ' || COALESCE(summary, ''), 'thread', id, title FROM threads"},
-		{"principle", "SELECT title || ' ' || COALESCE(summary, ''), 'principle', id, title FROM principles"},
-		{"vision", "SELECT title || ' ' || COALESCE(summary, ''), 'vision', id, title FROM visions"},
-		{"roadmap", "SELECT title, 'roadmap', id, title FROM roadmap"},
-		{"agent", "SELECT name || ' ' || COALESCE(role, ''), 'agent', id, name FROM agent_profiles"},
-		// discussion_log is intentionally NOT projected: entity search never
-		// reads it (search.search.go filters entity_type <> 'discussion') and
-		// sync pull never refreshes it, so the rows were stale dead weight.
+	if _, err := q.ExecContext(ctx, "INSERT INTO fts5_index(content, entity_type, entity_id, title) "+commitSearchRows); err != nil {
+		return fmt.Errorf("rebuild search index for commit: %w", err)
 	}
-	for _, entry := range projections {
+	for _, entry := range ftsProjections {
 		if _, err := q.ExecContext(ctx, "INSERT INTO fts5_index(content, entity_type, entity_id, title) "+entry.selectSQL); err != nil {
 			return fmt.Errorf("rebuild search index for %s: %w", entry.entity, err)
 		}
 	}
-	for _, queue := range []string{"task_search_pending", "commit_search_pending"} {
+	for _, queue := range []string{"task_search_pending", "commit_search_pending", "_aipmc_fts_queue"} {
 		var exists bool
 		if err := q.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name=?)", queue).Scan(&exists); err != nil {
 			return err
