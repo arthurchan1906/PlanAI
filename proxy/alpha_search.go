@@ -21,20 +21,14 @@ func handleAlphaSearch(w http.ResponseWriter, r *http.Request, body []byte) {
 	}
 	var route *Route
 	router := loadCfg().router
-	if router != nil && model != "" && router.ShouldPassthroughResponses(model) {
+	if router != nil && router.IsActive() {
 		var rerr error
-		route, rerr = router.Resolve(model, "responses")
+		route, rerr = router.ResolveStrict(model, "responses")
 		if rerr != nil {
 			http.Error(w, rerr.Error(), upstreamErrorStatus(rerr))
 			return
 		}
-	} else if router != nil && router.IsActive() && model != "" {
-		// Surface explicit-route fail-closed errors (gateway/locked) instead of
-		// silently treating the model as unrouted.
-		if rt, rerr := router.Resolve(model, "responses"); rerr != nil {
-			http.Error(w, rerr.Error(), upstreamErrorStatus(rerr))
-			return
-		} else if rt != nil && rt.Gateway {
+		if route != nil && route.Gateway {
 			http.Error(w, "alpha search is not supported for gateway-routed models", http.StatusServiceUnavailable)
 			return
 		}

@@ -102,19 +102,18 @@ func resolveVirtualRoute(virtualModel, endpoint, agent string, bodyJSON []byte, 
 		virtualModel = cm
 		body = replaceModelInBody(bodyJSON, cm)
 	}
-	if virtualModel == "" {
-		return
-	}
 	router := loadCfg().router
 	if router == nil || !router.IsActive() {
+		// No active virtual registry: preserve the legacy global-upstream path.
 		return
 	}
-	route, rerr := router.Resolve(virtualModel, "openai")
+	route, rerr := router.ResolveStrict(virtualModel, "openai")
 	if rerr != nil {
 		err = rerr
 		return
 	}
 	if route == nil {
+		// Defensive: ResolveStrict only returns nil for an inactive router.
 		return
 	}
 	resolved = route

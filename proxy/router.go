@@ -329,6 +329,28 @@ func (r *ModelRouter) Resolve(virtualModel string, protocol string) (*Route, err
 	return nil, nil
 }
 
+// ResolveStrict is the request-path resolver used by proxy handlers. When
+// virtual routing is active, it never returns (nil, nil): an unknown model or
+// a registered model with no usable route is an error, so callers cannot
+// silently fall back to the legacy global upstream.
+func (r *ModelRouter) ResolveStrict(virtualModel string, protocol string) (*Route, error) {
+	if !r.IsActive() {
+		return nil, nil
+	}
+	model := strings.TrimSpace(virtualModel)
+	if model == "" {
+		return nil, &RouteUnavailableError{Model: virtualModel, Reason: "model is required while virtual routing is active"}
+	}
+	route, err := r.Resolve(model, protocol)
+	if err != nil {
+		return nil, err
+	}
+	if route == nil {
+		return nil, &RouteUnavailableError{Model: model, Reason: "model is not registered or has no available route"}
+	}
+	return route, nil
+}
+
 // buildRoute constructs a Route from a ModelRoute entry.
 func (r *ModelRouter) buildRoute(reg *pmdb.ModelRegistry, rt *pmdb.ModelRoute, protocol, apiKey string) *Route {
 	prov := reg.FindProvider(rt.Provider)

@@ -28,13 +28,11 @@ func handleAnthropicPassthrough(w http.ResponseWriter, r *http.Request) {
 	// 3. Resolve virtual model routing, or use proxyModel fallback
 	var route *Route
 	if router := loadCfg().router; router != nil && router.IsActive() {
-		if peekedModel != "" {
-			var rerr error
-			route, rerr = router.Resolve(peekedModel, "anthropic")
-			if rerr != nil {
-				http.Error(w, rerr.Error(), upstreamErrorStatus(rerr))
-				return
-			}
+		var rerr error
+		route, rerr = router.ResolveStrict(peekedModel, "anthropic")
+		if rerr != nil {
+			http.Error(w, rerr.Error(), upstreamErrorStatus(rerr))
+			return
 		}
 	}
 	if route != nil {

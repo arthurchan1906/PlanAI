@@ -32,13 +32,11 @@ func handleResponsesPassthrough(w http.ResponseWriter, r *http.Request, block st
 
 	var route *Route
 	if router := loadCfg().router; router != nil && router.IsActive() {
-		if peekedModel != "" {
-			var rerr error
-			route, rerr = router.Resolve(peekedModel, "responses")
-			if rerr != nil {
-				http.Error(w, rerr.Error(), upstreamErrorStatus(rerr))
-				return
-			}
+		var rerr error
+		route, rerr = router.ResolveStrict(peekedModel, "responses")
+		if rerr != nil {
+			http.Error(w, rerr.Error(), upstreamErrorStatus(rerr))
+			return
 		}
 	}
 	auth := ""
