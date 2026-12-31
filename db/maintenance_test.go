@@ -14,6 +14,7 @@ import (
 )
 
 const maintHelperEnv = "AIPMC_MAINT_HELPER"
+const openHolderEnv = "AIPMC_OPEN_HOLDER_ROOT"
 
 // TestMaintenanceHelperProcess holds the maintenance lock in a child process
 // until its stdin is closed.
@@ -35,6 +36,28 @@ func TestMaintenanceHelperProcess(t *testing.T) {
 		os.Exit(3)
 	}
 	fmt.Println("MAINT_RELEASED")
+	os.Exit(0)
+}
+
+// TestOpenProjectHolderProcess is a long-lived cooperative client (the shape
+// used by daemon/serve): it opens a project DB through the normal connector
+// and keeps the pool alive until stdin closes.
+func TestOpenProjectHolderProcess(t *testing.T) {
+	root := os.Getenv(openHolderEnv)
+	if root == "" {
+		t.Skip("helper process only")
+	}
+	db, err := OpenProject(root)
+	if err != nil {
+		fmt.Println("HOLDER_ERR:" + err.Error())
+		os.Exit(2)
+	}
+	fmt.Println("HOLDER_READY")
+	_, _ = bufio.NewReader(os.Stdin).ReadString('\n')
+	if err := db.Close(); err != nil {
+		fmt.Println("HOLDER_ERR:" + err.Error())
+		os.Exit(3)
+	}
 	os.Exit(0)
 }
 
@@ -146,6 +169,70 @@ func TestMaintenanceBlocksCachedSharedConnection(t *testing.T) {
 	}
 	if _, err := d2.Exec(`SELECT 1`); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A daemon/serve-like process holding a normal OpenProject pool must keep a
+// shared maintenance lease for as long as its physical connection is alive.
+// BeginMaintenance from another process must fail instead of replacing the DB.
+func TestMaintenanceBlocksLongLivedOpenProjectConnection(t *testing.T) {
+	root := t.TempDir()
+	dbPath := ProjectDBPath(root)
+	makeDataDir(t, dbPath)
+	makeSchemaCurrentDB(t, dbPath)
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(exe, "-test.run=TestOpenProjectHolderProcess", "-test.v")
+	cmd.Env = append(os.Environ(), openHolderEnv+"="+root)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd.Stderr = os.Stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	sc := bufio.NewScanner(stdout)
+	ready := false
+	for sc.Scan() {
+		if sc.Text() == "HOLDER_READY" {
+			ready = true
+			break
+		}
+	}
+	if !ready {
+		t.Fatalf("holder did not become ready: %v", sc.Err())
+	}
+
+	m, err := BeginMaintenance(dbPath, "test")
+	if err == nil {
+		_ = m.Release()
+		t.Fatal("maintenance admitted while a long-lived OpenProject connection is alive")
+	}
+	var me *MaintenanceError
+	if !errors.As(err, &me) || !me.Busy {
+		t.Fatalf("BeginMaintenance err = %v, want busy *MaintenanceError", err)
+	}
+
+	fmt.Fprintln(stdin, "release")
+	stdin.Close()
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("holder exit: %v", err)
+	}
+
+	m, err = BeginMaintenance(dbPath, "after-holder")
+	if err != nil {
+		t.Fatalf("BeginMaintenance after holder exit: %v", err)
+	}
+	if err := m.Release(); err != nil {
+		t.Fatalf("release maintenance: %v", err)
 	}
 }
 
