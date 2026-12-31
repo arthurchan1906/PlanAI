@@ -23,7 +23,8 @@ func handleAlphaSearch(w http.ResponseWriter, r *http.Request, body []byte) {
 	router := loadCfg().router
 	if router != nil && router.IsActive() {
 		var rerr error
-		route, rerr = router.ResolveStrict(model, "responses")
+		projectRoot := requestedProjectRoot(body, r.Header, requestSessionIDFromContext(r.Context()))
+		route, rerr = router.ResolveStrictForProject(model, "responses", projectRoot)
 		if rerr != nil {
 			http.Error(w, rerr.Error(), upstreamErrorStatus(rerr))
 			return

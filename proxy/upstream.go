@@ -11,6 +11,8 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+
+	"aipmc/sessionmap"
 )
 
 // =============================================================================
@@ -91,7 +93,7 @@ func unifiedToOpenAI(req *UnifiedReq) *OpenAIRequest {
 // (callers must not treat the agent's inbound placeholder key as authoritative).
 // resolved is the matched route (nil for the legacy/global upstream path); for
 // gateway routes resolved.Gateway is true and the request body is replaced.
-func resolveVirtualRoute(virtualModel, endpoint, agent string, bodyJSON []byte, apiKey *string) (url string, body []byte, auth string, keyFromRoute bool, resolved *Route, err error) {
+func resolveVirtualRoute(virtualModel, endpoint, agent string, bodyJSON []byte, apiKey *string, projectRoot string) (url string, body []byte, auth string, keyFromRoute bool, resolved *Route, err error) {
 	url = loadCfg().upstreamURL + "/" + endpoint
 	body = bodyJSON
 
@@ -107,7 +109,7 @@ func resolveVirtualRoute(virtualModel, endpoint, agent string, bodyJSON []byte, 
 		// No active virtual registry: preserve the legacy global-upstream path.
 		return
 	}
-	route, rerr := router.ResolveStrict(virtualModel, "openai")
+	route, rerr := router.ResolveStrictForProject(virtualModel, "openai", projectRoot)
 	if rerr != nil {
 		err = rerr
 		return
@@ -281,9 +283,47 @@ func HTTPClientForRoute(route *Route) *http.Client {
 	return upstreamClientFor(route)
 }
 
-func prepareChatUpstream(virtualModel, endpoint, agent string, body any, apiKey *string) (string, []byte, string, bool, *Route, error) {
+// requestSessionIDContext carries the session ID extracted by a protocol
+// adapter into the shared upstream router. The ID is attribution only, never
+// authentication.
+type requestSessionIDContextKey struct{}
+
+func withRequestSessionID(ctx context.Context, sessionID string) context.Context {
+	if strings.TrimSpace(sessionID) == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, requestSessionIDContextKey{}, strings.TrimSpace(sessionID))
+}
+
+func requestSessionIDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	sid, _ := ctx.Value(requestSessionIDContextKey{}).(string)
+	return strings.TrimSpace(sid)
+}
+
+// requestedProjectRoot returns the project attributed to this request. Only
+// the persistent session -> project map is authoritative; process cwd and
+// arbitrary paths mentioned in the conversation are deliberately ignored.
+func requestedProjectRoot(bodyJSON []byte, header http.Header, sessionID string) string {
+	if strings.TrimSpace(sessionID) == "" {
+		sessionID = extractSessionID(bodyJSON, header)
+	}
+	if strings.TrimSpace(sessionID) == "" {
+		return ""
+	}
+	e, ok := sessionmap.Lookup(sessionID)
+	if !ok {
+		return ""
+	}
+	return strings.TrimSpace(e.ProjectRoot)
+}
+
+func prepareChatUpstream(virtualModel, endpoint, agent string, body any, apiKey *string, sessionID string, header http.Header) (string, []byte, string, bool, *Route, error) {
 	bodyJSON, _ := json.Marshal(body)
-	url, bodyJSON, auth, keyFromRoute, route, err := resolveVirtualRoute(virtualModel, endpoint, agent, bodyJSON, apiKey)
+	projectRoot := requestedProjectRoot(bodyJSON, header, sessionID)
+	url, bodyJSON, auth, keyFromRoute, route, err := resolveVirtualRoute(virtualModel, endpoint, agent, bodyJSON, apiKey, projectRoot)
 	if err != nil {
 		return "", nil, "", false, nil, err
 	}
@@ -298,15 +338,17 @@ func prepareChatUpstream(virtualModel, endpoint, agent string, body any, apiKey 
 // carry its context/cancellation. A bounded timeout prevents a hung upstream
 // from pinning the handler goroutine forever.
 func forwardToUpstream(endpoint string, body any, apiKey string, virtualModel, agent string, origReq *http.Request) ([]byte, error) {
-	urlStr, bodyJSON, auth, routeKey, route, err := prepareChatUpstream(virtualModel, endpoint, agent, body, &apiKey)
-	if err != nil {
-		return nil, err
-	}
 	ctx := context.Background()
 	var srcHeader http.Header
+	sessionID := ""
 	if origReq != nil {
 		ctx = origReq.Context()
 		srcHeader = origReq.Header
+		sessionID = requestSessionIDFromContext(ctx)
+	}
+	urlStr, bodyJSON, auth, routeKey, route, err := prepareChatUpstream(virtualModel, endpoint, agent, body, &apiKey, sessionID, srcHeader)
+	if err != nil {
+		return nil, err
 	}
 	ctx, cancel := context.WithTimeout(ctx, proxyNonStreamUpstreamTimeout)
 	defer cancel()
@@ -352,7 +394,13 @@ func forwardToUpstream(endpoint string, body any, apiKey string, virtualModel, a
 // The caller MUST close the returned body when done.
 // origReq is the original agent request, used to copy relevant headers.
 func forwardToUpstreamStream(endpoint string, body any, apiKey string, virtualModel, agent string, origReq *http.Request) (io.ReadCloser, error) {
-	urlStr, bodyJSON, auth, routeKey, route, err := prepareChatUpstream(virtualModel, endpoint, agent, body, &apiKey)
+	sessionID := ""
+	var header http.Header
+	if origReq != nil {
+		sessionID = requestSessionIDFromContext(origReq.Context())
+		header = origReq.Header
+	}
+	urlStr, bodyJSON, auth, routeKey, route, err := prepareChatUpstream(virtualModel, endpoint, agent, body, &apiKey, sessionID, header)
 	if err != nil {
 		return nil, err
 	}

@@ -1043,6 +1043,7 @@ func handleUnifiedNonStream(w http.ResponseWriter, r *http.Request, adapter Prot
 	rawBody, stats := dedupeRequestBody(rawBody, detectAgent(r.URL.Path))
 	r.Body = io.NopCloser(strings.NewReader(string(rawBody)))
 	sessionID := extractSessionID(rawBody, r.Header)
+	r = r.WithContext(withRequestSessionID(r.Context(), sessionID))
 
 	req, err := adapter.ParseRequest(r)
 	if err != nil {
@@ -1160,6 +1161,7 @@ func handleUnifiedStream(w http.ResponseWriter, r *http.Request, adapter Protoco
 	rawBody, stats := dedupeRequestBody(rawBody, detectAgent(r.URL.Path))
 	r.Body = io.NopCloser(strings.NewReader(string(rawBody)))
 	sessionID := extractSessionID(rawBody, r.Header)
+	r = r.WithContext(withRequestSessionID(r.Context(), sessionID))
 
 	req, err := adapter.ParseRequest(r)
 	if err != nil {
@@ -1299,6 +1301,7 @@ func handleOpenAIChatPassthrough(w http.ResponseWriter, r *http.Request) {
 	virtualModel := model
 
 	sessionID := extractSessionID(rawBody, r.Header)
+	r = r.WithContext(withRequestSessionID(r.Context(), sessionID))
 
 	// ── Capture (for Proxy Inspector) ──
 	capID := startCapture(agent, r.Method, r.URL.Path, model, rawBody, copyHeaders(r), nil, stats)

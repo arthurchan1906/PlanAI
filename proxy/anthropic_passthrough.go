@@ -29,7 +29,8 @@ func handleAnthropicPassthrough(w http.ResponseWriter, r *http.Request) {
 	var route *Route
 	if router := loadCfg().router; router != nil && router.IsActive() {
 		var rerr error
-		route, rerr = router.ResolveStrict(peekedModel, "anthropic")
+		projectRoot := requestedProjectRoot(body, r.Header, requestSessionIDFromContext(r.Context()))
+		route, rerr = router.ResolveStrictForProject(peekedModel, "anthropic", projectRoot)
 		if rerr != nil {
 			http.Error(w, rerr.Error(), upstreamErrorStatus(rerr))
 			return

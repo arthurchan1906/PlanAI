@@ -154,6 +154,10 @@ func (r *ModelRouter) IsActive() bool {
 //     fail closed instead of silently sending the request to the global
 //     upstream.
 func (r *ModelRouter) Resolve(virtualModel string, protocol string) (*Route, error) {
+	return r.resolve(virtualModel, protocol, r.projectRoot)
+}
+
+func (r *ModelRouter) resolve(virtualModel string, protocol, projectRoot string) (*Route, error) {
 	if r == nil {
 		return nil, nil
 	}
@@ -241,20 +245,17 @@ func (r *ModelRouter) Resolve(virtualModel string, protocol string) (*Route, err
 					}
 					continue
 				}
-				if r.projectRoot != "" {
-					if err := validateGatewayBindingForRoot(binding, r.projectRoot, true); err != nil {
-						if explicitErr == nil {
-							explicitErr = unavailable(rt, err.Error())
-						}
-						continue
+				if strings.TrimSpace(projectRoot) == "" {
+					if explicitErr == nil {
+						explicitErr = unavailable(rt, "gateway route requires project attribution from the requesting session")
 					}
-				} else if root := currentInjectProject(); root != "" {
-					if err := validateGatewayBindingForRoot(binding, root, false); err != nil {
-						if explicitErr == nil {
-							explicitErr = unavailable(rt, err.Error())
-						}
-						continue
+					continue
+				}
+				if err := validateGatewayBindingForRoot(binding, projectRoot); err != nil {
+					if explicitErr == nil {
+						explicitErr = unavailable(rt, err.Error())
 					}
+					continue
 				}
 				token := ""
 				if store != nil {
@@ -384,15 +385,17 @@ func (r *ModelRouter) Resolve(virtualModel string, protocol string) (*Route, err
 }
 
 // validateGatewayBindingForRoot checks that the global gateway binding belongs
-// to this local project and to the same pinned server instance. Explicit
-// project resolution requires a real project binding; the implicit proxy path
-// keeps supporting local-only projects while still rejecting identity mismatches.
-func validateGatewayBindingForRoot(binding *pmdb.GatewayBinding, root string, requireBound bool) error {
-	if binding == nil || root == "" {
-		if requireBound {
-			return fmt.Errorf("gateway binding project is not bound")
-		}
-		return nil
+// to the attributed local project and to the same pinned server instance.
+// Missing attribution or an unbound project must fail closed: in a shared
+// proxy, the process cwd is not a trustworthy substitute for per-request
+// project identity.
+func validateGatewayBindingForRoot(binding *pmdb.GatewayBinding, root string) error {
+	root = strings.TrimSpace(root)
+	if root == "" {
+		return fmt.Errorf("gateway route requires project attribution from the requesting session")
+	}
+	if binding == nil {
+		return fmt.Errorf("gateway binding is missing — run `aipmc gateway setup`")
 	}
 	cfg, err := syncpkg.LoadConfig(root)
 	if err != nil {
@@ -400,10 +403,7 @@ func validateGatewayBindingForRoot(binding *pmdb.GatewayBinding, root string, re
 	}
 	projectID := strings.TrimSpace(cfg.ProjectID)
 	if projectID == "" {
-		if requireBound {
-			return fmt.Errorf("project %s is not bound to a managed project", root)
-		}
-		return nil
+		return fmt.Errorf("project %s is not bound to a managed project", root)
 	}
 	bindingProject := strings.TrimSpace(binding.ProjectID)
 	if bindingProject != projectID {
@@ -437,6 +437,17 @@ func validateGatewayBindingForRoot(binding *pmdb.GatewayBinding, root string, re
 // a registered model with no usable route is an error, so callers cannot
 // silently fall back to the legacy global upstream.
 func (r *ModelRouter) ResolveStrict(virtualModel string, protocol string) (*Route, error) {
+	return r.resolveStrict(virtualModel, protocol, r.projectRoot)
+}
+
+// ResolveStrictForProject resolves a request for an explicitly attributed
+// project. The proxy uses this per request so a shared proxy process cannot
+// leak one project's gateway binding into another project's request.
+func (r *ModelRouter) ResolveStrictForProject(virtualModel, protocol, projectRoot string) (*Route, error) {
+	return r.resolveStrict(virtualModel, protocol, projectRoot)
+}
+
+func (r *ModelRouter) resolveStrict(virtualModel, protocol, projectRoot string) (*Route, error) {
 	if r == nil {
 		return nil, nil
 	}
@@ -450,7 +461,7 @@ func (r *ModelRouter) ResolveStrict(virtualModel string, protocol string) (*Rout
 	if model == "" {
 		return nil, &RouteUnavailableError{Model: virtualModel, Reason: "model is required while virtual routing is active"}
 	}
-	route, err := r.Resolve(model, protocol)
+	route, err := r.resolve(model, protocol, projectRoot)
 	if err != nil {
 		return nil, err
 	}

@@ -33,7 +33,8 @@ func handleResponsesPassthrough(w http.ResponseWriter, r *http.Request, block st
 	var route *Route
 	if router := loadCfg().router; router != nil && router.IsActive() {
 		var rerr error
-		route, rerr = router.ResolveStrict(peekedModel, "responses")
+		projectRoot := requestedProjectRoot(body, r.Header, requestSessionIDFromContext(r.Context()))
+		route, rerr = router.ResolveStrictForProject(peekedModel, "responses", projectRoot)
 		if rerr != nil {
 			http.Error(w, rerr.Error(), upstreamErrorStatus(rerr))
 			return

@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	pmdb "aipmc/db"
+	"aipmc/sessionmap"
 	syncpkg "aipmc/sync"
 )
 
@@ -35,8 +36,12 @@ func TestResolveGatewayRoute(t *testing.T) {
 		t.Fatalf("Validate gateway route: %v", err)
 	}
 	r := &ModelRouter{registry: reg}
+	root := filepath.Join(home, "project-a")
+	if err := os.MkdirAll(filepath.Join(root, ".pmai"), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	// No binding: fail closed with a gateway route error (never fall back).
-	if _, err := r.Resolve("e2e-mock", "openai"); err == nil {
+	if _, err := r.ResolveStrictForProject("e2e-mock", "openai", root); err == nil {
 		t.Fatal("gateway route without binding must fail closed")
 	} else {
 		var ue *RouteUnavailableError
@@ -50,10 +55,16 @@ func TestResolveGatewayRoute(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	if err := syncpkg.SaveConfig(root, syncpkg.Config{
+		Enabled: true, ProjectID: "prj_a", ServerURL: "http://127.0.0.1:8787",
+		ServerID: "srv_1", InstanceGeneration: 2,
+	}); err != nil {
+		t.Fatal(err)
+	}
 	prev := pmdb.GetCredentialStore()
 	pmdb.SetCredentialStore(&pmdb.CredentialStore{Keys: map[string]string{pmdb.GatewayCredentialKey: "aipm_dev_tok"}, Profile: "default"})
 	t.Cleanup(func() { pmdb.SetCredentialStore(prev) })
-	route, err := r.Resolve("e2e-mock", "openai")
+	route, err := r.ResolveStrictForProject("e2e-mock", "openai", root)
 	if err != nil || route == nil {
 		t.Fatalf("Resolve: route=%v err=%v", route, err)
 	}
@@ -76,7 +87,6 @@ func TestGatewayBindingMustMatchCurrentProject(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(root, ".pmai"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("PMAI_HOME", filepath.Join(root, ".pmai"))
 	if err := syncpkg.SaveConfig(root, syncpkg.Config{
 		ServerURL: "http://127.0.0.1:8787", ProjectID: "prj_b", Enabled: true,
 	}); err != nil {
@@ -92,7 +102,7 @@ func TestGatewayBindingMustMatchCurrentProject(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := &ModelRouter{registry: gatewayTestRegistry()}
-	if _, err := r.Resolve("e2e-mock", "openai"); err == nil || !strings.Contains(err.Error(), "project") {
+	if _, err := r.ResolveStrictForProject("e2e-mock", "openai", root); err == nil || !strings.Contains(err.Error(), "project") {
 		t.Fatalf("cross-project gateway binding err = %v, want project mismatch", err)
 	}
 	if err := pmdb.SaveGatewayBinding(&pmdb.GatewayBinding{
@@ -100,7 +110,7 @@ func TestGatewayBindingMustMatchCurrentProject(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	route, err := r.Resolve("e2e-mock", "openai")
+	route, err := r.ResolveStrictForProject("e2e-mock", "openai", root)
 	if err != nil || route == nil || route.GatewayProject != "prj_b" {
 		t.Fatalf("matching gateway binding: route=%+v err=%v", route, err)
 	}
@@ -127,6 +137,19 @@ func TestForwardToUpstreamGatewayRoute(t *testing.T) {
 		_, _ = io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"pong"}}],"usage":{"prompt_tokens":1,"completion_tokens":2,"total_tokens":3}}`)
 	}))
 	defer fake.Close()
+	root := filepath.Join(home, "project-a")
+	if err := os.MkdirAll(filepath.Join(root, ".pmai"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := syncpkg.SaveConfig(root, syncpkg.Config{
+		Enabled: true, ProjectID: "prj_a", ServerURL: fake.URL,
+		ServerID: "srv_9", InstanceGeneration: 3,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := sessionmap.Record("sess-gw", "claude-code", root, root); err != nil {
+		t.Fatal(err)
+	}
 	if err := pmdb.SaveGatewayBinding(&pmdb.GatewayBinding{
 		ServerURL: fake.URL, ProjectID: "prj_a", ServerID: "srv_9", InstanceGeneration: 3,
 	}); err != nil {
@@ -142,6 +165,7 @@ func TestForwardToUpstreamGatewayRoute(t *testing.T) {
 
 	req := httptest.NewRequest("POST", "/v1/messages", strings.NewReader(`{}`))
 	req.Header.Set("Authorization", "Bearer placeholder-local")
+	req.Header.Set("X-Claude-Code-Session-Id", "sess-gw")
 	respBody, err := forwardToUpstream("chat/completions",
 		map[string]any{"model": "e2e-mock", "messages": []any{map[string]any{"role": "user", "content": "ping"}}},
 		"", "e2e-mock", "claude", req)
@@ -217,6 +241,15 @@ func TestGatewayCredentialLiveReload(t *testing.T) {
 	}
 	loaded.UnlockSession([]byte("pw"))
 	pmdb.SetCredentialStore(loaded)
+	root := filepath.Join(home, "project-a")
+	if err := os.MkdirAll(filepath.Join(root, ".pmai"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := syncpkg.SaveConfig(root, syncpkg.Config{
+		Enabled: true, ProjectID: "prj_a", ServerURL: "http://127.0.0.1:8787",
+	}); err != nil {
+		t.Fatal(err)
+	}
 	if err := pmdb.SaveGatewayBinding(&pmdb.GatewayBinding{ServerURL: "http://127.0.0.1:8787", ProjectID: "prj_a"}); err != nil {
 		t.Fatal(err)
 	}
@@ -224,7 +257,7 @@ func TestGatewayCredentialLiveReload(t *testing.T) {
 	if err := reg.Validate(); err != nil {
 		t.Fatal(err)
 	}
-	r := &ModelRouter{registry: reg}
+	r := &ModelRouter{registry: reg, projectRoot: root}
 	if _, err := r.Resolve("e2e-mock", "openai"); err == nil {
 		t.Fatal("expected fail-closed without gateway credential")
 	}
