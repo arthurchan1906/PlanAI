@@ -21,7 +21,7 @@ func TestPushPullSendEpoch(t *testing.T) {
 	execT(t, d, `INSERT INTO links (id, source_type, source_id, relation, target_type, target_id, note, created_at) VALUES ('link-1','task','t1','rel','idea','i1','n1','2026-12-28T00:00:00Z')`)
 	hc := &http.Client{Transport: handlerTransport{h: f}}
 	opts := WorkerOptions{
-		DB: d, ProjectID: "prj_test", Client: &Client{BaseURL: "http://aipmc.test", Token: "tok", HTTP: hc},
+		DB: d, ProjectID: "prj_test", Client: &Client{BaseURL: "https://aipmc.test", Token: "tok", HTTP: hc},
 		Pause: time.Millisecond, BaselineEpoch: 1,
 	}
 	st, err := SyncOnce(ctx, opts)
@@ -54,7 +54,7 @@ func TestWorkerStopsOnRebindRequired(t *testing.T) {
 	go func() {
 		done <- RunWorker(ctx, WorkerOptions{
 			DB: d, ProjectID: "prj_test",
-			Client:   &Client{BaseURL: "http://aipmc.test", Token: "tok", HTTP: &http.Client{Transport: handlerTransport{h: f}}},
+			Client:   &Client{BaseURL: "https://aipmc.test", Token: "tok", HTTP: &http.Client{Transport: handlerTransport{h: f}}},
 			Interval: time.Millisecond, Pause: time.Millisecond, BaselineEpoch: 1,
 			OnError: func(e error) {
 				mu.Lock()
@@ -106,7 +106,7 @@ func TestOldServerOmittedEpochNoFalseRebind(t *testing.T) {
 	execT(t, d, `INSERT INTO discussion_log (id, session_id, role, source, content, created_at) VALUES ('d1','s1','user','claude-code','hello','2026-12-28T00:00:00Z')`)
 	opts := WorkerOptions{
 		DB: d, ProjectID: "prj_test",
-		Client: &Client{BaseURL: "http://aipmc.test", Token: "tok", HTTP: &http.Client{Transport: handlerTransport{h: f}}},
+		Client: &Client{BaseURL: "https://aipmc.test", Token: "tok", HTTP: &http.Client{Transport: handlerTransport{h: f}}},
 		Pause:  time.Millisecond, BaselineEpoch: 1,
 	}
 	if _, err := SyncOnce(context.Background(), opts); err != nil {

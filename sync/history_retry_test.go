@@ -146,7 +146,7 @@ func TestResumePausedV13History(t *testing.T) {
 			if pending {
 				f.head = 4
 			}
-			opts := EnableOptions{DB: d, DBPath: path, ProjectRoot: root, ServerURL: "http://aipmc.test", Token: "tok", ProjectID: "prj_test", DeviceID: "dev_a", HTTP: &http.Client{Transport: handlerTransport{h: f}}}
+			opts := EnableOptions{DB: d, DBPath: path, ProjectRoot: root, ServerURL: "https://aipmc.test", Token: "tok", ProjectID: "prj_test", DeviceID: "dev_a", HTTP: &http.Client{Transport: handlerTransport{h: f}}}
 			if err := InitLocal(d, 1); err != nil {
 				t.Fatal(err)
 			}

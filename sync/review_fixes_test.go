@@ -118,7 +118,7 @@ func TestPushConcurrentEditDuringConflictPreserved(t *testing.T) {
 	tr := &pushHookTransport{h: f, beforePush: func() {
 		execT(t, d, `UPDATE tasks SET last_note='concurrent note' WHERE id='t1'`)
 	}}
-	eng := &Engine{DB: d, ProjectID: "prj_test", Client: &Client{BaseURL: "http://aipmc.test", Token: "tok", HTTP: &http.Client{Transport: tr}}}
+	eng := &Engine{DB: d, ProjectID: "prj_test", Client: &Client{BaseURL: "https://aipmc.test", Token: "tok", HTTP: &http.Client{Transport: tr}}}
 	sum, err := eng.PushOnce(context.Background(), 200)
 	if err != nil {
 		t.Fatal(err)
@@ -170,7 +170,7 @@ func TestPushConflictVersionZeroRebasesAndConverges(t *testing.T) {
 
 	opts := WorkerOptions{
 		DB: d, ProjectID: "prj_test",
-		Client: &Client{BaseURL: "http://aipmc.test", Token: "tok", HTTP: &http.Client{Transport: handlerTransport{h: f}}},
+		Client: &Client{BaseURL: "https://aipmc.test", Token: "tok", HTTP: &http.Client{Transport: handlerTransport{h: f}}},
 		Pause:  time.Millisecond, BaselineEpoch: 1,
 	}
 	if _, err := SyncOnce(context.Background(), opts); err != nil {
@@ -219,7 +219,7 @@ func TestPushCommitTasksMissingParentHealsCommitFirst(t *testing.T) {
 	execT(t, d, `UPDATE commit_tasks SET created_at='2026-01-02' WHERE commit_id='c1' AND task_id='t1'`)
 	opts := WorkerOptions{
 		DB: d, ProjectID: "prj_test",
-		Client: &Client{BaseURL: "http://aipmc.test", Token: "tok", HTTP: &http.Client{Transport: handlerTransport{h: f}}},
+		Client: &Client{BaseURL: "https://aipmc.test", Token: "tok", HTTP: &http.Client{Transport: handlerTransport{h: f}}},
 		Pause:  time.Millisecond, BaselineEpoch: 1,
 	}
 	if _, err := SyncOnce(context.Background(), opts); err != nil {
@@ -388,7 +388,7 @@ func TestPushSplitsOversizedTxnGroup(t *testing.T) {
 	seed("txn-big", 700)
 	opts := WorkerOptions{
 		DB: d, ProjectID: "prj_test",
-		Client: &Client{BaseURL: "http://aipmc.test", Token: "tok", HTTP: &http.Client{Transport: handlerTransport{h: f}}},
+		Client: &Client{BaseURL: "https://aipmc.test", Token: "tok", HTTP: &http.Client{Transport: handlerTransport{h: f}}},
 		Pause:  time.Millisecond, BaselineEpoch: 1,
 	}
 	st, err := SyncOnce(context.Background(), opts)

@@ -23,7 +23,7 @@ func TestSyncOncePushesThenPulls(t *testing.T) {
 
 	opts := WorkerOptions{
 		DB: d, ProjectID: "prj_test",
-		Client: &Client{BaseURL: "http://aipmc.test", Token: "tok", HTTP: &http.Client{Transport: handlerTransport{h: f}}},
+		Client: &Client{BaseURL: "https://aipmc.test", Token: "tok", HTTP: &http.Client{Transport: handlerTransport{h: f}}},
 		Pause:  time.Millisecond,
 	}
 	st, err := SyncOnce(ctx, opts)
@@ -90,7 +90,7 @@ func TestRunWorkerDrainsAndStopsOnCancel(t *testing.T) {
 	go func() {
 		done <- RunWorker(ctx, WorkerOptions{
 			DB: d, ProjectID: "prj_test",
-			Client:   &Client{BaseURL: "http://aipmc.test", Token: "tok", HTTP: &http.Client{Transport: handlerTransport{h: f}}},
+			Client:   &Client{BaseURL: "https://aipmc.test", Token: "tok", HTTP: &http.Client{Transport: handlerTransport{h: f}}},
 			Interval: 5 * time.Millisecond, PushLimit: 1, PullLimit: 1, Pause: time.Millisecond,
 			OnStats: func(s WorkerStats) { statsCh <- s },
 		})
@@ -140,7 +140,7 @@ func TestRunWorkerBacksOffOnError(t *testing.T) {
 	go func() {
 		done <- RunWorker(ctx, WorkerOptions{
 			DB: d, ProjectID: "prj_test",
-			Client:   &Client{BaseURL: "http://aipmc.test", Token: "tok", HTTP: httpClient},
+			Client:   &Client{BaseURL: "https://aipmc.test", Token: "tok", HTTP: httpClient},
 			Interval: 5 * time.Millisecond, Pause: time.Millisecond,
 			OnError: func(e error) { errCh <- e },
 		})
@@ -174,7 +174,7 @@ func TestConcurrentSyncOnceOnSameDevice(t *testing.T) {
 		execT(t, d, `INSERT INTO discussion_log (id, session_id, role, source, content, created_at) VALUES (?, 's1', 'user', 'claude-code', 'msg', '2026-12-28T00:00:00Z')`,
 			fmt.Sprintf("dc%02d", i))
 	}
-	client := &Client{BaseURL: "http://aipmc.test", Token: "tok", HTTP: &http.Client{Transport: handlerTransport{h: f}}}
+	client := &Client{BaseURL: "https://aipmc.test", Token: "tok", HTTP: &http.Client{Transport: handlerTransport{h: f}}}
 	var wg stdsync.WaitGroup
 	errCh := make(chan error, 4)
 	for w := 0; w < 4; w++ {

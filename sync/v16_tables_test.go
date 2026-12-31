@@ -172,7 +172,7 @@ func TestV16MemoryTablesSyncRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	clientA := NewClient("http://aipmc.test", "tok")
+	clientA := NewClient("https://aipmc.test", "tok")
 	clientA.HTTP = hc
 	var st WorkerStats
 	if st, err = SyncOnce(ctx, WorkerOptions{DB: dbA, ProjectID: "prj_test", Client: clientA, BaselineEpoch: cfgA.BaselineEpoch}); err != nil {
@@ -184,7 +184,7 @@ func TestV16MemoryTablesSyncRoundTrip(t *testing.T) {
 
 	// Second device joins from the baseline and pulls the new table rows.
 	rootB, pathB := newLocalDevice(t, home, "v16join")
-	if _, err := Bind(ctx, BindOptions{ProjectRoot: rootB, DBPath: pathB, ServerURL: "http://aipmc.test", Token: "tok", ProjectID: "prj_test", DeviceID: "dev_b", AllowDiscard: true, HTTP: hc}); err != nil {
+	if _, err := Bind(ctx, BindOptions{ProjectRoot: rootB, DBPath: pathB, ServerURL: "https://aipmc.test", Token: "tok", ProjectID: "prj_test", DeviceID: "dev_b", AllowDiscard: true, HTTP: hc}); err != nil {
 		t.Fatalf("bind joiner: %v", err)
 	}
 	dbB, err := pmdb.OpenProject(rootB)
@@ -196,7 +196,7 @@ func TestV16MemoryTablesSyncRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	clientB := NewClient("http://aipmc.test", "tok")
+	clientB := NewClient("https://aipmc.test", "tok")
 	clientB.HTTP = hc
 	if st, err = SyncOnce(ctx, WorkerOptions{DB: dbB, ProjectID: "prj_test", Client: clientB, BaselineEpoch: cfgB.BaselineEpoch}); err != nil {
 		t.Fatalf("pull joiner: %v", err)

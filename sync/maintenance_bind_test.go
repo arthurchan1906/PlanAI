@@ -95,7 +95,7 @@ func TestBindRefusesDuringExternalMaintenance(t *testing.T) {
 
 	opts := BindOptions{
 		ProjectRoot: rootB, DBPath: dbPathB,
-		ServerURL: "http://aipmc.test", Token: "tok",
+		ServerURL: "https://aipmc.test", Token: "tok",
 		ProjectID: "prj_test", DeviceID: "dev_bind", HTTP: hc,
 		AllowDiscard: true,
 	}
@@ -149,7 +149,7 @@ func TestBindRefusesWhileProjectSyncOwnerRuns(t *testing.T) {
 	defer lock.Release()
 	_, berr := Bind(ctx, BindOptions{
 		ProjectRoot: rootB, DBPath: dbPathB,
-		ServerURL: "http://aipmc.test", Token: "tok",
+		ServerURL: "https://aipmc.test", Token: "tok",
 		ProjectID: "prj_test", DeviceID: "dev_bind", HTTP: hc,
 		AllowDiscard: true,
 	})
@@ -166,7 +166,7 @@ func TestBindRefusesLiveProjectConnection(t *testing.T) {
 	t.Setenv("HOME", home)
 	_, hc := bootstrapMaster(t, newFreshFakeServer(), home, "projLiveMaster")
 	root, path := newLocalDevice(t, home, "projLiveBind")
-	opts := BindOptions{ProjectRoot: root, DBPath: path, ServerURL: "http://aipmc.test", Token: "tok", ProjectID: "prj_test", DeviceID: "dev_bind", HTTP: hc, AllowDiscard: true}
+	opts := BindOptions{ProjectRoot: root, DBPath: path, ServerURL: "https://aipmc.test", Token: "tok", ProjectID: "prj_test", DeviceID: "dev_bind", HTTP: hc, AllowDiscard: true}
 	d, err := pmdb.OpenPath(path)
 	if err != nil {
 		t.Fatal(err)
@@ -225,7 +225,7 @@ func TestBindRefusesLongLivedProjectConnection(t *testing.T) {
 
 	opts := BindOptions{
 		ProjectRoot: rootB, DBPath: dbPathB,
-		ServerURL: "http://aipmc.test", Token: "tok",
+		ServerURL: "https://aipmc.test", Token: "tok",
 		ProjectID: "prj_test", DeviceID: "dev_bind", HTTP: hc,
 		AllowDiscard: true,
 	}

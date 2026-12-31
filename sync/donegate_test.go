@@ -34,7 +34,7 @@ func TestPullDoneGateRecheck(t *testing.T) {
 
 	opts := WorkerOptions{
 		DB: d, ProjectID: "prj_test",
-		Client:        &Client{BaseURL: "http://aipmc.test", Token: "tok", HTTP: &http.Client{Transport: handlerTransport{h: f}}},
+		Client:        &Client{BaseURL: "https://aipmc.test", Token: "tok", HTTP: &http.Client{Transport: handlerTransport{h: f}}},
 		Pause:         time.Millisecond,
 		BaselineEpoch: 1,
 	}
@@ -127,7 +127,7 @@ func TestCommitTasksApplyRefreshesLegacyMirror(t *testing.T) {
 
 	opts := WorkerOptions{
 		DB: d, ProjectID: "prj_test",
-		Client:        &Client{BaseURL: "http://aipmc.test", Token: "tok", HTTP: &http.Client{Transport: handlerTransport{h: f}}},
+		Client:        &Client{BaseURL: "https://aipmc.test", Token: "tok", HTTP: &http.Client{Transport: handlerTransport{h: f}}},
 		Pause:         time.Millisecond,
 		BaselineEpoch: 1,
 	}

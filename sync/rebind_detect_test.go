@@ -207,7 +207,7 @@ func TestEnableRejectsEpochMismatch(t *testing.T) {
 	f.mu.Unlock()
 	_, err = EnableSync(ctx, EnableOptions{
 		DB: db, DBPath: dbPath, ProjectRoot: root,
-		ServerURL: "http://aipmc.test", Token: "tok",
+		ServerURL: "https://aipmc.test", Token: "tok",
 		ProjectID: "prj_test", DeviceID: "dev_master", ProjectName: "AIPMC",
 		HTTP: hc,
 	})

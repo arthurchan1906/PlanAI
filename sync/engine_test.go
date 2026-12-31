@@ -413,7 +413,7 @@ func newTestDB(t *testing.T) *sql.DB {
 }
 
 func newTestEngine(d *sql.DB, f *fakeServer) *Engine {
-	c := NewClient("http://aipmc.test", "tok")
+	c := NewClient("https://aipmc.test", "tok")
 	c.HTTP = &http.Client{Transport: handlerTransport{h: f}}
 	return &Engine{DB: d, ProjectID: "prj_test", Client: c}
 }
@@ -699,7 +699,7 @@ func TestEnableSyncIdempotent(t *testing.T) {
 	httpClient := &http.Client{Transport: handlerTransport{h: f}}
 	opts := EnableOptions{
 		DB: db, DBPath: dbPath, ProjectRoot: root,
-		ServerURL: "http://aipmc.test", Token: "tok",
+		ServerURL: "https://aipmc.test", Token: "tok",
 		ProjectID: "prj_test", DeviceID: "dev_test", ProjectName: "AIPMC",
 		HTTP: httpClient,
 	}
@@ -766,7 +766,7 @@ func bootstrapMaster(t *testing.T, f *fakeServer, home, name string) (string, *h
 	hc := &http.Client{Transport: handlerTransport{h: f}}
 	if _, err := EnableSync(context.Background(), EnableOptions{
 		DB: db, DBPath: dbPath, ProjectRoot: root,
-		ServerURL: "http://aipmc.test", Token: "tok",
+		ServerURL: "https://aipmc.test", Token: "tok",
 		ProjectID: "prj_test", DeviceID: "dev_master", ProjectName: "AIPMC",
 		HTTP: hc,
 	}); err != nil {
@@ -811,7 +811,7 @@ func TestBindRequiresConfirmThenInstallsBaseline(t *testing.T) {
 	rootB, dbPathB := newLocalDevice(t, home, "projBind")
 	opts := BindOptions{
 		ProjectRoot: rootB, DBPath: dbPathB,
-		ServerURL: "http://aipmc.test", Token: "tok",
+		ServerURL: "https://aipmc.test", Token: "tok",
 		ProjectID: "prj_test", DeviceID: "dev_bind", HTTP: hc,
 	}
 	// Without AllowDiscard the call must refuse with counts and leave the DB
@@ -889,7 +889,7 @@ func TestBindFreshDeviceNoConfirmNeeded(t *testing.T) {
 	t.Setenv("PMAI_HOME", filepath.Join(rootC, ".pmai"))
 	res, err := Bind(ctx, BindOptions{
 		ProjectRoot: rootC, DBPath: dbPathC,
-		ServerURL: "http://aipmc.test", Token: "tok",
+		ServerURL: "https://aipmc.test", Token: "tok",
 		ProjectID: "prj_test", DeviceID: "dev_fresh", HTTP: hc,
 	})
 	if err != nil {

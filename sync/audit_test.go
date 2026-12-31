@@ -19,7 +19,7 @@ func TestAuditReadOnlyAndDrift(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer d.Close()
-	c := NewClient("http://aipmc.test", "tok")
+	c := NewClient("https://aipmc.test", "tok")
 	c.HTTP = &http.Client{Transport: handlerTransport{h: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != "GET" {
 			t.Fatalf("audit sent %s", r.Method)
@@ -75,7 +75,7 @@ func TestAuditRejectsIncompleteHistory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := NewClient("http://aipmc.test", "tok")
+	c := NewClient("https://aipmc.test", "tok")
 	c.HTTP = hc
 	f.head = 3
 	f.chg = []Change{{Seq: 3, Table: "tasks", Key: `["gap"]`, Op: "delete"}}

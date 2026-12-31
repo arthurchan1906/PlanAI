@@ -271,12 +271,12 @@ func TestResolveBackupCommonUnlocksStoredCredential(t *testing.T) {
 		t.Fatalf("save credentials profile: %v", err)
 	}
 	dbPath := filepath.Join(t.TempDir(), "pmai.db")
-	_, err := resolveBackupCommon("http://aipmc.test", "", "prj_a", dbPath)
+	_, err := resolveBackupCommon("https://aipmc.test", "", "prj_a", dbPath)
 	if err == nil || !strings.Contains(err.Error(), "credential store profile") || !strings.Contains(err.Error(), "locked") {
 		t.Fatalf("locked stored-token resolve err = %v, want credential store locked guidance", err)
 	}
 	t.Setenv("AIPMC_MASTER_PASSWORD", "master-pw")
-	c, err := resolveBackupCommon("http://aipmc.test", "", "prj_a", dbPath)
+	c, err := resolveBackupCommon("https://aipmc.test", "", "prj_a", dbPath)
 	if err != nil {
 		t.Fatalf("resolve with master password: %v", err)
 	}

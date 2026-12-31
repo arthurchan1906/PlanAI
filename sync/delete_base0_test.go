@@ -70,7 +70,7 @@ func TestPushWithdrawAfterLostInsertResponseConverges(t *testing.T) {
 	}
 	opts := WorkerOptions{
 		DB: d, ProjectID: "prj_test",
-		Client:        &Client{BaseURL: "http://aipmc.test", Token: "tok", HTTP: &http.Client{Transport: handlerTransport{h: f}}},
+		Client:        &Client{BaseURL: "https://aipmc.test", Token: "tok", HTTP: &http.Client{Transport: handlerTransport{h: f}}},
 		Pause:         time.Millisecond,
 		BaselineEpoch: 1,
 	}
@@ -110,7 +110,7 @@ func TestPushHealsDeleteOfUnknownKeyError(t *testing.T) {
 	execT(t, d, `INSERT INTO _aipmc_sync_outbox (op_id, table_name, record_key, op, base_version, payload_json, txn_id, created_at) VALUES ('op-del','tasks','["t1"]','delete',1,NULL,'','2026-01-01')`)
 	opts := WorkerOptions{
 		DB: d, ProjectID: "prj_test",
-		Client:        &Client{BaseURL: "http://aipmc.test", Token: "tok", HTTP: &http.Client{Transport: handlerTransport{h: f}}},
+		Client:        &Client{BaseURL: "https://aipmc.test", Token: "tok", HTTP: &http.Client{Transport: handlerTransport{h: f}}},
 		Pause:         time.Millisecond,
 		BaselineEpoch: 1,
 	}

@@ -71,13 +71,13 @@ func TestEnableRejectsLaggingCursorInsteadOfResetting(t *testing.T) {
 	// Simulate a lagging cursor with an otherwise matching binding.
 	execT(t, d, `UPDATE _aipmc_sync_state SET cursor=1 WHERE id=1`)
 	root := t.TempDir()
-	if err := SaveConfig(root, Config{Enabled: true, ProjectID: "prj_test", ServerURL: "http://aipmc.test", BaselineSeq: 3, BaselineEpoch: 1, DeviceID: "dev_a"}); err != nil {
+	if err := SaveConfig(root, Config{Enabled: true, ProjectID: "prj_test", ServerURL: "https://aipmc.test", BaselineSeq: 3, BaselineEpoch: 1, DeviceID: "dev_a"}); err != nil {
 		t.Fatal(err)
 	}
 	dbPath := filepath.Join(root, ".pmai", "data", "pmai.db")
 	_, err := EnableSync(ctx, EnableOptions{
 		DB: d, DBPath: dbPath, ProjectRoot: root,
-		ServerURL: "http://aipmc.test", Token: "tok", ProjectID: "prj_test", DeviceID: "dev_a",
+		ServerURL: "https://aipmc.test", Token: "tok", ProjectID: "prj_test", DeviceID: "dev_a",
 		HTTP: &http.Client{Transport: handlerTransport{h: f}},
 	})
 	if err == nil || !strings.Contains(err.Error(), "behind server baseline_seq") || !strings.Contains(err.Error(), "sync bind") {
@@ -168,7 +168,7 @@ func TestResumeSyncCaptureDetectsExistingKeyRowEdit(t *testing.T) {
 		t.Fatal(err)
 	}
 	root := t.TempDir()
-	if err := SaveConfig(root, Config{Enabled: true, ProjectID: "prj_test", ServerURL: "http://aipmc.test", BaselineSeq: 1, BaselineEpoch: 1, DeviceID: "dev_a"}); err != nil {
+	if err := SaveConfig(root, Config{Enabled: true, ProjectID: "prj_test", ServerURL: "https://aipmc.test", BaselineSeq: 1, BaselineEpoch: 1, DeviceID: "dev_a"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := DisableSync(d, root); err != nil {
@@ -226,7 +226,7 @@ func TestRebindKeyCaptureDeleteNotDropped(t *testing.T) {
 // large baseline/backup/chunk transfers, while still bounding response-header
 // wait time.
 func TestSyncHTTPClientNoTotalTimeout(t *testing.T) {
-	c := NewClient("http://aipmc.test", "tok")
+	c := NewClient("https://aipmc.test", "tok")
 	if c.HTTP == nil || c.HTTP.Timeout != 0 {
 		t.Fatalf("client HTTP timeout = %v, want 0 (no total limit)", c.HTTP)
 	}
@@ -428,7 +428,7 @@ func TestBindRejectsBaselineProjectMismatch(t *testing.T) {
 	root, dbPath := newLocalDevice(t, home, "bindMetaDevice")
 	_, err = Bind(ctx, BindOptions{
 		ProjectRoot: root, DBPath: dbPath,
-		ServerURL: "http://aipmc.test", Token: "tok", ProjectID: "prj_test", DeviceID: "dev_meta",
+		ServerURL: "https://aipmc.test", Token: "tok", ProjectID: "prj_test", DeviceID: "dev_meta",
 		HTTP: hc, AllowDiscard: true,
 	})
 	if err == nil || !strings.Contains(err.Error(), "baseline project_id") {

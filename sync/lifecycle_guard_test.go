@@ -40,7 +40,7 @@ func TestEnableAndBindRejectServerSchemaMismatch(t *testing.T) {
 	defer dbA.Close()
 	_, err = EnableSync(ctx, EnableOptions{
 		DB: dbA, DBPath: dbPathA, ProjectRoot: rootA,
-		ServerURL: "http://aipmc.test", Token: "tok",
+		ServerURL: "https://aipmc.test", Token: "tok",
 		ProjectID: "prj_test", DeviceID: "dev_a", HTTP: hc,
 	})
 	if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("server schema v%d", SchemaVersion-1)) {
@@ -59,7 +59,7 @@ func TestEnableAndBindRejectServerSchemaMismatch(t *testing.T) {
 	f.baseline = 1
 	_, err = Bind(ctx, BindOptions{
 		ProjectRoot: rootB, DBPath: dbPathB,
-		ServerURL: "http://aipmc.test", Token: "tok",
+		ServerURL: "https://aipmc.test", Token: "tok",
 		ProjectID: "prj_test", DeviceID: "dev_b", HTTP: hc,
 	})
 	if err == nil || !strings.Contains(err.Error(), "before bind") {
@@ -90,7 +90,7 @@ func TestEnableSyncRejectsForeignBaselineAndResumesOwn(t *testing.T) {
 	defer dbB.Close()
 	_, err = EnableSync(ctx, EnableOptions{
 		DB: dbB, DBPath: dbPathB, ProjectRoot: rootB,
-		ServerURL: "http://aipmc.test", Token: "tok",
+		ServerURL: "https://aipmc.test", Token: "tok",
 		ProjectID: "prj_test", DeviceID: "dev_b", HTTP: hc,
 	})
 	if err == nil || !strings.Contains(err.Error(), "sync bind") {
@@ -130,7 +130,7 @@ func TestEnableSyncRejectsForeignBaselineAndResumesOwn(t *testing.T) {
 	}
 	res, err := EnableSync(ctx, EnableOptions{
 		DB: dbA, DBPath: dbPathA, ProjectRoot: masterRoot,
-		ServerURL: "http://aipmc.test", Token: "tok",
+		ServerURL: "https://aipmc.test", Token: "tok",
 		ProjectID: "prj_test", DeviceID: "dev_master", HTTP: hc,
 	})
 	if err != nil {
@@ -176,7 +176,7 @@ func TestEnableSyncRefusesOutboxBeforeNetwork(t *testing.T) {
 	hc := &http.Client{Transport: handlerTransport{h: f}}
 	_, err = EnableSync(ctx, EnableOptions{
 		DB: db, DBPath: dbPath, ProjectRoot: root,
-		ServerURL: "http://aipmc.test", Token: "tok",
+		ServerURL: "https://aipmc.test", Token: "tok",
 		ProjectID: "prj_test", DeviceID: "dev_a", HTTP: hc,
 	})
 	if err == nil || !strings.Contains(err.Error(), "outbox") {
@@ -217,7 +217,7 @@ func TestBindCountsAllBusinessTables(t *testing.T) {
 
 	opts := BindOptions{
 		ProjectRoot: rootC, DBPath: dbPathC,
-		ServerURL: "http://aipmc.test", Token: "tok",
+		ServerURL: "https://aipmc.test", Token: "tok",
 		ProjectID: "prj_test", DeviceID: "dev_c", HTTP: hc,
 	}
 	_, err = Bind(ctx, opts)
@@ -262,7 +262,7 @@ func TestEnableSyncDoesNotPersistToken(t *testing.T) {
 	hc := &http.Client{Transport: handlerTransport{h: f}}
 	if _, err := EnableSync(ctx, EnableOptions{
 		DB: db, DBPath: dbPath, ProjectRoot: root,
-		ServerURL: "http://aipmc.test", Token: "explicit-secret",
+		ServerURL: "https://aipmc.test", Token: "explicit-secret",
 		ProjectID: "prj_test", DeviceID: "dev_a", HTTP: hc,
 	}); err != nil {
 		t.Fatalf("EnableSync: %v", err)

@@ -22,7 +22,7 @@ func TestClientSendsPinnedInstanceHeaders(t *testing.T) {
 		writeJSONTest(w, RemoteStatus{SchemaVersion: SchemaVersion})
 	})}}
 
-	c := NewClient("http://aipmc.test", "tok")
+	c := NewClient("https://aipmc.test", "tok")
 	c.HTTP = hc
 	c.SetExpectedInstance("srv_abc", 7)
 	if _, err := c.Status(t.Context(), "prj"); err != nil {
@@ -36,10 +36,10 @@ func TestClientSendsPinnedInstanceHeaders(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	root, _ := newLocalDevice(t, home, "dyn")
-	if err := SaveConfig(root, Config{ServerURL: "http://aipmc.test", ProjectID: "prj", ServerID: "srv_dyn", InstanceGeneration: 3, Enabled: true}); err != nil {
+	if err := SaveConfig(root, Config{ServerURL: "https://aipmc.test", ProjectID: "prj", ServerID: "srv_dyn", InstanceGeneration: 3, Enabled: true}); err != nil {
 		t.Fatal(err)
 	}
-	dyn := NewDynamicClient("http://aipmc.test", root)
+	dyn := NewDynamicClient("https://aipmc.test", root)
 	dyn.Token = "tok"
 	dyn.HTTP = hc
 	if _, err := dyn.Status(t.Context(), "prj"); err != nil {
@@ -71,7 +71,7 @@ func TestClientSendsPinnedInstanceHeaders(t *testing.T) {
 }
 
 func TestWrapInstanceErrorFrom409(t *testing.T) {
-	c := NewClient("http://aipmc.test", "tok")
+	c := NewClient("https://aipmc.test", "tok")
 	c.HTTP = &http.Client{Transport: handlerTransport{h: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusConflict)
 		writeJSONTest(w, map[string]any{"error": "instance_mismatch", "server_id": "srv_new", "instance_generation": 9})
@@ -149,7 +149,7 @@ func TestWorkerStopsOnInstanceMismatch(t *testing.T) {
 		w.WriteHeader(http.StatusConflict)
 		writeJSONTest(w, map[string]any{"error": "instance_mismatch", "server_id": "srv_new", "instance_generation": 9})
 	})}}
-	c := NewClient("http://aipmc.test", "tok")
+	c := NewClient("https://aipmc.test", "tok")
 	c.HTTP = hc
 	c.SetExpectedInstance("srv_old", 2)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -202,7 +202,7 @@ func TestEnableSyncPinsAndVerifiesServerIdentity(t *testing.T) {
 	f.serverID = "srv_test"
 	f.instanceGen = 1
 	hc := &http.Client{Transport: handlerTransport{h: f}}
-	opts := EnableOptions{DB: d, DBPath: path, ProjectRoot: root, ServerURL: "http://aipmc.test", Token: "tok", ProjectID: "prj_test", DeviceID: "dev_a", HTTP: hc}
+	opts := EnableOptions{DB: d, DBPath: path, ProjectRoot: root, ServerURL: "https://aipmc.test", Token: "tok", ProjectID: "prj_test", DeviceID: "dev_a", HTTP: hc}
 	if _, err := EnableSync(t.Context(), opts); err != nil {
 		t.Fatalf("enable: %v", err)
 	}
@@ -261,7 +261,7 @@ func TestEnableSyncRejectsOldBindingWhenServerHasNoBaseline(t *testing.T) {
 	execT(t, d, "UPDATE _aipmc_sync_state SET cursor=5 WHERE id=1")
 	f := newFreshFakeServer()
 	hc := &http.Client{Transport: handlerTransport{h: f}}
-	_, err = EnableSync(t.Context(), EnableOptions{DB: d, DBPath: path, ProjectRoot: root, ServerURL: "http://aipmc.test", Token: "tok", ProjectID: "prj_test", DeviceID: "dev_a", HTTP: hc})
+	_, err = EnableSync(t.Context(), EnableOptions{DB: d, DBPath: path, ProjectRoot: root, ServerURL: "https://aipmc.test", Token: "tok", ProjectID: "prj_test", DeviceID: "dev_a", HTTP: hc})
 	if err == nil || !strings.Contains(err.Error(), "sync bind") {
 		t.Fatalf("old binding enable = %v, want sync bind guidance", err)
 	}
@@ -301,7 +301,7 @@ func TestAbortPendingEnableAndOrphanCopyCleanup(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := SaveConfig(root, Config{ServerURL: "http://aipmc.test", ProjectID: "prj_test", PendingEnable: true, PendingSnapshotID: keepID, PendingSnapshotSHA: strings.Repeat("a", 64)}); err != nil {
+	if err := SaveConfig(root, Config{ServerURL: "https://aipmc.test", ProjectID: "prj_test", PendingEnable: true, PendingSnapshotID: keepID, PendingSnapshotSHA: strings.Repeat("a", 64)}); err != nil {
 		t.Fatal(err)
 	}
 	// Normal disable is refused while a pending enable exists.
@@ -338,7 +338,7 @@ func TestAbortLegacyPendingWithoutSHA(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer d.Close()
-	if err := SaveConfig(root, Config{ServerURL: "http://aipmc.test", ProjectID: "prj_test", PendingEnable: true, PendingSnapshotID: "snap_legacy"}); err != nil {
+	if err := SaveConfig(root, Config{ServerURL: "https://aipmc.test", ProjectID: "prj_test", PendingEnable: true, PendingSnapshotID: "snap_legacy"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := DisableSync(d, root); err == nil {
@@ -372,7 +372,7 @@ func TestAuditReportsLocalEnabledAndInstanceMismatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := NewClient("http://aipmc.test", "tok")
+	c := NewClient("https://aipmc.test", "tok")
 	c.HTTP = hc
 	rep, err := Audit(t.Context(), d, c, cfg)
 	if err != nil || !rep.Match || !rep.LocalEnabled {

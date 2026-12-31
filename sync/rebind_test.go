@@ -79,7 +79,7 @@ func TestBindRebindPreservesNonSyncedAndLocalOnly(t *testing.T) {
 
 	res, err := Bind(ctx, BindOptions{
 		ProjectRoot: root, DBPath: filepath.Join(root, ".pmai", "data", "pmai.db"),
-		ServerURL: "http://aipmc.test", Token: "tok", ProjectID: "prj_test", DeviceID: "dev_master",
+		ServerURL: "https://aipmc.test", Token: "tok", ProjectID: "prj_test", DeviceID: "dev_master",
 		AllowDiscard: true, HTTP: hc,
 	})
 	if err != nil {
@@ -153,7 +153,7 @@ func TestBindRebindHardDiscardSkipsPreservation(t *testing.T) {
 
 	res, err := Bind(ctx, BindOptions{
 		ProjectRoot: root, DBPath: filepath.Join(root, ".pmai", "data", "pmai.db"),
-		ServerURL: "http://aipmc.test", Token: "tok", ProjectID: "prj_test", DeviceID: "dev_master",
+		ServerURL: "https://aipmc.test", Token: "tok", ProjectID: "prj_test", DeviceID: "dev_master",
 		AllowDiscard: true, HardDiscard: true, HTTP: hc,
 	})
 	if err != nil {
@@ -194,7 +194,7 @@ func TestBindRejectsBaselineEpochMismatch(t *testing.T) {
 	dbPathB := filepath.Join(rootB, ".pmai", "data", "pmai.db")
 	_, err := Bind(ctx, BindOptions{
 		ProjectRoot: rootB, DBPath: dbPathB,
-		ServerURL: "http://aipmc.test", Token: "tok", ProjectID: "prj_test", DeviceID: "dev_b",
+		ServerURL: "https://aipmc.test", Token: "tok", ProjectID: "prj_test", DeviceID: "dev_b",
 		HTTP: hc,
 	})
 	if err == nil || !strings.Contains(err.Error(), "retry") {
@@ -229,7 +229,7 @@ func TestBindEnvModePMAIHOME(t *testing.T) {
 	dbPath := filepath.Join(envRoot, "data", "pmai.db")
 	opts := BindOptions{
 		ProjectRoot: envRoot, DBPath: dbPath,
-		ServerURL: "http://aipmc.test", Token: "tok", ProjectID: "prj_test", DeviceID: "dev_env",
+		ServerURL: "https://aipmc.test", Token: "tok", ProjectID: "prj_test", DeviceID: "dev_env",
 		AllowDiscard: true, HTTP: hc,
 	}
 	res, err := Bind(ctx, opts)

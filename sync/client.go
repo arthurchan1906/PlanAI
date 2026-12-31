@@ -128,8 +128,15 @@ func newSyncHTTPClient() *http.Client {
 		tr = tr.Clone()
 	}
 	tr.ResponseHeaderTimeout = 120 * time.Second
-	return &http.Client{Transport: tr}
+	return &http.Client{
+		Transport: tr,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return errors.New("sync server redirects are not allowed")
+		},
+	}
 }
+
+var defaultSyncHTTPClient = newSyncHTTPClient()
 
 // Bounds for sync HTTP calls: JSON APIs get a total timeout and response size
 // cap; large file transfers get a generous streaming timeout and must match
@@ -263,7 +270,7 @@ func (c *Client) httpClient() *http.Client {
 	if c.HTTP != nil {
 		return c.HTTP
 	}
-	return http.DefaultClient
+	return defaultSyncHTTPClient
 }
 
 func (c *Client) do(ctx context.Context, method, path string, body io.Reader) (*http.Response, error) {

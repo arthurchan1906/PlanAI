@@ -59,7 +59,7 @@ func TestEnableUploadWindow(t *testing.T) {
 				}
 				f.ServeHTTP(w, r)
 			})}}
-			opts := EnableOptions{DB: d, DBPath: path, ProjectRoot: root, ServerURL: "http://aipmc.test", Token: "tok", ProjectID: "prj_test", DeviceID: "dev_a", HTTP: hc}
+			opts := EnableOptions{DB: d, DBPath: path, ProjectRoot: root, ServerURL: "https://aipmc.test", Token: "tok", ProjectID: "prj_test", DeviceID: "dev_a", HTTP: hc}
 			_, err = EnableSync(t.Context(), opts)
 			if mode == "rollback" {
 				if err == nil || !strings.Contains(err.Error(), "simulated queue failure") {

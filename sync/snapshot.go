@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -241,14 +242,27 @@ func BusinessCounts(db *sql.DB) (map[string]int, int, error) {
 	return out, total, nil
 }
 
-// ValidateServerURL rejects an empty URL or trailing spaces.
-func ValidateServerURL(u string) error {
-	u = strings.TrimSpace(u)
-	if u == "" {
+// ValidateServerURL rejects empty/malformed URLs and prevents a remote sync
+// endpoint from silently using plaintext HTTP or carrying URL userinfo.
+// Loopback HTTP remains allowed for local development and tests.
+func ValidateServerURL(raw string) error {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
 		return fmt.Errorf("server URL is required")
 	}
-	if !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
+	parsed, err := url.Parse(raw)
+	if err != nil || !parsed.IsAbs() || parsed.Host == "" {
+		return fmt.Errorf("server URL must be an absolute http(s) URL")
+	}
+	if parsed.User != nil {
+		return fmt.Errorf("server URL must not contain credentials")
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if scheme != "http" && scheme != "https" {
 		return fmt.Errorf("server URL must start with http:// or https://")
+	}
+	if scheme == "http" && !pmdb.IsLoopbackURL(raw) {
+		return fmt.Errorf("remote server URL must use https://; http:// is only allowed for a loopback development server")
 	}
 	return nil
 }

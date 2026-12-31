@@ -44,7 +44,7 @@ func TestEnableManifestGuards(t *testing.T) {
 					f.ServeHTTP(w, r)
 				}
 			})}}
-			_, err = EnableSync(t.Context(), EnableOptions{DB: d, DBPath: path, ProjectRoot: root, ServerURL: "http://aipmc.test", Token: "tok", ProjectID: "prj_test", DeviceID: "dev_a", HTTP: hc})
+			_, err = EnableSync(t.Context(), EnableOptions{DB: d, DBPath: path, ProjectRoot: root, ServerURL: "https://aipmc.test", Token: "tok", ProjectID: "prj_test", DeviceID: "dev_a", HTTP: hc})
 			if !checked || err == nil || !strings.Contains(err.Error(), "manifest") {
 				t.Fatalf("manifest checked=%t err=%v", checked, err)
 			}
@@ -242,7 +242,7 @@ func TestSeedRejectsInvalidReceiptWithoutFallback(t *testing.T) {
 	meta := SnapshotMeta{ProjectID: "prj_test", SnapshotID: "snap_test", SchemaVersion: SchemaVersion, SizeBytes: 6, SHA256: "expected"}
 	for _, code := range []int{201, 403, 404, 500} {
 		t.Run(http.StatusText(code), func(t *testing.T) {
-			c := NewClient("http://aipmc.test", "tok")
+			c := NewClient("https://aipmc.test", "tok")
 			calls := 0
 			c.HTTP = &http.Client{Transport: handlerTransport{h: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				calls++
