@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -108,20 +109,44 @@ func syncPendingSearch(d *sql.DB, entity, queue, column, insert string) error {
 }
 
 // RebuildFTS5Index publishes a complete index or leaves the old transaction
-// state intact. It also works when the virtual table was never created.
+// state intact. It preserves an existing FTS5 table definition and rebuilds
+// its rows in place; legacy-discussion cleanup is the explicit caller that
+// requests a fresh virtual table.
 func RebuildFTS5Index(d *sql.DB) error {
-	tx, err := d.Begin()
+	return rebuildFTS5Index(d, false)
+}
+
+func rebuildFTS5Index(d *sql.DB, fresh bool) error {
+	ctx := context.Background()
+	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	for _, stmt := range []string{
+	if err := rebuildFTS5IndexTx(ctx, tx, fresh); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+type sqlCtxExecer interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+func rebuildFTS5IndexTx(ctx context.Context, q sqlCtxExecer, fresh bool) error {
+	var stmts []string
+	if fresh {
+		stmts = append(stmts, `DROP TABLE IF EXISTS fts5_index`)
+	}
+	stmts = append(stmts,
 		createSearchIndex,
 		`INSERT INTO fts5_index(fts5_index, rank) VALUES ('rebuild', 0)`,
 		`DELETE FROM fts5_index`,
 		insertTaskSearchRows,
-	} {
-		if _, err := tx.Exec(stmt); err != nil {
+	)
+	for _, stmt := range stmts {
+		if _, err := q.ExecContext(ctx, stmt); err != nil {
 			return fmt.Errorf("rebuild search index: %w", err)
 		}
 	}
@@ -142,23 +167,83 @@ func RebuildFTS5Index(d *sql.DB) error {
 		{"vision", "SELECT title || ' ' || COALESCE(summary, ''), 'vision', id, title FROM visions"},
 		{"roadmap", "SELECT title, 'roadmap', id, title FROM roadmap"},
 		{"agent", "SELECT name || ' ' || COALESCE(role, ''), 'agent', id, name FROM agent_profiles"},
-		{"discussion", `SELECT content, 'discussion', id, '[' || role || '][' || source || '] ' || substr(content, 1, 80) FROM discussion_log`},
+		// discussion_log is intentionally NOT projected: entity search never
+		// reads it (search.search.go filters entity_type <> 'discussion') and
+		// sync pull never refreshes it, so the rows were stale dead weight.
 	}
 	for _, entry := range projections {
-		if _, err := tx.Exec("INSERT INTO fts5_index(content, entity_type, entity_id, title) " + entry.selectSQL); err != nil {
+		if _, err := q.ExecContext(ctx, "INSERT INTO fts5_index(content, entity_type, entity_id, title) "+entry.selectSQL); err != nil {
 			return fmt.Errorf("rebuild search index for %s: %w", entry.entity, err)
 		}
 	}
 	for _, queue := range []string{"task_search_pending", "commit_search_pending"} {
 		var exists bool
-		if err := tx.QueryRow("SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name=?)", queue).Scan(&exists); err != nil {
+		if err := q.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name=?)", queue).Scan(&exists); err != nil {
 			return err
 		}
 		if exists {
-			if _, err := tx.Exec("DELETE FROM " + queue); err != nil {
+			if _, err := q.ExecContext(ctx, "DELETE FROM "+queue); err != nil {
 				return err
 			}
 		}
 	}
-	return tx.Commit()
+	return nil
+}
+
+const legacyDiscussionFTSProbe = `SELECT EXISTS(SELECT 1 FROM fts5_index WHERE entity_type='discussion' LIMIT 1)`
+
+// CleanupLegacyDiscussionSearch removes discussion rows that older versions
+// mirrored into fts5_index (and whose shadow pages would otherwise remain).
+// Current versions never write them; the read-only probe returns immediately
+// on clean databases. When a rebuild is needed it takes BEGIN IMMEDIATE and
+// re-checks under the write lock, so concurrent processes reaching an upgrade
+// database do one rebuild; later waiters observe zero legacy rows and skip
+// rebuilding. Waiters still block on the lock while the winner rebuilds.
+// Callers treat failure as best-effort (the index is derived).
+func CleanupLegacyDiscussionSearch(d *sql.DB) error {
+	ctx := context.Background()
+	conn, err := d.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	var exists int
+	if err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='fts5_index')`).Scan(&exists); err != nil {
+		return err
+	}
+	if exists == 0 {
+		return nil
+	}
+	var has int
+	if err := conn.QueryRowContext(ctx, legacyDiscussionFTSProbe).Scan(&has); err != nil {
+		return err
+	}
+	if has == 0 {
+		return nil
+	}
+	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		return err
+	}
+	done := false
+	defer func() {
+		if !done {
+			if _, rbErr := conn.ExecContext(context.Background(), "ROLLBACK"); rbErr != nil {
+				u.LogIgnore("FTS5", rbErr)
+			}
+		}
+	}()
+	if err := conn.QueryRowContext(ctx, legacyDiscussionFTSProbe).Scan(&has); err != nil {
+		return err
+	}
+	if has == 0 {
+		return nil
+	}
+	if err := rebuildFTS5IndexTx(ctx, conn, true); err != nil {
+		return err
+	}
+	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+		return err
+	}
+	done = true
+	return nil
 }

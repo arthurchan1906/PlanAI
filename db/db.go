@@ -1023,6 +1023,11 @@ func migrate(d *sql.DB) error {
 			return fmt.Errorf("migration session_summaries: %w", err)
 		}
 	}
+	// Older versions mirrored discussion_log into fts5_index; drop those rows
+	// while migrating so upgraded databases don't keep the dead index copy.
+	if err := CleanupLegacyDiscussionSearch(d); err != nil {
+		u.LogShared("FTS5", "legacy discussion cleanup err=%v", err)
+	}
 	return nil
 }
 

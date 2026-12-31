@@ -130,7 +130,8 @@ func TestMCPContextSearch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Discussions share the index and must not take slots in entity search.
+	// Older versions mirrored discussion rows into fts5_index; they must be
+	// cleaned by entity search and never take slots in entity results.
 	database, err := pmdb.Open()
 	if err != nil {
 		t.Fatal(err)

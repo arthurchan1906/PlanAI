@@ -1,6 +1,7 @@
 package discussion
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -297,5 +298,68 @@ func TestFormatResultsSessionIDIsQueryable(t *testing.T) {
 	}
 	if !strings.Contains(FormatResults(unknown, false), "sid=?") {
 		t.Error("空 session_id 应渲染为 ?")
+	}
+}
+
+// The single-pass page query carries total via COUNT(*) OVER (). A page past
+// the last row returns no row to carry the window count, so it must fall back
+// to one COUNT query — including the CJK branch whose ORDER BY placeholder
+// must not leak into the fallback args.
+func TestSearchPastLastPageKeepsTotal(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, ".pmai", "data", "pmai.db")
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dbPath, nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+	db, err := pmdb.OpenProject(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	rows := []string{"alpha one", "alpha two", "行为分析方案收敛", "讨论 agent 行为测量分析工具体系"}
+	for i, content := range rows {
+		if _, err := db.Exec(`INSERT INTO discussion_log (id, session_id, role, source, content, created_at) VALUES (?, 's1', 'user', 'codex-cli', ?, ?)`,
+			fmt.Sprintf("r%d", i+1), content, fmt.Sprintf("2026-08-14T10:00:%02d", i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	results, total, err := Search(nil, "alpha", "", "", "", dir, "", 2, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if total != 2 || len(results) != 0 {
+		t.Fatalf("plain past-last-page: total=%d len=%d, want 2 / 0", total, len(results))
+	}
+
+	results, total, err = Search(nil, "行为分析", "", "", "", dir, "", 1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if total != 2 || len(results) != 1 {
+		t.Fatalf("cjk page 1: total=%d len=%d, want 2 / 1", total, len(results))
+	}
+	results, total, err = Search(nil, "行为分析", "", "", "", dir, "", 2, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if total != 2 || len(results) != 1 {
+		t.Fatalf("cjk page 2: total=%d len=%d, want 2 / 1", total, len(results))
+	}
+	results, total, err = Search(nil, "行为分析", "", "", "", dir, "", 3, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if total != 2 || len(results) != 0 {
+		t.Fatalf("cjk past-last-page: total=%d len=%d, want 2 / 0", total, len(results))
+	}
+
+	// Whitespace-only query must behave like no keyword filter, not panic.
+	_, total, err = Search(nil, "   ", "", "", "", dir, "", 1, 10)
+	if err != nil || total != 4 {
+		t.Fatalf("blank query: total=%d err=%v, want 4", total, err)
 	}
 }

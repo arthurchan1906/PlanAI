@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"time"
 
 	pmdb "aipmc/db"
 	"aipmc/mcp"
@@ -82,12 +83,17 @@ func (s *Server) handleQueryRoutes(w http.ResponseWriter, r *http.Request, metho
 		if p := q.Get("page"); p != "" {
 			fmt.Sscanf(p, "%d", &page)
 		}
-		results, total, err := app.SearchDiscussions(q.Get("q"), q.Get("source"), q.Get("session_id"), q.Get("type"), q.Get("project_path"), page, 20)
+		since, perr := discussionSearchSince(q.Get("since"), q.Get("days"), time.Now())
+		if perr != nil {
+			web.SendError(w, http.StatusBadRequest, perr.Error())
+			return true
+		}
+		results, total, err := app.SearchDiscussions(q.Get("q"), q.Get("source"), q.Get("session_id"), q.Get("type"), q.Get("project_path"), since, page, 20)
 		if err != nil {
 			web.SendError(w, http.StatusInternalServerError, err.Error())
 			return true
 		}
-		web.SendJSON(w, map[string]any{"discussions": results, "total": total, "page": page})
+		web.SendJSON(w, map[string]any{"discussions": results, "total": total, "page": page, "since": since})
 	case "discussions/sources":
 		sources, err := store.ListDiscussionSources()
 		if err != nil {

@@ -116,3 +116,126 @@ func TestEntitySearchCJKRecall(t *testing.T) {
 		t.Errorf("ASCII query must not leak CJK-only rows, got %+v", ascii)
 	}
 }
+
+// Entity search lazily drops legacy discussion rows from fts5_index (older
+// versions mirrored them; sync pull never refreshed them) and never returns
+// them as hits.
+func TestFTS5WithDBDropsLegacyDiscussionRows(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, ".pmai", "data", "pmai.db")
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0755); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Create(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	db, err := pmdb.OpenProject(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`INSERT INTO tasks (id, title, status, priority, phase, acceptance_json, related_docs_json, related_decisions_json, last_note, updated_at)
+		VALUES ('t1','行为分析 task','todo','P1','general','[]','[]','[]','','2026-12-31T00:00:00')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := pmdb.SyncFTS5Entity(db, "discussion", "d-legacy", "legacy", "行为分析 legacy discussion secret"); err != nil {
+		t.Fatal(err)
+	}
+	hits := FTS5WithDB(db, "行为分析", 10)
+	for _, h := range hits {
+		if h.Type == "discussion" || h.ID == "d-legacy" {
+			t.Fatalf("legacy discussion row returned as hit: %+v", h)
+		}
+	}
+	var n int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM fts5_index WHERE entity_type='discussion'`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("legacy discussion rows after search = %d err=%v, want 0", n, err)
+	}
+	if err := db.QueryRow(`SELECT COUNT(*) FROM fts5_index WHERE entity_type='task' AND entity_id='t1'`).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("task row lost during cleanup: n=%d err=%v", n, err)
+	}
+}
+
+// The lazy legacy cleanup must run at most once per database path in a
+// long-lived process. A second FTS5 search must not re-enter the expensive
+// full-index cleanup probe.
+func TestFTS5LegacyCleanupRunsOncePerDatabase(t *testing.T) {
+	t.Setenv("PMAI_HOME", t.TempDir())
+	t.Setenv("AIPMC_LOG", "off")
+	t.Cleanup(pmdb.ResetSharedForTest)
+	if _, err := pmdb.Bootstrap(); err != nil {
+		t.Fatal(err)
+	}
+
+	db, err := pmdb.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pmdb.SyncFTS5Entity(db, "discussion", "disc-legacy-first", "legacy", "legacy-cleanup-sentinel"); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	db.Close()
+
+	// First search must clean the legacy row.
+	_ = FTS5("legacy", 10)
+	db, err = pmdb.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM fts5_index WHERE entity_type='discussion'`).Scan(&n); err != nil || n != 0 {
+		db.Close()
+		t.Fatalf("legacy discussion rows after first search = %d err=%v, want 0", n, err)
+	}
+	// Insert a sentinel after cleanup; a second search must not run cleanup
+	// again, otherwise the sentinel is removed by the rebuild.
+	if err := pmdb.SyncFTS5Entity(db, "discussion", "disc-legacy-second", "legacy", "legacy-cleanup-sentinel-2"); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	db.Close()
+
+	_ = FTS5("legacy", 10)
+	db, err = pmdb.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.QueryRow(`SELECT COUNT(*) FROM fts5_index WHERE entity_type='discussion'`).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("second search reran legacy cleanup: discussion rows=%d err=%v, want 1 sentinel", n, err)
+	}
+}
+
+// FTS5WithDB is also used by direct DB callers; it must use the same
+// once-per-database cleanup guard as the project-level FTS5 entry point.
+func TestFTS5WithDBLegacyCleanupRunsOncePerDatabase(t *testing.T) {
+	t.Setenv("PMAI_HOME", t.TempDir())
+	t.Setenv("AIPMC_LOG", "off")
+	t.Cleanup(pmdb.ResetSharedForTest)
+	if _, err := pmdb.Bootstrap(); err != nil {
+		t.Fatal(err)
+	}
+	db, err := pmdb.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := pmdb.SyncFTS5Entity(db, "discussion", "disc-legacy-first", "legacy", "legacy-cleanup-sentinel"); err != nil {
+		t.Fatal(err)
+	}
+	_ = FTS5WithDB(db, "legacy", 10)
+	var n int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM fts5_index WHERE entity_type='discussion'`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("legacy discussion rows after first search = %d err=%v, want 0", n, err)
+	}
+	if err := pmdb.SyncFTS5Entity(db, "discussion", "disc-legacy-second", "legacy", "legacy-cleanup-sentinel-2"); err != nil {
+		t.Fatal(err)
+	}
+	_ = FTS5WithDB(db, "legacy", 10)
+	if err := db.QueryRow(`SELECT COUNT(*) FROM fts5_index WHERE entity_type='discussion'`).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("second direct search reran legacy cleanup: discussion rows=%d err=%v, want 1 sentinel", n, err)
+	}
+}

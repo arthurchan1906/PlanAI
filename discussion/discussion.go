@@ -140,6 +140,7 @@ func Search(client *ai.Client, query, source, sessionID, typeFilter, projectPath
 
 	where := "WHERE 1=1"
 	var args []any
+	var orderArgs []any
 	if source != "" {
 		where += " AND source = ?"
 		args = append(args, source)
@@ -154,7 +155,7 @@ func Search(client *ai.Client, query, source, sessionID, typeFilter, projectPath
 	}
 	if query != "" {
 		terms := splitSearchTerms(query)
-		if len(terms) <= 1 {
+		if len(terms) == 1 {
 			term := terms[0]
 			grams := cjkBigrams(term)
 			if len(grams) >= 2 {
@@ -185,14 +186,15 @@ func Search(client *ai.Client, query, source, sessionID, typeFilter, projectPath
 				// default limit shows precise hits while recall is kept.
 				exactFlag := "(CASE WHEN content LIKE ? THEN 1 ELSE 0 END)"
 				// The exact-flag placeholder sits in ORDER BY, after the
-				// WHERE-clause filters and before LIMIT/OFFSET.
-				args = append(args, "%"+term+"%")
+				// WHERE-clause filters and before LIMIT/OFFSET. Keep it in
+				// orderArgs so the past-last-page COUNT fallback reuses args.
+				orderArgs = append(orderArgs, "%"+term+"%")
 				orderBy = "ORDER BY " + exactFlag + " DESC, _score DESC, created_at DESC, _rid DESC"
 			} else {
 				where += " AND content LIKE ?"
 				args = append(args, "%"+term+"%")
 			}
-		} else {
+		} else if len(terms) > 1 {
 			mode = "multi_term"
 			var clauses []string
 			for _, t := range terms {
@@ -210,21 +212,40 @@ func Search(client *ai.Client, query, source, sessionID, typeFilter, projectPath
 	if typeFilter != "" {
 		where += " AND (" + typeFilterSQL(typeFilter) + ")"
 	}
-	db.QueryRow("SELECT COUNT(*) "+fromClause+" "+where, args...).Scan(&total)
+	// Single-pass page + total: COUNT(*) OVER () rides along with the page
+	// rows so the filtered set is scanned once instead of twice (the old
+	// COUNT + SELECT pair doubled full-history scan cost).
 	offset := (page - 1) * pageSize
-	selectArgs := append(args, pageSize, offset)
-	rows, err := db.Query("SELECT id, session_id, role, source, content, metadata, created_at "+fromClause+" "+where+" "+orderBy+" LIMIT ? OFFSET ?", selectArgs...)
+	selectArgs := make([]any, 0, len(args)+len(orderArgs)+2)
+	selectArgs = append(selectArgs, args...)
+	selectArgs = append(selectArgs, orderArgs...)
+	selectArgs = append(selectArgs, pageSize, offset)
+	rows, err := db.Query("SELECT COUNT(*) OVER () AS _total, id, session_id, role, source, content, metadata, created_at "+fromClause+" "+where+" "+orderBy+" LIMIT ? OFFSET ?", selectArgs...)
 	if err != nil {
 		return nil, 0, err
 	}
 	defer rows.Close()
 	for rows.Next() {
+		var rowTotal int
 		var id, sid, role, src, content, metadata, createdAt string
-		rows.Scan(&id, &sid, &role, &src, &content, &metadata, &createdAt)
+		if err := rows.Scan(&rowTotal, &id, &sid, &role, &src, &content, &metadata, &createdAt); err != nil {
+			return nil, 0, err
+		}
+		total = rowTotal
 		out = append(out, map[string]any{"id": id, "session_id": sid, "role": role, "source": src, "content": content, "metadata": metadata, "created_at": createdAt})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
 	}
 	if out == nil {
 		out = []map[string]any{}
+		if offset > 0 {
+			// A page past the end yields no rows, so there is no window-count
+			// row to take total from; resolve it with a single COUNT.
+			if err := db.QueryRow("SELECT COUNT(*) "+fromClause+" "+where, args...).Scan(&total); err != nil {
+				return nil, 0, err
+			}
+		}
 	}
 	return out, total, nil
 }

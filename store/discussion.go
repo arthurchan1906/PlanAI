@@ -324,17 +324,17 @@ func flushDiscussionSpool() error {
 			}
 			_, ierr := execBusy(db, "INSERT INTO discussion_log (id, session_id, role, source, content, metadata, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
 				e.ID, e.SessionID, e.Role, e.Source, e.Content, e.Metadata, e.CreatedAt)
-			if ierr == nil {
-				_ = pmdb.SyncFTS5Entity(db, "discussion", e.ID, "["+e.Role+"]["+e.Source+"] "+previewSpool(e.Content), e.Content)
-			} else if pmdb.IsBusy(ierr) || pmdb.IsMaintenance(ierr) {
-				// 锁竞争/维护持续：保留剩余全部，下次再试
-				pending = append(pending, entries[i:]...)
-				break
-			} else if isUniqueConstraint(ierr) {
-				// UNIQUE 冲突 = 该条目已补写成功（并发 flush 双写）——按已写跳过
-			} else {
-				// 非 BUSY/非冲突错误：保留单条，避免死循环
-				pending = append(pending, e)
+			if ierr != nil {
+				if pmdb.IsBusy(ierr) || pmdb.IsMaintenance(ierr) {
+					// 锁竞争/维护持续：保留剩余全部，下次再试
+					pending = append(pending, entries[i:]...)
+					break
+				} else if isUniqueConstraint(ierr) {
+					// UNIQUE 冲突 = 该条目已补写成功（并发 flush 双写）——按已写跳过
+				} else {
+					// 非 BUSY/非冲突错误：保留单条，避免死循环
+					pending = append(pending, e)
+				}
 			}
 		}
 	})
@@ -373,13 +373,6 @@ func rewriteDiscussionSpool(path string, pending []spoolEntry) error {
 		return os.Remove(path)
 	}
 	return os.Rename(tmp, path)
-}
-
-func previewSpool(s string) string {
-	if len([]rune(s)) > 80 {
-		return string([]rune(s)[:80])
-	}
-	return s
 }
 
 // withDiscussionLogLock serializes discussion_log writes across concurrent hook processes.
@@ -442,11 +435,6 @@ func logDiscussionOnceOnDB(db *sql.DB, sessionID, role, source, content, metadat
 	if role == "user" && sid != "" && sid != "unknown" && isSubstantiveStatusPrompt(content) {
 		_ = touchAgentStatus(db, source, sid, content, false)
 	}
-	preview := content
-	if len([]rune(preview)) > 80 {
-		preview = string([]rune(preview)[:80])
-	}
-	_ = pmdb.SyncFTS5Entity(db, "discussion", id, "["+role+"]["+source+"] "+preview, content)
 	return map[string]any{"id": id, "status": "created"}, nil
 }
 

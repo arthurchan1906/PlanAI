@@ -30,7 +30,9 @@ func TestTaskSearchMigrationBackfillsHistoricalNotes(t *testing.T) {
 	if err := EnsureSchemaIfNeeded(d); err != nil {
 		t.Fatal(err)
 	}
-	for query, want := range map[string]int{"legacyhistory": 1, "legacycurrent": 1, "legacytask": 1, "discussionstillhere": 1, "stale": 0} {
+	// Migration now also drops legacy discussion rows from fts5_index: entity
+	// search never reads them and sync pull never refreshed them.
+	for query, want := range map[string]int{"legacyhistory": 1, "legacycurrent": 1, "legacytask": 1, "discussionstillhere": 0, "stale": 0} {
 		var count int
 		if err := d.QueryRow("SELECT count(*) FROM fts5_index WHERE fts5_index MATCH ?", query).Scan(&count); err != nil || count != want {
 			t.Errorf("search %q: got %d, err=%v, want %d", query, count, err, want)

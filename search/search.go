@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"aipmc/ai"
@@ -77,13 +78,75 @@ func intVal(v interface{}) int {
 	}
 }
 
+type legacyCleanupState struct {
+	mu   sync.Mutex
+	done bool
+}
+
+// legacyCleanupStates avoids re-running the full-index legacy probe on every
+// FTS5 search in long-lived processes. A failed cleanup leaves done=false so
+// the next search retries it.
+var legacyCleanupStates sync.Map // database path -> *legacyCleanupState
+
+func cleanupLegacyDiscussionOnce(dbPath string, db *sql.DB) {
+	v, _ := legacyCleanupStates.LoadOrStore(dbPath, &legacyCleanupState{})
+	st := v.(*legacyCleanupState)
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.done {
+		return
+	}
+	if err := pmdb.CleanupLegacyDiscussionSearch(db); err != nil {
+		u.LogShared("FTS5", "legacy discussion cleanup err=%v", err)
+		return
+	}
+	st.done = true
+}
+
+// databaseFilePath returns the main database file for a DB handle. PRAGMA
+// database_list is cheap and lets direct FTS5WithDB callers share the same
+// path-keyed cleanup cache as FTS5. In-memory databases have no file and fall
+// back to the uncached path.
+func databaseFilePath(db *sql.DB) string {
+	rows, err := db.Query(`PRAGMA database_list`)
+	if err != nil {
+		return ""
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var seq int
+		var name, file string
+		if err := rows.Scan(&seq, &name, &file); err != nil {
+			continue
+		}
+		if name == "main" {
+			return file
+		}
+	}
+	return ""
+}
+
+func cleanupLegacyDiscussionForDB(db *sql.DB) {
+	if dbPath := databaseFilePath(db); dbPath != "" {
+		cleanupLegacyDiscussionOnce(dbPath, db)
+		return
+	}
+	if err := pmdb.CleanupLegacyDiscussionSearch(db); err != nil {
+		u.LogShared("FTS5", "legacy discussion cleanup err=%v", err)
+	}
+}
+
 // FTS5WithDB searches project entities in the shared FTS5 index.
 func FTS5WithDB(db *sql.DB, query string, limit int) []Hit {
-	terms := terms(query)
-	if len(terms) == 0 {
+	queryTerms := terms(query)
+	if len(queryTerms) == 0 {
 		return []Hit{}
 	}
+	cleanupLegacyDiscussionForDB(db)
+	return fts5WithDB(db, queryTerms, query, limit)
+}
 
+func fts5WithDB(db *sql.DB, terms []string, query string, limit int) []Hit {
 	// Build FTS5 query with OR semantics for multi-term searches.
 	// Single term: "term*" (prefix match).
 	// Multiple terms: "term1* OR term2* OR ..." so any term can match,
@@ -214,12 +277,20 @@ func cjkSupplement(db *sql.DB, terms []string, base []Hit, limit int) []Hit {
 
 // FTS5 queries the FTS5 index with BM25 ranking for the current project DB.
 func FTS5(query string, limit int) []Hit {
+	queryTerms := terms(query)
+	if len(queryTerms) == 0 {
+		return []Hit{}
+	}
 	db, err := pmdb.Open()
 	if err != nil {
 		return nil
 	}
 	defer db.Close()
-	return FTS5WithDB(db, query, limit)
+	// Lazy maintenance: older versions mirrored discussion rows into
+	// fts5_index; clean once per database path instead of on every search.
+	// Hook processes never search, so they pay nothing.
+	cleanupLegacyDiscussionForDB(db)
+	return fts5WithDB(db, queryTerms, query, limit)
 }
 
 // ProjectContext searches across all entity types.

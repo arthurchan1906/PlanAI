@@ -29,7 +29,8 @@ func CleanupDerivedAfterDelete(d *sql.DB, table, recordKey string) error {
 	}
 	switch table {
 	case "discussion_log":
-		record(DeleteFTS5Entity(d, "discussion", id))
+		// discussion_log is not projected into fts5_index (entity search
+		// never reads it); only the local vector needs cleanup on delete.
 		record(deleteVectorID(d, id))
 	case "plans":
 		record(DeleteFTS5Entity(d, "plan", id))

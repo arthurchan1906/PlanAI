@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { Button, Card, Checkbox, Input, Select, Space, Table, Tag, Typography } from "antd";
 import { SearchOutlined, FullscreenOutlined, FullscreenExitOutlined, CopyOutlined } from "@ant-design/icons";
 import ReactMarkdown from "react-markdown";
@@ -6,7 +6,7 @@ import remarkGfm from "remark-gfm";
 import rehypeRaw from "rehype-raw";
 import { api } from "../utils/api";
 
-const { Title } = Typography;
+const { Title, Text } = Typography;
 
 // buildUnifiedDiffText — converts hunks to a unified diff text for copying
 function buildUnifiedDiffText(filePath, hunks) {
@@ -345,11 +345,13 @@ const mdStyles = `
 
 export default function DiscussionsView() {
   const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
   const [discussions, setDiscussions] = useState([]);
   const [total, setTotal] = useState(0);
   const [page, setPage] = useState(1);
   const [query, setQuery] = useState("");
   const [source, setSource] = useState("");
+  const [range, setRange] = useState("30d");
   const [sources, setSources] = useState([]);
   const [showUser, setShowUser] = useState(true);
   const [showAgent, setShowAgent] = useState(true);
@@ -368,19 +370,39 @@ export default function DiscussionsView() {
     if (data.sources) setSources(data.sources);
   }
 
-  async function load(p = 1, srcOverride) {
+  const loadSeq = useRef(0);
+
+  async function load(p = 1, srcOverride, rangeOverride) {
+    const seq = ++loadSeq.current;
+    setPage(p);
     setLoading(true);
-    const params = new URLSearchParams();
-    params.set("page", p);
-    if (query) params.set("q", query);
-    const finalSource = srcOverride !== undefined ? srcOverride : source;
-    if (finalSource) params.set("source", finalSource);
-    const tf = buildTypeParam();
-    if (tf) params.set("type", tf);
-    const data = await api(`/pmai/discussions?${params}`);
-    setDiscussions(processData(data.discussions || []));
-    setTotal(data.total || 0);
-    setLoading(false);
+    setError("");
+    try {
+      const params = new URLSearchParams();
+      params.set("page", p);
+      if (query) params.set("q", query);
+      const finalSource = srcOverride !== undefined ? srcOverride : source;
+      if (finalSource) params.set("source", finalSource);
+      const finalRange = rangeOverride !== undefined ? rangeOverride : range;
+      if (finalRange === "all") {
+        params.set("since", "all");
+      } else {
+        params.set("days", String(parseInt(finalRange, 10)));
+      }
+      const tf = buildTypeParam();
+      if (tf) params.set("type", tf);
+      const data = await api(`/pmai/discussions?${params}`);
+      if (seq !== loadSeq.current) return;
+      setDiscussions(processData(data.discussions || []));
+      setTotal(data.total || 0);
+    } catch (e) {
+      if (seq !== loadSeq.current) return;
+      setDiscussions([]);
+      setTotal(0);
+      setError(e?.message || String(e));
+    } finally {
+      if (seq === loadSeq.current) setLoading(false);
+    }
   }
 
   useEffect(() => { load(1); loadSources(); }, [showUser, showAgent, showTool]);
@@ -398,7 +420,24 @@ export default function DiscussionsView() {
           <Select allowClear placeholder="来源" value={source || undefined}
             onChange={(v) => { setSource(v || ""); load(1, v || ""); }} style={{ width: 140 }}
             options={sources.map(s => ({ value: s, label: s }))} />
+          <Select value={range}
+            onChange={(v) => { setRange(v); load(1, undefined, v); }} style={{ width: 110 }}
+            options={[
+              { value: "7d", label: "近 7 天" },
+              { value: "30d", label: "近 30 天" },
+              { value: "90d", label: "近 90 天" },
+              { value: "all", label: "全部历史" },
+            ]} />
           <Button type="primary" onClick={() => load(1)}>搜索</Button>
+          <Text type={error ? "danger" : "secondary"} style={{ fontSize: 12 }}>
+            {error
+              ? `加载失败：${error}`
+              : loading && range === "all"
+                ? "正在搜索全部历史，请稍候…"
+                : range === "all"
+                  ? "全历史（数据量大时较慢）"
+                  : `默认仅搜索近 ${parseInt(range, 10)} 天`}
+          </Text>
           <Checkbox checked={showUser} onChange={(e) => setShowUser(e.target.checked)}>👤 用户</Checkbox>
           <Checkbox checked={showAgent} onChange={(e) => setShowAgent(e.target.checked)}>🤖 Agent</Checkbox>
           <Checkbox checked={showTool} onChange={(e) => setShowTool(e.target.checked)}>🔧 工具</Checkbox>
@@ -417,7 +456,7 @@ export default function DiscussionsView() {
           { title: "内容", dataIndex: "content", key: "content", render: (c, row) => renderContent(c, row.role, row._meta) },
         ]}
         rowKey="_key" loading={loading} size="small"
-        pagination={{ current: page, total, pageSize: 20, onChange: (p) => { setPage(p); load(p); }, showTotal: (t) => `共 ${t} 条` }} />
+        pagination={{ current: page, total, pageSize: 20, onChange: (p) => load(p), showTotal: (t) => `共 ${t} 条` }} />
     </div>
   );
 }

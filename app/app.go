@@ -136,8 +136,8 @@ func (a *App) SearchProjectContext(query string, limit int) map[string]any {
 	return search.ProjectContext(query, limit)
 }
 
-func (a *App) SearchDiscussions(query, source, sessionID, typeFilter, projectPath string, page, pageSize int) ([]map[string]any, int, error) {
-	return discussion.Search(a.AI(), query, source, sessionID, typeFilter, projectPath, "", page, pageSize)
+func (a *App) SearchDiscussions(query, source, sessionID, typeFilter, projectPath, since string, page, pageSize int) ([]map[string]any, int, error) {
+	return discussion.Search(a.AI(), query, source, sessionID, typeFilter, projectPath, since, page, pageSize)
 }
 
 func (a *App) EmbedDiscussions(batchSize int) (int, error) {

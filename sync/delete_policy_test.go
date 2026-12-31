@@ -72,9 +72,6 @@ func TestPullDeleteCleansDerivedIndexes(t *testing.T) {
 	if err := pmdb.SyncFTS5Entity(d, "plan", "p1", "Plan", "plan secret"); err != nil {
 		t.Fatal(err)
 	}
-	if err := pmdb.SyncFTS5Entity(d, "discussion", "d1", "discussion", "searchable discussion secret"); err != nil {
-		t.Fatal(err)
-	}
 	vdb, err := pmdb.OpenVectors()
 	if err != nil {
 		t.Fatal(err)
@@ -101,7 +98,7 @@ func TestPullDeleteCleansDerivedIndexes(t *testing.T) {
 	assertCount(t, d, "SELECT COUNT(*) FROM plans WHERE id='p1'", 0)
 	assertCount(t, d, "SELECT COUNT(*) FROM discussion_log WHERE id='d1'", 0)
 	assertCount(t, d, "SELECT COUNT(*) FROM fts5_index WHERE entity_type='plan' AND entity_id='p1'", 0)
-	assertCount(t, d, "SELECT COUNT(*) FROM fts5_index WHERE entity_type='discussion' AND entity_id='d1'", 0)
+	assertCount(t, d, "SELECT COUNT(*) FROM fts5_index WHERE entity_type='discussion'", 0)
 	vdb, err = pmdb.OpenVectors()
 	if err != nil {
 		t.Fatal(err)
