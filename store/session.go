@@ -44,13 +44,13 @@ func UpsertSessionSummaryFor(projectPath string, row SessionSummary) error {
 			(session_id, source, review_json, summary, intent, entity_refs, quality_score, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(session_id) DO UPDATE SET
-			source = excluded.source,
-			review_json = excluded.review_json,
-			summary = excluded.summary,
-			intent = excluded.intent,
+			source = CASE WHEN excluded.source <> '' THEN excluded.source ELSE session_summaries.source END,
+			review_json = CASE WHEN excluded.review_json <> '' THEN excluded.review_json ELSE session_summaries.review_json END,
+			summary = CASE WHEN trim(excluded.summary, char(9,10,11,12,13,32)) <> '' THEN excluded.summary ELSE session_summaries.summary END,
+			intent = CASE WHEN excluded.intent <> '' THEN excluded.intent ELSE session_summaries.intent END,
 			entity_refs = excluded.entity_refs,
 			quality_score = excluded.quality_score,
-			created_at = excluded.created_at`,
+			created_at = session_summaries.created_at`,
 		row.SessionID, row.Source, row.ReviewJSON, row.Summary, row.Intent, row.EntityRefs, row.QualityScore, row.CreatedAt,
 	)
 	return err
