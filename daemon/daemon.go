@@ -149,8 +149,13 @@ func Run(ctx context.Context, opts Options) error {
 		seen := map[string]Project{}
 		for _, p := range projects {
 			seen[p.Root] = p
-			if _, ok := runners[p.Root]; ok {
-				continue
+			if r, ok := runners[p.Root]; ok {
+				if sameRunnerProject(r.project, p) {
+					continue
+				}
+				logf("daemon: project %s config changed; restarting runner", p.Root)
+				r.stop()
+				delete(runners, p.Root)
 			}
 			r, err := startRunner(ctx, p, opts, logf)
 			if err != nil {
@@ -183,6 +188,17 @@ func Run(ctx context.Context, opts Options) error {
 			scan()
 		}
 	}
+}
+
+// sameRunnerProject reports whether a running worker still matches the
+// discovered sync binding. A rebind changes BaselineEpoch (and possibly server
+// identity); the scan loop must replace the runner instead of keeping stale
+// config forever.
+func sameRunnerProject(a, b Project) bool {
+	return a.ProjectID == b.ProjectID &&
+		a.ServerURL == b.ServerURL &&
+		a.DeviceID == b.DeviceID &&
+		a.BaselineEpoch == b.BaselineEpoch
 }
 
 // isStaticTokenReportError reports the server's refusal to accept a heartbeat
@@ -457,6 +473,11 @@ func (r *runner) reviewLoop() {
 }
 
 func (r *runner) reportOnce() {
+	// Refresh the instance generation on the heartbeat path so a server rotation
+	// or rebind does not leave this runner reporting a stale generation forever.
+	if gen := fetchInstanceGeneration(r.ctx, r.client); gen != 0 {
+		r.instanceGen = gen
+	}
 	local, err := syncpkg.LocalStateOf(r.db)
 	if err != nil {
 		r.logf("daemon: local state project=%s err=%v", r.project.ProjectID, err)

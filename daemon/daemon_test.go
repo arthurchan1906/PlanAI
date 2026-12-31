@@ -497,6 +497,117 @@ func TestDaemonContinuousMultipleProjectsReportIndependently(t *testing.T) {
 	}
 }
 
+// A long-lived runner must pick up a rebind/config epoch change and refresh
+// the server instance generation instead of reporting stale values forever.
+func TestDaemonRefreshesConfigAndInstanceGeneration(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	setDaemonTestToken(t, "tok")
+
+	var generation atomic.Int64
+	generation.Store(7)
+	var mu sync.Mutex
+	latest := map[string]syncpkg.DeviceReport{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/device/v1/identity" {
+			json.NewEncoder(w).Encode(map[string]any{
+				"protocol_version": 1, "server_id": "srv_test", "instance_generation": generation.Load(),
+			})
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer tok" {
+			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+			return
+		}
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/sync/report"):
+			var rep syncpkg.DeviceReport
+			if err := json.NewDecoder(r.Body).Decode(&rep); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			latest[daemonPathProjectID(r.URL.Path)] = rep
+			mu.Unlock()
+			json.NewEncoder(w).Encode(map[string]any{"ok": true, "received_at": "2026-12-31T15:00:00Z"})
+		case strings.HasSuffix(r.URL.Path, "/sync/push"):
+			io.Copy(io.Discard, r.Body)
+			json.NewEncoder(w).Encode(map[string]any{"results": []any{}, "head_seq": 1, "baseline_seq": 1, "baseline_epoch": 2})
+		case strings.HasSuffix(r.URL.Path, "/sync/pull"):
+			json.NewEncoder(w).Encode(map[string]any{"changes": []any{}, "next_seq": 1, "has_more": false, "head_seq": 1, "baseline_seq": 1, "baseline_epoch": 2})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	root := setupDaemonProject(t, home, srv.URL)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- Run(ctx, Options{
+			ScanInterval:   20 * time.Millisecond,
+			ReportInterval: 20 * time.Millisecond,
+			ReviewInterval: -1,
+			Version:        "refresh-ver",
+			Logf:           t.Logf,
+		})
+	}()
+
+	waitReport := func(epoch int64, gen int64) bool {
+		deadline := time.Now().Add(3 * time.Second)
+		for {
+			mu.Lock()
+			rep, ok := latest["prj_test"]
+			mu.Unlock()
+			if ok && rep.BaselineEpoch == epoch && rep.InstanceGeneration == gen {
+				return true
+			}
+			if time.Now().After(deadline) {
+				return false
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	if !waitReport(1, 7) {
+		cancel()
+		<-done
+		t.Fatal("initial report did not contain epoch=1 generation=7")
+	}
+
+	cfg, err := syncpkg.LoadConfig(root)
+	if err != nil {
+		cancel()
+		<-done
+		t.Fatal(err)
+	}
+	cfg.BaselineEpoch = 2
+	if err := syncpkg.SaveConfig(root, cfg); err != nil {
+		cancel()
+		<-done
+		t.Fatal(err)
+	}
+	generation.Store(8)
+	if !waitReport(2, 8) {
+		cancel()
+		<-done
+		mu.Lock()
+		rep := latest["prj_test"]
+		mu.Unlock()
+		t.Fatalf("runner did not refresh config/generation, last report=%+v", rep)
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run after cancel: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("daemon did not stop")
+	}
+}
+
 func TestDaemonGlobalSingletonLock(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
