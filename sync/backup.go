@@ -146,6 +146,9 @@ func VerifyRestoredBackupDB(path string) (int, error) {
 	if version <= 0 {
 		return 0, errors.New("backup database has no schema version")
 	}
+	if version > pmdb.SCHEMA_VERSION {
+		return 0, fmt.Errorf("backup schema v%d is newer than this client supports (v%d)", version, pmdb.SCHEMA_VERSION)
+	}
 	return version, nil
 }
 

@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -35,6 +36,22 @@ func TestResolveBackupTokenSeparateFromSync(t *testing.T) {
 	pmdb.SetCredentialStore(&pmdb.CredentialStore{Keys: map[string]string{syncCredentialKey: "sync-tok"}})
 	if got := ResolveBackupToken(cfg); got != "sync-tok" {
 		t.Fatalf("fallback ResolveBackupToken = %q", got)
+	}
+}
+
+func TestVerifyRestoredBackupRejectsNewerSchema(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "newer.db")
+	d, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec("PRAGMA user_version = " + fmt.Sprint(pmdb.SCHEMA_VERSION+1)); err != nil {
+		d.Close()
+		t.Fatal(err)
+	}
+	d.Close()
+	if _, err := VerifyRestoredBackupDB(path); err == nil {
+		t.Fatal("newer schema backup accepted")
 	}
 }
 

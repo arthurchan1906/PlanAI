@@ -364,3 +364,58 @@ func TestRestoreGuardsProtectLiveProject(t *testing.T) {
 	}
 	relock.Release()
 }
+
+func TestRestoreRejectsDifferentProjectBindingAndDetachesSync(t *testing.T) {
+	root := t.TempDir()
+	dbPath := filepath.Join(root, ".pmai", "data", "pmai.db")
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	d, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`CREATE TABLE _aipmc_sync_state (id INTEGER PRIMARY KEY, cursor INTEGER NOT NULL, remote INTEGER NOT NULL, txn_id TEXT NOT NULL, enabled INTEGER NOT NULL)`); err != nil {
+		d.Close()
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`INSERT INTO _aipmc_sync_state(id,cursor,remote,txn_id,enabled) VALUES(1,7,0,'',1)`); err != nil {
+		d.Close()
+		t.Fatal(err)
+	}
+	d.Close()
+	if err := syncpkg.SaveConfig(root, syncpkg.Config{
+		ProjectID: "prj_b", ServerURL: "https://aipmc.test", Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := validateRestoreProjectBinding(dbPath, "prj_a"); err == nil || !strings.Contains(err.Error(), "prj_a") || !strings.Contains(err.Error(), "prj_b") {
+		t.Fatalf("cross-project restore err = %v, want project mismatch", err)
+	}
+	if err := validateRestoreProjectBinding(dbPath, "prj_b"); err != nil {
+		t.Fatalf("same-project validation: %v", err)
+	}
+
+	if err := detachRestoredProjectSync(root, dbPath, "stamp"); err != nil {
+		t.Fatal(err)
+	}
+	rd, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rd.Close()
+	var enabled, cursor int
+	if err := rd.QueryRow(`SELECT enabled, cursor FROM _aipmc_sync_state WHERE id=1`).Scan(&enabled, &cursor); err != nil {
+		t.Fatal(err)
+	}
+	if enabled != 0 || cursor != 0 {
+		t.Fatalf("restored sync state enabled=%d cursor=%d, want detached/zero", enabled, cursor)
+	}
+	if _, err := os.Stat(syncpkg.ConfigPath(root)); !os.IsNotExist(err) {
+		t.Fatalf("restored sync config still present: %v", err)
+	}
+	if _, err := os.Stat(syncpkg.ConfigPath(root) + ".before-restore-stamp"); err != nil {
+		t.Fatalf("pre-restore sync config backup missing: %v", err)
+	}
+}
