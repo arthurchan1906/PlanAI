@@ -709,6 +709,11 @@ func Bind(ctx context.Context, opts BindOptions) (BindResult, error) {
 	if err != nil {
 		return res, fmt.Errorf("read restore marker: %w", err)
 	}
+	if restoreMarker != nil && strings.TrimSpace(cfg.ProjectID) != "" &&
+		restoreMarker.matches(opts.ProjectID, opts.ServerURL) {
+		return res, fmt.Errorf("incomplete backup restore detach: both sync.json and %s exist; finish the detach or remove the marker explicitly before binding",
+			RestoreMarkerPath(opts.ProjectRoot))
+	}
 	// Count local data (if the DB exists).
 	var localCounts map[string]int
 	localTotal := 0
@@ -738,7 +743,8 @@ func Bind(ctx context.Context, opts BindOptions) (BindResult, error) {
 	res.LocalCounts = localCounts
 	res.LocalTotal = localTotal
 	res.LocalHadData = localTotal > 0
-	restoreRebind := statErr == nil && restoreMarker.matches(opts.ProjectID, opts.ServerURL)
+	restoreRebind := statErr == nil && strings.TrimSpace(cfg.ProjectID) == "" &&
+		restoreMarker.matches(opts.ProjectID, opts.ServerURL)
 	rebind := restoreRebind || isRebindScenario(cfg, st, opts.ProjectID, opts.ServerURL, statErr == nil)
 	if res.LocalHadData && !opts.AllowDiscard {
 		return res, &ConfirmError{Local: localCounts, Baseline: baseCounts, LocalTotal: localTotal, BaselineTotal: baseTotal, Rebind: rebind}

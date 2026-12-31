@@ -370,6 +370,14 @@ func backupRestoreCommand(args []string) int {
 		if err := detachRestoredProjectSync(root, dest, stamp); err != nil {
 			return backupFail("%v", err)
 		}
+		// If the old sync.json was missing or unreadable, still leave a
+		// minimal marker so the next bind preserves the restored database
+		// instead of treating it as a first-time bind and discarding it.
+		if _, statErr := os.Stat(syncpkg.RestoreMarkerPath(root)); os.IsNotExist(statErr) {
+			if err := syncpkg.WriteRestoreMarker(root, syncpkg.Config{ProjectID: common.projectID}); err != nil {
+				return backupFail("write restore marker: %v", err)
+			}
+		}
 		syncDetached = true
 	}
 	out := map[string]any{

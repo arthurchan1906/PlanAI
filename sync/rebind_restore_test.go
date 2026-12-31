@@ -3,9 +3,9 @@ package sync
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	pmdb "aipmc/db"
@@ -38,17 +38,10 @@ func TestBindAfterBackupRestorePreservesRestoredData(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	marker, _ := json.Marshal(map[string]any{
-		"project_id":          cfg.ProjectID,
-		"server_url":          cfg.ServerURL,
-		"server_id":           cfg.ServerID,
-		"instance_generation": cfg.InstanceGeneration,
-		"device_id":           cfg.DeviceID,
-	})
-	markerPath := filepath.Join(root, ".pmai", "restore-pending.json")
-	if err := os.WriteFile(markerPath, marker, 0o600); err != nil {
+	if err := WriteRestoreMarker(root, cfg); err != nil {
 		t.Fatal(err)
 	}
+	markerPath := RestoreMarkerPath(root)
 	if err := os.Rename(ConfigPath(root), ConfigPath(root)+".before-restore-test"); err != nil {
 		t.Fatal(err)
 	}
@@ -91,5 +84,62 @@ func TestBindAfterBackupRestorePreservesRestoredData(t *testing.T) {
 	}
 	if _, err := os.Stat(markerPath); !os.IsNotExist(err) {
 		t.Fatalf("restore marker not cleared after successful bind: %v", err)
+	}
+}
+
+func TestRestoreMarkerMatchAndCorruptionSemantics(t *testing.T) {
+	root := t.TempDir()
+	if err := WriteRestoreMarker(root, Config{
+		ProjectID: "prj_a", ServerURL: "https://aipmc.test/",
+		ServerID: "srv_a", InstanceGeneration: 1, DeviceID: "dev_old",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	m, err := loadRestoreMarker(root)
+	if err != nil || m == nil {
+		t.Fatalf("load marker: %+v %v", m, err)
+	}
+	if !m.matches("prj_a", "https://aipmc.test") {
+		t.Fatal("marker should match same project/server even when device/identity changed")
+	}
+	if m.matches("prj_b", "https://aipmc.test") || m.matches("prj_a", "https://other.test") {
+		t.Fatal("marker matched a different project or server")
+	}
+
+	if err := os.WriteFile(RestoreMarkerPath(root), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadRestoreMarker(root); err == nil ||
+		!strings.Contains(err.Error(), "restore marker") ||
+		!strings.Contains(err.Error(), "remove") {
+		t.Fatalf("corrupt marker error = %v, want actionable marker guidance", err)
+	}
+}
+
+func TestBindRejectsIncompleteRestoreDetach(t *testing.T) {
+	ctx := context.Background()
+	f := newFreshFakeServer()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	root, hc := bootstrapMaster(t, f, home, "projIncompleteDetach")
+	cfg, err := LoadConfig(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a crash after writing the restore marker but before archiving
+	// sync.json. Binding must stop with an actionable error rather than
+	// guessing first-time vs restore-rebind.
+	if err := WriteRestoreMarker(root, cfg); err != nil {
+		t.Fatal(err)
+	}
+	_, err = Bind(ctx, BindOptions{
+		ProjectRoot: root, DBPath: filepath.Join(root, ".pmai", "data", "pmai.db"),
+		ServerURL: "https://aipmc.test", Token: "tok",
+		ProjectID: "prj_test", DeviceID: "dev_restore",
+		AllowDiscard: true, HTTP: hc,
+	})
+	if err == nil || !strings.Contains(err.Error(), "incomplete backup restore detach") {
+		t.Fatalf("Bind error = %v, want incomplete restore detach", err)
 	}
 }

@@ -3,6 +3,7 @@ package sync
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -72,7 +73,8 @@ func loadRestoreMarker(projectRoot string) (*RestoreMarker, error) {
 	}
 	var m RestoreMarker
 	if err := json.Unmarshal(b, &m); err != nil {
-		return nil, err
+		path := RestoreMarkerPath(projectRoot)
+		return nil, fmt.Errorf("restore marker %s is invalid: %w; inspect the restored database and remove that marker only after deciding whether its data should be preserved", path, err)
 	}
 	if strings.TrimSpace(m.ProjectID) == "" {
 		return nil, nil
@@ -89,6 +91,10 @@ func clearRestoreMarker(projectRoot string) error {
 }
 
 func (m *RestoreMarker) matches(projectID, serverURL string) bool {
+	// Project ID and server URL identify the restored binding. ServerID,
+	// InstanceGeneration, and DeviceID are deliberately informational: a
+	// server restore/rotate or device re-pair may legitimately change them
+	// while the same project data still needs preservation.
 	if m == nil || strings.TrimSpace(projectID) == "" {
 		return false
 	}
