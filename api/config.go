@@ -117,9 +117,19 @@ func (s *Server) handlePostConfig(w http.ResponseWriter, body map[string]any) {
 	if v := u.Str(body["upstream_url"]); v != "" {
 		gcfg.UpstreamURL = v
 	}
-	gcfg.ProxyModel = u.Str(body["proxy_model"])
-	gcfg.ProxyLogDir = u.Str(body["proxy_log_dir"])
-	gcfg.AnthropicURL = u.Str(body["anthropic_url"])
+	// POST /pmai/config is a partial save: absent keys must preserve the
+	// existing value. The web UI saves AI/model settings and proxy settings
+	// independently, so unconditional assignment here would erase the other
+	// group's configuration.
+	if v, ok := body["proxy_model"]; ok {
+		gcfg.ProxyModel = u.Str(v)
+	}
+	if v, ok := body["proxy_log_dir"]; ok {
+		gcfg.ProxyLogDir = u.Str(v)
+	}
+	if v, ok := body["anthropic_url"]; ok {
+		gcfg.AnthropicURL = u.Str(v)
+	}
 
 	// Parse per-agent profiles via json round-trip
 	if v, ok := body["claude"].(map[string]any); ok {
@@ -136,16 +146,19 @@ func (s *Server) handlePostConfig(w http.ResponseWriter, body map[string]any) {
 	}
 
 	if v, ok := body["extra_env"]; ok {
-		if m, ok := v.(map[string]any); ok {
+		if v == nil {
+			gcfg.ExtraEnv = nil
+		} else if m, ok := v.(map[string]any); ok {
 			gcfg.ExtraEnv = make(map[string]string)
 			for k, val := range m {
 				if s, ok := val.(string); ok {
 					gcfg.ExtraEnv[k] = s
 				}
 			}
+		} else {
+			web.SendError(w, 400, "extra_env must be a JSON object or null")
+			return
 		}
-	} else {
-		gcfg.ExtraEnv = nil
 	}
 	if err := validateExtraEnv(gcfg.ExtraEnv); err != nil {
 		web.SendError(w, 400, err.Error())
@@ -188,91 +201,20 @@ func (s *Server) handlePostConfig(w http.ResponseWriter, body map[string]any) {
 			gcfg.VisionModel = s // empty string clears back to auto selection
 		}
 	}
-	// Handle models.json: load once, modify if needed, save once.
-	hasProviders := body["providers"] != nil
-	hasModels := body["models"] != nil
-	if hasProviders || hasModels {
-		reg := pmdb.LoadModelRegistry()
-		if hasProviders {
-			if provs, ok := body["providers"].([]any); ok {
-				if len(provs) == 0 {
-					web.SendError(w, 400, "providers cannot be an empty array — send null or omit the field to keep existing providers")
-					return
-				}
-				reg.Providers = make([]pmdb.Provider, 0, len(provs))
-				for _, p := range provs {
-					if pm, ok := p.(map[string]any); ok {
-						reg.Providers = append(reg.Providers, pmdb.Provider{
-							Name:         u.Str(pm["name"]),
-							OpenAIURL:    u.Str(pm["openai_url"]),
-							AnthropicURL: u.Str(pm["anthropic_url"]),
-							ResponsesURL: u.Str(pm["responses_url"]),
-						})
-					}
-				}
-			} else {
-				web.SendError(w, 400, "providers must be a JSON array")
-				return
-			}
+	// Handle models.json as a partial registry patch. route/auth is preserved
+	// for unchanged fields and validated before publication.
+	if reg, changed, err := applyModelRegistryPatch(body, pmdb.LoadModelRegistry()); err != nil {
+		web.SendError(w, 400, err.Error())
+		return
+	} else if changed {
+		if err := reg.Validate(); err != nil {
+			web.SendError(w, 400, err.Error())
+			return
 		}
-		if hasModels {
-			if mods, ok := body["models"].([]any); ok {
-				if len(mods) == 0 {
-					web.SendError(w, 400, "models cannot be an empty array — send null or omit the field to keep existing models")
-					return
-				}
-				reg.Models = make([]pmdb.VirtualModel, 0, len(mods))
-				for _, m := range mods {
-					if mm, ok := m.(map[string]any); ok {
-						vm := pmdb.VirtualModel{
-							ID:          u.Str(mm["id"]),
-							DisplayName: u.Str(mm["display_name"]),
-							VisibleTo:   u.Str(mm["visible_to"]),
-						}
-						// Parse routes (new format).
-						if routes, ok := mm["routes"].([]any); ok {
-							for _, r := range routes {
-								if rm, ok := r.(map[string]any); ok {
-									vm.Routes = append(vm.Routes, pmdb.ModelRoute{
-										Provider:       u.Str(rm["provider"]),
-										ModelOpenAI:    u.Str(rm["model_openai"]),
-										ModelAnthropic: u.Str(rm["model_anthropic"]),
-										ModelResponses: u.Str(rm["model_responses"]),
-									})
-								}
-							}
-						}
-						// Backward compat: if no routes but provider is set, create single route.
-						if len(vm.Routes) == 0 {
-							provider := u.Str(mm["provider"])
-							if provider != "" {
-								vm.Routes = []pmdb.ModelRoute{{
-									Provider:       provider,
-									ModelAnthropic: u.Str(mm["anthropic"]),
-									ModelOpenAI:    u.Str(mm["openai"]),
-								}}
-							}
-						}
-						if tags, ok := mm["tags"].([]any); ok {
-							for _, t := range tags {
-								if s, ok := t.(string); ok {
-									vm.Tags = append(vm.Tags, s)
-								}
-							}
-						}
-						if p, ok := mm["priority"].(float64); ok {
-							vm.Priority = int(p)
-						}
-						reg.Models = append(reg.Models, vm)
-					}
-				}
-			} else {
-				web.SendError(w, 400, "models must be a JSON array")
-				return
-			}
+		if err := pmdb.SaveModelRegistry(reg); err != nil {
+			web.SendError(w, 500, err.Error())
+			return
 		}
-		reg.Version = 1
-		pmdb.SaveModelRegistry(reg)
 	}
 
 	if err := pmdb.SaveConfig(cfg); err != nil {

@@ -50,7 +50,7 @@ function ModelModal({ open, model, providers, onCancel, onSave }) {
           tags: (model.tags || []).join(", "),
           priority: model.priority || 0,
           routes: (model.routes || []).map((rt, i) => ({ ...rt, key: i })),
-        } : { priority: 0, routes: [{ key: 0, provider: "", model_openai: "", model_anthropic: "", model_responses: "" }] }}
+        } : { priority: 0, routes: [{ key: 0, provider: "", model_openai: "", model_anthropic: "", model_responses: "", route: "", auth: "" }] }}
         onFinish={(raw) => {
           const tags = raw.tags ? raw.tags.split(",").map(s => s.trim()).filter(Boolean) : [];
           const routes = (raw.routes || [])
@@ -60,6 +60,10 @@ function ModelModal({ open, model, providers, onCancel, onSave }) {
               model_openai: r.model_openai || "",
               model_anthropic: r.model_anthropic || "",
               model_responses: r.model_responses || "",
+              // Preserve the R4 explicit routing contract when an editor does
+              // not surface these fields directly.
+              route: r.route || "",
+              auth: r.auth || "",
             }));
           if (routes.length === 0) return; // require at least one route
           onSave({
@@ -90,7 +94,7 @@ function ModelModal({ open, model, providers, onCancel, onSave }) {
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 4 }}>
                 <Text strong style={{ fontSize: 12 }}>Provider Routes (priority order)</Text>
                 <Button type="dashed" size="small" icon={<PlusOutlined />}
-                  onClick={() => add({ provider: "", model_openai: "", model_anthropic: "", model_responses: "" })}>Add route</Button>
+                  onClick={() => add({ provider: "", model_openai: "", model_anthropic: "", model_responses: "", route: "", auth: "" })}>Add route</Button>
               </div>
               {fields.map(({ key, name, ...rest }) => (
                 <div key={key} style={{
@@ -119,6 +123,8 @@ function ModelModal({ open, model, providers, onCancel, onSave }) {
                     <Form.Item {...rest} name={[name, "model_responses"]} style={{ marginBottom: 4, width: 170 }}>
                       <Input placeholder="Responses model name" size="small" style={{ fontSize: 12 }} />
                     </Form.Item>
+                    <Form.Item {...rest} name={[name, "route"]} hidden><Input /></Form.Item>
+                    <Form.Item {...rest} name={[name, "auth"]} hidden><Input /></Form.Item>
                   </Space>
                 </div>
               ))}
