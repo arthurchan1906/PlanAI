@@ -15,6 +15,7 @@ import (
 )
 
 const bindMaintHelperEnv = "AIPMC_BIND_MAINT_HELPER"
+const bindLiveHolderEnv = "AIPMC_BIND_LIVE_HOLDER"
 
 func TestBindMaintenanceHelper(t *testing.T) {
 	dbPath := os.Getenv(bindMaintHelperEnv)
@@ -34,6 +35,27 @@ func TestBindMaintenanceHelper(t *testing.T) {
 		os.Exit(3)
 	}
 	fmt.Println("MAINT_RELEASED")
+	os.Exit(0)
+}
+
+// TestBindLiveHolderProcess keeps a normal project DB pool open, mirroring a
+// long-lived daemon/serve process without manually holding daemon.lock.
+func TestBindLiveHolderProcess(t *testing.T) {
+	root := os.Getenv(bindLiveHolderEnv)
+	if root == "" {
+		t.Skip("helper process only")
+	}
+	db, err := pmdb.OpenProject(root)
+	if err != nil {
+		fmt.Println("LIVE_ERR:" + err.Error())
+		os.Exit(2)
+	}
+	fmt.Println("LIVE_READY")
+	_, _ = bufio.NewReader(os.Stdin).ReadString('\n')
+	if err := db.Close(); err != nil {
+		fmt.Println("LIVE_ERR:" + err.Error())
+		os.Exit(3)
+	}
 	os.Exit(0)
 }
 
@@ -158,5 +180,67 @@ func TestBindRefusesLiveProjectConnection(t *testing.T) {
 	}
 	if _, err := Bind(t.Context(), opts); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A cooperative long-lived OpenProject connection in another process must
+// make Bind fail before replacement, then allow Bind once that process exits.
+func TestBindRefusesLongLivedProjectConnection(t *testing.T) {
+	ctx := context.Background()
+	f := newFreshFakeServer()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	_, hc := bootstrapMaster(t, f, home, "projLiveHolderMaster")
+	rootB, dbPathB := newLocalDevice(t, home, "projLiveHolderBind")
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(exe, "-test.run=TestBindLiveHolderProcess", "-test.v")
+	cmd.Env = append(os.Environ(), bindLiveHolderEnv+"="+rootB)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd.Stderr = os.Stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	sc := bufio.NewScanner(stdout)
+	ready := false
+	for sc.Scan() {
+		if sc.Text() == "LIVE_READY" {
+			ready = true
+			break
+		}
+	}
+	if !ready {
+		t.Fatalf("live holder did not become ready: %v", sc.Err())
+	}
+
+	opts := BindOptions{
+		ProjectRoot: rootB, DBPath: dbPathB,
+		ServerURL: "http://aipmc.test", Token: "tok",
+		ProjectID: "prj_test", DeviceID: "dev_bind", HTTP: hc,
+		AllowDiscard: true,
+	}
+	_, berr := Bind(ctx, opts)
+	var me *pmdb.MaintenanceError
+	if !errors.As(berr, &me) {
+		t.Fatalf("Bind while long-lived connection is open = %v, want *pmdb.MaintenanceError", berr)
+	}
+
+	fmt.Fprintln(stdin, "release")
+	stdin.Close()
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("live holder exit: %v", err)
+	}
+	if _, err := Bind(ctx, opts); err != nil {
+		t.Fatalf("Bind after live holder exit: %v", err)
 	}
 }
