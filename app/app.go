@@ -54,6 +54,15 @@ func (a *App) AI() *ai.Client {
 func (a *App) ReloadAI() {
 	if _, err := pmdb.ReloadCredentialStoreFromDisk(); err != nil {
 		u.LogShared("AI", "credential store refresh failed: %v", err)
+		// Never publish a client built from the old in-memory credential store
+		// under the new file digest; leave the cache invalid so the next call
+		// retries and fails closed until credentials can be reloaded.
+		a.mu.Lock()
+		a.ai = nil
+		a.aiKey = ""
+		a.aiReady = false
+		a.mu.Unlock()
+		return
 	}
 	cfg := pmdb.LoadConfig()
 	projectRoot := ""

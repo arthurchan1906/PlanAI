@@ -542,5 +542,72 @@ func TestAppAIReloadsWhenCredentialStoreChanges(t *testing.T) {
 	}
 }
 
+// If the encrypted profile cannot be reloaded with the current session
+// password (for example after a password change or transient read failure),
+// AI() must fail closed rather than keeping the old provider key cached under
+// the new file digest.
+func TestAppAIFailsClosedWhenCredentialReloadFails(t *testing.T) {
+	home := setupAppAITest(t)
+	provider := newChatTestServer(t, "ok", nil)
+	project := filepath.Join(home, "reload-failure")
+	writeProjectAI(t, project, `{"ai_chat_model":"chat-v"}`)
+	saveTestModelRegistry(t, &pmdb.ModelRegistry{
+		Version:   1,
+		Providers: []pmdb.Provider{{Name: "cloud", OpenAIURL: provider.URL}},
+		Models: []pmdb.VirtualModel{{
+			ID: "chat-v",
+			Routes: []pmdb.ModelRoute{{
+				Provider: "cloud", ModelOpenAI: "real-chat", Route: "direct", Auth: "device_secret",
+			}},
+		}},
+	})
+	t.Chdir(project)
+
+	pass := []byte("master-pw")
+	if err := pmdb.SaveCredentialsToProfile(&pmdb.CredentialStore{
+		Keys: map[string]string{"cloud": "provider-key"}, Profile: "default",
+	}, pass, "default"); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := pmdb.LoadCredentialsProfile(pass, "default")
+	if err != nil || loaded == nil {
+		t.Fatalf("load profile: %v", err)
+	}
+	loaded.UnlockSession(pass)
+	prev := pmdb.GetCredentialStore()
+	pmdb.SetCredentialStore(loaded)
+	t.Cleanup(func() { pmdb.SetCredentialStore(prev) })
+
+	a := New()
+	if client := a.AI(); client == nil || !client.Enabled() {
+		t.Fatal("initial AI client not resolved")
+	}
+
+	// Simulate an out-of-band password change the in-memory session cannot
+	// decrypt. Keeping the old client would silently continue using the old
+	// provider key under a new file digest.
+	if err := pmdb.SaveCredentialsToProfile(&pmdb.CredentialStore{
+		Keys: map[string]string{"cloud": "new-key"}, Profile: "default",
+	}, []byte("different-pw"), "default"); err != nil {
+		t.Fatal(err)
+	}
+	if client := a.AI(); client != nil {
+		t.Fatal("AI() returned stale client after credential reload failure")
+	}
+	if client := a.AI(); client != nil {
+		t.Fatal("AI() cached a failure result instead of remaining fail-closed")
+	}
+
+	// Rewriting the profile with the session password recovers without restart.
+	if err := pmdb.SaveCredentialsToProfile(&pmdb.CredentialStore{
+		Keys: map[string]string{"cloud": "provider-key"}, Profile: "default",
+	}, pass, "default"); err != nil {
+		t.Fatal(err)
+	}
+	if client := a.AI(); client == nil || !client.Enabled() {
+		t.Fatal("AI() did not recover after credential reload became possible again")
+	}
+}
+
 // Silence unused-import error if db ends up unused in a future edit.
 var _ = pmdb.Config{}
