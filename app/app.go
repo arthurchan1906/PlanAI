@@ -140,6 +140,13 @@ func fileDigest(path string) string {
 // project rather than the serve instance's home project. Returns nil when no
 // usable resolved model or legacy endpoint is configured (L2 is then skipped).
 func (a *App) SummarizerFor(projectPath string) ai.Summarizer {
+	// Summarization runs in long-lived daemon/serve processes independent of
+	// App.AI(). Refresh the profile so a key removed or rotated on disk cannot
+	// keep producing a client from the stale in-memory credential store.
+	if _, err := pmdb.ReloadCredentialStoreFromDisk(); err != nil {
+		u.LogShared("PIPELINE", "summarizer credential refresh failed project=%s: %v", projectPath, err)
+		return nil
+	}
 	cfg := pmdb.LoadConfigFor(projectPath)
 	client := resolveAIClient(projectPath, cfg, false, "summarizer")
 	if client == nil || !client.Enabled() {

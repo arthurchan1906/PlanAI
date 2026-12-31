@@ -609,5 +609,59 @@ func TestAppAIFailsClosedWhenCredentialReloadFails(t *testing.T) {
 	}
 }
 
+// Background summarization is a separate long-lived entry point. Removing a
+// provider credential from disk must disable it just like App.AI(), instead
+// of continuing with the old in-memory credential store.
+func TestSummarizerForRefreshesCredentialStore(t *testing.T) {
+	home := setupAppAITest(t)
+	var calls atomic.Int32
+	provider := newChatTestServer(t, "summary", func(*http.Request, map[string]any) {
+		calls.Add(1)
+	})
+	project := filepath.Join(home, "summarizer-refresh")
+	writeProjectAI(t, project, `{"ai_chat_model":"chat-v"}`)
+	saveTestModelRegistry(t, &pmdb.ModelRegistry{
+		Version:   1,
+		Providers: []pmdb.Provider{{Name: "cloud", OpenAIURL: provider.URL}},
+		Models: []pmdb.VirtualModel{{
+			ID: "chat-v",
+			Routes: []pmdb.ModelRoute{{
+				Provider: "cloud", ModelOpenAI: "real-chat", Route: "direct", Auth: "device_secret",
+			}},
+		}},
+	})
+
+	pass := []byte("master-pw")
+	if err := pmdb.SaveCredentialsToProfile(&pmdb.CredentialStore{
+		Keys: map[string]string{"cloud": "provider-key"}, Profile: "default",
+	}, pass, "default"); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := pmdb.LoadCredentialsProfile(pass, "default")
+	if err != nil || loaded == nil {
+		t.Fatalf("load profile: %v", err)
+	}
+	loaded.UnlockSession(pass)
+	prev := pmdb.GetCredentialStore()
+	pmdb.SetCredentialStore(loaded)
+	t.Cleanup(func() { pmdb.SetCredentialStore(prev) })
+
+	a := New()
+	if s := a.SummarizerFor(project); s == nil {
+		t.Fatal("summarizer unavailable with configured credential")
+	}
+
+	// Remove the provider key from disk while the in-memory store still has
+	// the old key. SummarizerFor must refresh and fail closed.
+	if err := pmdb.SaveCredentialsToProfile(&pmdb.CredentialStore{
+		Keys: map[string]string{}, Profile: "default",
+	}, pass, "default"); err != nil {
+		t.Fatal(err)
+	}
+	if s := a.SummarizerFor(project); s != nil {
+		t.Fatal("SummarizerFor used a stale credential after the profile changed on disk")
+	}
+}
+
 // Silence unused-import error if db ends up unused in a future edit.
 var _ = pmdb.Config{}
