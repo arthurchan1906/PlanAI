@@ -242,6 +242,9 @@ func classifyError(err error) string {
 	if errors.Is(err, syncpkg.ErrRebindRequired) {
 		return "rebind_required"
 	}
+	if errors.Is(err, syncpkg.ErrUpgradeRequired) {
+		return "upgrade_required"
+	}
 	var me *pmdb.MaintenanceError
 	if errors.As(err, &me) {
 		return "maintenance"

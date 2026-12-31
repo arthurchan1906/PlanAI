@@ -181,6 +181,15 @@ func RunWorker(ctx context.Context, opts WorkerOptions) error {
 				<-ctx.Done()
 				return ctx.Err()
 			}
+			if errors.Is(err, ErrUpgradeRequired) {
+				if opts.OnError != nil {
+					opts.OnError(err)
+				}
+				// The server has a newer table/column shape; retrying the same
+				// page cannot succeed. Stop until the client is upgraded.
+				<-ctx.Done()
+				return ctx.Err()
+			}
 			if opts.OnError != nil {
 				opts.OnError(err)
 			}

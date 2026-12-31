@@ -1262,7 +1262,7 @@ func (e *Engine) PullOnce(ctx context.Context, limit int) (pullSummary, error) {
 	for _, ch := range res.Changes {
 		spec, ok := specFor(ch.Table)
 		if !ok {
-			return sum, fmt.Errorf("pull: unknown synced table %q", ch.Table)
+			return sum, upgradeRequired("pull: unknown synced table %q", ch.Table)
 		}
 		dirty, err := keyIsDirty(tx, ch.Table, ch.Key)
 		if err != nil {
@@ -1353,11 +1353,11 @@ func applyChange(tx *sql.Tx, spec tableSpec, ch Change) error {
 			return fmt.Errorf("invalid payload json for %s: %v", spec.name, jerr)
 		}
 		if len(obj) != len(cols) {
-			return fmt.Errorf("payload for %s has %d columns, want %d", spec.name, len(obj), len(cols))
+			return upgradeRequired("payload for %s has %d columns, want %d", spec.name, len(obj), len(cols))
 		}
 		for _, c := range cols {
 			if _, ok := obj[c]; !ok {
-				return fmt.Errorf("payload for %s missing column %s", spec.name, c)
+				return upgradeRequired("payload for %s missing column %s", spec.name, c)
 			}
 		}
 		pkExprs := make([]string, len(spec.pk))
@@ -1548,7 +1548,7 @@ func jsonObjectSQL(cols []string) string {
 	return "json_object(" + strings.Join(pairs, ", ") + ")"
 }
 
-// jsonObjectSQLBlankColumn is jsonObjectSQL but emits '' for the named column
+// jsonObjectSQLBlankColumn is jsonObjectSQL but emits ” for the named column
 // (when present), so a derived local column is never copied into a payload.
 func jsonObjectSQLBlankColumn(cols []string, blank string) string {
 	pairs := make([]string, len(cols))
