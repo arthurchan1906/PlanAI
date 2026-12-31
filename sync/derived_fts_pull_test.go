@@ -157,3 +157,47 @@ func TestPullRefreshesDerivedFTSSearch(t *testing.T) {
 	assertFTSToken(t, db, "plan", "p1", "zzplanupdated", true)
 	assertFTSToken(t, db, "bug", "b1", "zzbugbeta", false)
 }
+
+// Deleting a remote task note must refresh its parent task by ID. Querying
+// the note after deletion loses task_id and enqueues '', which rebuilds every
+// task in the FTS index.
+func TestApplyDeleteTaskNoteQueuesParentTask(t *testing.T) {
+	db := newTestDB(t)
+	execT(t, db, `INSERT INTO tasks (id, title, status, priority, phase, acceptance_json, related_docs_json, related_decisions_json, last_note, updated_at, created_at)
+		VALUES ('t1','Parent task','todo','P1','p','[]','[]','[]','','2026-01-01','2026-01-01')`)
+	execT(t, db, `INSERT INTO task_notes (id, task_id, content, mode, created_at)
+		VALUES ('n1','t1','note body','append','2026-01-01')`)
+	execT(t, db, `DELETE FROM task_search_pending`)
+
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	spec, ok := specFor("task_notes")
+	if !ok {
+		t.Fatal("task_notes sync spec missing")
+	}
+	if err := applyChange(tx, spec, Change{Table: "task_notes", Key: `["n1"]`, Op: "delete"}); err != nil {
+		t.Fatalf("applyChange: %v", err)
+	}
+	rows, err := tx.Query(`SELECT task_id FROM task_search_pending ORDER BY task_id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var queued []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		queued = append(queued, id)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if len(queued) != 1 || queued[0] != "t1" {
+		t.Fatalf("queued task ids = %#v, want [t1]", queued)
+	}
+}

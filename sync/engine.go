@@ -1334,9 +1334,22 @@ func keyIsDirty(tx *sql.Tx, table, key string) (bool, error) {
 
 func applyChange(tx *sql.Tx, spec tableSpec, ch Change) error {
 	var err error
+	parentTaskID := ""
 	if ch.Op == "delete" {
 		if !spec.allowDelete {
 			return fmt.Errorf("delete not supported for %s", spec.name)
+		}
+		// Capture the parent before deleting the note: after the DELETE the row
+		// is gone and an empty task id would force a full task index rebuild.
+		if spec.name == "task_notes" {
+			var parent sql.NullString
+			perr := tx.QueryRow(`SELECT task_id FROM task_notes WHERE id=?`, keyComponent(ch.Key, 0)).Scan(&parent)
+			if perr != nil && !errors.Is(perr, sql.ErrNoRows) {
+				return perr
+			}
+			if parent.Valid {
+				parentTaskID = strings.TrimSpace(parent.String)
+			}
 		}
 		_, err = tx.Exec("DELETE FROM "+quoteIdent(spec.name)+" WHERE "+keySQL(spec)+" = ?", ch.Key)
 	} else {
@@ -1452,7 +1465,7 @@ func applyChange(tx *sql.Tx, spec tableSpec, ch Change) error {
 			}
 		}
 	}
-	if err := pmdb.QueueDerivedSearchRefreshTx(tx, spec.name, ch.Key); err != nil {
+	if err := pmdb.QueueDerivedSearchRefreshTx(tx, spec.name, ch.Key, parentTaskID); err != nil {
 		return err
 	}
 	return nil

@@ -124,8 +124,10 @@ func SyncPendingSearchIndexes(d *sql.DB) error {
 
 // QueueDerivedSearchRefreshTx records the FTS work for a shared-table change
 // inside the change transaction. task_notes refresh their parent task; other
-// projected entities use the local-only _aipmc_fts_queue.
-func QueueDerivedSearchRefreshTx(tx *sql.Tx, table, recordKey string) error {
+// projected entities use the local-only _aipmc_fts_queue. parentTaskID is the
+// pre-delete parent captured by delete callers (the note row is already gone
+// when this helper runs).
+func QueueDerivedSearchRefreshTx(tx *sql.Tx, table, recordKey, parentTaskID string) error {
 	if tx == nil {
 		return nil
 	}
@@ -134,14 +136,22 @@ func QueueDerivedSearchRefreshTx(tx *sql.Tx, table, recordKey string) error {
 		return err
 	}
 	if table == "task_notes" {
-		var taskID sql.NullString
-		err := tx.QueryRow(`SELECT task_id FROM task_notes WHERE id=?`, id).Scan(&taskID)
-		if errors.Is(err, sql.ErrNoRows) {
-			taskID = sql.NullString{}
-		} else if err != nil {
-			return err
+		taskID := strings.TrimSpace(parentTaskID)
+		if taskID == "" {
+			var current sql.NullString
+			err := tx.QueryRow(`SELECT task_id FROM task_notes WHERE id=?`, id).Scan(&current)
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			taskID = strings.TrimSpace(current.String)
 		}
-		_, err = tx.Exec(`INSERT OR IGNORE INTO task_search_pending(task_id) VALUES (?)`, taskID.String)
+		if taskID == "" {
+			return nil
+		}
+		_, err = tx.Exec(`INSERT OR IGNORE INTO task_search_pending(task_id) VALUES (?)`, taskID)
 		return err
 	}
 	entity, ok := ftsTableEntityTypes[table]
