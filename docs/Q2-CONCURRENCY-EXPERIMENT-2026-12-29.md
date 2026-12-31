@@ -61,7 +61,19 @@ Linux 结论：**Unix 上存在真实换库竞态风险**——probe 通过后�
 
 Linux 额外验证（同一 WSL 环境）：`TestMaintenanceOwnedProcessCanOpenAndReleases`、`TestMaintenanceStaleMarkerCleaned`、`TestMaintenanceBlocksCachedSharedConnection`、`TestMaintenanceBlocksOtherProcessOpen`、`TestBindRefusesDuringExternalMaintenance`、`TestBindRefusesWhileProjectSyncOwnerRuns`、`TestDataDirExclusiveLock`、`TestMissingIdentityFailsClosedRecovery`、`TestProjectDirSymlinkEscapeRejected`、`TestSeedUploadAndBootstrap` 全部 PASS。
 
-### macOS — 未跑（无 macOS 宿主）
+### macOS（arm64，本机）— 已跑
+
+`AIPMC_Q2_EXPERIMENT=1 go test -count=1 -v -run 'TestQ2' ./sync`：
+
+| 场景 | 结果 |
+|---|---|
+| 另一进程 idle / 只读事务 / 写事务 | ❌ SQLITE_BUSY（probe 可挡住） |
+| 另一连接写入使 WAL 非空 | ❌ WAL not empty |
+| 崩溃遗留非空 WAL（无连接） | ❌ WAL not empty（误报，需显式恢复/清理） |
+| 符号链接 alias + real/link 路径 probe | ❌ SQLITE_BUSY；rename_real_ok=true（Unix rename 不因打开句柄失败） |
+| **barrier：probe 通过 → 新连接打开并写入 → rename** | `window_write_ok=true`、`replace_ok=true`、`after_replace_write_ok=true`；新库只有 `new-baseline-row`，窗口内及替换后写入均落入 `archived_db`（integrity=ok） |
+
+macOS 结论与 Linux 一致：**非协作旧客户端/裸 `sql.Open` 连接**在 probe 通过后仍可打开并写入旧 inode，Unix `rename` 不会失败，数据会落到归档库。新版协作客户端由维护共享租约保护：跨进程长驻 `OpenProject` 池会使 `BeginMaintenance` 返回 busy、`Bind` 拒绝替换；进程退出后恢复成功（`TestMaintenanceBlocksLongLivedOpenProjectConnection`、`TestBindRefusesLongLivedProjectConnection`，9d7d20f / db74a84）。因此旧版本进程仍必须按设计要求停止后再执行替换，不能仅依赖 probe。
 
 ## 对维护锁实现的决定与落地（2026-12-29 已实现，待评审/提交）
 
