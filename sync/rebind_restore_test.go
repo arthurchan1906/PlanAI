@@ -3,6 +3,7 @@ package sync
 import (
 	"context"
 	"database/sql"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,6 +11,20 @@ import (
 
 	pmdb "aipmc/db"
 )
+
+func restoredDetachEnv(t *testing.T, name string) (root, dbPath string, hc *http.Client) {
+	t.Helper()
+	f := newFreshFakeServer()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	root, hc = bootstrapMaster(t, f, home, name)
+	dbPath = filepath.Join(root, ".pmai", "data", "pmai.db")
+	if err := DetachRestoredProjectSync(root, dbPath, "stamp"); err != nil {
+		t.Fatalf("DetachRestoredProjectSync: %v", err)
+	}
+	return root, dbPath, hc
+}
 
 // A restored backup is detached from sync, but when the user explicitly binds
 // the same project/server again, the restored database must be treated as a
@@ -141,5 +156,102 @@ func TestBindRejectsIncompleteRestoreDetach(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), "incomplete backup restore detach") {
 		t.Fatalf("Bind error = %v, want incomplete restore detach", err)
+	}
+}
+
+// A backup restore detaches sync with capture disabled. An edit made to an
+// existing key-capture row before the next bind must survive that bind and be
+// queued for delivery, rather than being overwritten by the remote baseline.
+func TestBindAfterRestoreDetachPreservesPostRestoreEdit(t *testing.T) {
+	ctx := context.Background()
+	root, dbPath, hc := restoredDetachEnv(t, "projRestoreEdit")
+	db, err := pmdb.OpenProject(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	execT(t, db, `UPDATE discussion_log SET metadata='{"post_restore":"edit"}' WHERE id='d1'`)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := Bind(ctx, BindOptions{
+		ProjectRoot: root, DBPath: dbPath,
+		ServerURL: "https://aipmc.test", Token: "tok",
+		ProjectID: "prj_test", DeviceID: "dev_restore",
+		AllowDiscard: true, HTTP: hc,
+	})
+	if err != nil {
+		t.Fatalf("Bind after restore edit: %v", err)
+	}
+	if res.Rebind == nil || res.Rebind.LocalEditsPreserved == 0 {
+		t.Fatalf("post-restore edit was not detected: %+v", res.Rebind)
+	}
+	ndb, err := pmdb.OpenProject(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ndb.Close()
+	var meta string
+	if err := ndb.QueryRow(`SELECT metadata FROM discussion_log WHERE id='d1'`).Scan(&meta); err != nil {
+		t.Fatal(err)
+	}
+	if meta != `{"post_restore":"edit"}` {
+		t.Fatalf("discussion metadata = %q, want post-restore edit", meta)
+	}
+	var outbox int
+	if err := ndb.QueryRow(`SELECT COUNT(*) FROM _aipmc_sync_outbox
+		WHERE table_name='discussion_log' AND record_key='["d1"]' AND op='update'`).Scan(&outbox); err != nil {
+		t.Fatal(err)
+	}
+	if outbox != 1 {
+		t.Fatalf("discussion update outbox = %d, want 1", outbox)
+	}
+}
+
+// A row deleted after restore but before bind must stay deleted and queue a
+// tombstone instead of being resurrected from the remote baseline.
+func TestBindAfterRestoreDetachPreservesPostRestoreDelete(t *testing.T) {
+	ctx := context.Background()
+	root, dbPath, hc := restoredDetachEnv(t, "projRestoreDelete")
+	db, err := pmdb.OpenProject(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	execT(t, db, `DELETE FROM discussion_log WHERE id='d1'`)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := Bind(ctx, BindOptions{
+		ProjectRoot: root, DBPath: dbPath,
+		ServerURL: "https://aipmc.test", Token: "tok",
+		ProjectID: "prj_test", DeviceID: "dev_restore",
+		AllowDiscard: true, HTTP: hc,
+	})
+	if err != nil {
+		t.Fatalf("Bind after restore delete: %v", err)
+	}
+	if res.Rebind == nil || res.Rebind.Deleted == 0 {
+		t.Fatalf("post-restore delete was not detected: %+v", res.Rebind)
+	}
+	ndb, err := pmdb.OpenProject(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ndb.Close()
+	var rows int
+	if err := ndb.QueryRow(`SELECT COUNT(*) FROM discussion_log WHERE id='d1'`).Scan(&rows); err != nil {
+		t.Fatal(err)
+	}
+	if rows != 0 {
+		t.Fatalf("discussion_log d1 rows = %d, want deleted row to stay deleted", rows)
+	}
+	var outbox int
+	if err := ndb.QueryRow(`SELECT COUNT(*) FROM _aipmc_sync_outbox
+		WHERE table_name='discussion_log' AND record_key='["d1"]' AND op='delete'`).Scan(&outbox); err != nil {
+		t.Fatal(err)
+	}
+	if outbox != 1 {
+		t.Fatalf("discussion delete outbox = %d, want 1", outbox)
 	}
 }

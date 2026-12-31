@@ -502,43 +502,7 @@ func validateRestoreProjectBinding(dest, backupProjectID string) error {
 // rebind: capture is disabled in the restored database and the old sync.json
 // is retained under a .before-restore-* name instead of being auto-activated.
 func detachRestoredProjectSync(root, dest, stamp string) error {
-	if strings.TrimSpace(root) == "" || strings.TrimSpace(dest) == "" {
-		return nil
-	}
-	db, err := sql.Open("sqlite", dest+"?_pragma=busy_timeout(5000)")
-	if err != nil {
-		return fmt.Errorf("open restored database for sync detach: %w", err)
-	}
-	var exists int
-	if err := db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='_aipmc_sync_state'`).Scan(&exists); err != nil {
-		db.Close()
-		return fmt.Errorf("inspect restored sync state: %w", err)
-	}
-	if exists > 0 {
-		if _, err := db.Exec(`UPDATE _aipmc_sync_state SET enabled=0, remote=0, cursor=0, txn_id='' WHERE id=1`); err != nil {
-			db.Close()
-			return fmt.Errorf("disable restored sync capture: %w", err)
-		}
-	}
-	if err := db.Close(); err != nil {
-		return err
-	}
-
-	cfgPath := syncpkg.ConfigPath(root)
-	if _, err := os.Stat(cfgPath); err == nil {
-		if cfg, lerr := syncpkg.LoadConfig(root); lerr == nil {
-			if werr := syncpkg.WriteRestoreMarker(root, cfg); werr != nil {
-				return fmt.Errorf("write restore marker: %w", werr)
-			}
-		}
-		archived := cfgPath + ".before-restore-" + stamp
-		if err := os.Rename(cfgPath, archived); err != nil {
-			return fmt.Errorf("detach restored sync config: %w", err)
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	return nil
+	return syncpkg.DetachRestoredProjectSync(root, dest, stamp)
 }
 
 // ensureRestoreTargetIdle refuses to replace a database another process has

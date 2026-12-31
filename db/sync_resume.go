@@ -169,11 +169,28 @@ func ReadPausedKeyHashesTx(tx *sql.Tx, schema string) (map[string]map[string]str
 // from remote progress. The table is local-only and cleared from uploads by
 // snapshot scrubbing.
 func SnapshotPausedKeyHashes(d *sql.DB) error {
+	return snapshotPausedKeyHashes(d, false)
+}
+
+// SnapshotPausedKeyHashesFresh replaces any paused-key snapshot with the
+// current key-capture rows. Backup restore uses this to establish a new
+// baseline at detach time; an older snapshot carried inside the backup would
+// otherwise misclassify restored rows or miss edits made before rebind.
+func SnapshotPausedKeyHashesFresh(d *sql.DB) error {
+	return snapshotPausedKeyHashes(d, true)
+}
+
+func snapshotPausedKeyHashes(d *sql.DB, replace bool) error {
 	tx, err := d.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+	if replace {
+		if _, err := tx.Exec(`DROP TABLE IF EXISTS ` + pausedKeyHashTable); err != nil {
+			return err
+		}
+	}
 	exists, err := resumeTableExists(tx, pausedKeyHashTable)
 	if err != nil {
 		return err
