@@ -1,8 +1,12 @@
 package api
 
 import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"aipmc/app"
@@ -25,7 +29,7 @@ func setupConfigPatchEnv(t *testing.T) *Server {
 }
 
 // A partial config save must not clear unrelated global settings. The web UI
-// saves AI/vision fields independently from proxy/extra_env settings.
+// saves AI/model fields independently from proxy/extra_env settings.
 func TestConfigPatchPreservesUnrelatedGlobalFields(t *testing.T) {
 	s := setupConfigPatchEnv(t)
 	if err := pmdb.SaveGlobalConfig(pmdb.GlobalConfig{
@@ -38,10 +42,13 @@ func TestConfigPatchPreservesUnrelatedGlobalFields(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if !postConfig(t, s, `{"vision_model":"ds-vl"}`) {
+	if !postConfig(t, s, `{"default_model":"ds-vl"}`) {
 		t.Fatal("partial config save failed")
 	}
 	body := getConfig(t, s)
+	if body["default_model"] != "ds-vl" {
+		t.Fatalf("default_model = %v, want ds-vl", body["default_model"])
+	}
 	if body["proxy_model"] != "custom-proxy-model" {
 		t.Fatalf("proxy_model = %v, want preserved", body["proxy_model"])
 	}
@@ -119,4 +126,30 @@ func TestConfigModelRoutesPreserveExplicitRouteWhenOmitted(t *testing.T) {
 	if route["model_openai"] != "qwen2" {
 		t.Fatalf("model_openai update lost: %#v", route)
 	}
+}
+
+func getConfig(t *testing.T, s *Server) map[string]any {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, "/pmai/config", nil)
+	rec := httptest.NewRecorder()
+	s.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /pmai/config status = %d, body: %s", rec.Code, rec.Body.String())
+	}
+	var out map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	return out
+}
+
+func postConfig(t *testing.T, s *Server, payload string) bool {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, "/pmai/config", strings.NewReader(payload))
+	rec := httptest.NewRecorder()
+	s.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /pmai/config status = %d, body: %s", rec.Code, rec.Body.String())
+	}
+	return strings.Contains(rec.Body.String(), `"ok":true`)
 }

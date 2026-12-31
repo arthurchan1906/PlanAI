@@ -26,7 +26,7 @@ import (
 )
 
 const (
-	// maxInjectChars 是注入块硬上限（含段头/Vision tip，防 context 爆炸）。
+	// maxInjectChars 是注入块硬上限（含段头，防 context 爆炸）。
 	// 8/28 精确计费约定：buildContextBlock 每个 guard 必须留 ≥1B 余量
 	// （"…" 追加、段头、结尾换行等），改写后必须重跑 TestBuildContextBlockNeverExceedsCap
 	// 证明 block 严格 ≤本上限（Claude 8/28 Residual 观察 1，防未来加段手滑）。
@@ -81,7 +81,7 @@ var (
 )
 
 // segCounts 按 source_segment 统计被 cap 裁剪的条目数（W1 8/13，F2 数据源）。
-// 实际写序：fileAssoc → anchor → warnings → actionItems → guidelines → goals（Vision tip 最后）。
+// 实际写序：fileAssoc → anchor → warnings → actionItems → guidelines → goals。
 // 8/31 段优先级治理后 warnings/actionItems 先于 guidelines 写入，guidelines 只用剩余
 // 预算；裁剪仍应集中在 goals/guidelines（低优先），伤及 warn/act/fileAssoc 才是问题。
 type segCounts struct {
@@ -574,8 +574,8 @@ func eventTypeBreakdown(events []map[string]any) string {
 func buildContextBlock(goals, warnings, actionItems, fileAssoc, anchor []string, guidelines string) (string, segCounts) {
 	var buf bytes.Buffer
 	var written int
-	// write 统一计费：written = 实际 block 字节数（含段头/Vision tip）。
-	// 8/28 修 chars≤800（v1.13 §4 验收）：旧实现 written 不含段头与 Vision tip，
+	// write 统一计费：written = 实际 block 字节数（含段头）。
+	// 8/28 修 chars≤800（v1.13 §4 验收）：旧实现 written 不含段头，
 	// guard(maxInjectChars-50) 只约束内容，block 实际可达 ~890 超出上限。
 	// 现在所有 guard 用 maxInjectChars，block 严格 ≤800。
 	write := func(s string) {
@@ -714,37 +714,7 @@ func buildContextBlock(goals, warnings, actionItems, fileAssoc, anchor []string,
 		}
 	}
 
-	// Vision tool tip: inject only when vision models are configured and room permits.
-	if tip := visionToolTip(written, maxInjectChars); tip != "" {
-		write(tip)
-	}
-
 	return buf.String(), sc
-}
-
-// visionToolTip returns a usage hint for aipmc_vision if room permits.
-func visionToolTip(written, maxChars int) string {
-	if !hasVisionModels() {
-		return ""
-	}
-	tip := "\n[工具] aipmc_vision 可截图自查 UI：\nscreencapture/adb/xcrun 截图后用 aipmc_vision 传入代码片段+期望效果\n"
-	if written+len(tip) > maxChars {
-		return ""
-	}
-	return tip
-}
-
-// hasVisionModels checks models.json for any vision-tagged model.
-func hasVisionModels() bool {
-	reg := pmdb.LoadModelRegistry()
-	for _, vm := range reg.Models {
-		for _, t := range vm.Tags {
-			if strings.EqualFold(t, "vision") {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 // ── File awareness: extract file paths from agent request body ──────────

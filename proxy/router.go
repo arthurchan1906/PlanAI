@@ -72,8 +72,8 @@ func NewModelRouter() *ModelRouter {
 }
 
 // ResolveModel resolves one registered virtual model using the same strict
-// route/auth semantics as proxy requests. Other local consumers (vision,
-// summarization, embeddings) should use this instead of inventing their own
+// route/auth semantics as proxy requests. Other local consumers
+// (summarization, embeddings) should use this instead of inventing their own
 // credential/provider selection.
 func ResolveModel(reg *pmdb.ModelRegistry, virtualModel, protocol string) (*Route, error) {
 	return (&ModelRouter{registry: reg}).ResolveStrict(virtualModel, protocol)

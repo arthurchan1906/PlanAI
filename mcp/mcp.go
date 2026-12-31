@@ -19,7 +19,6 @@ import (
 	"aipmc/session"
 	"aipmc/store"
 	"aipmc/u"
-	"aipmc/vision"
 )
 
 // ============================================================
@@ -761,32 +760,6 @@ func (s *mcpServer) registerTools() {
 		},
 	}, s.handleUpdateStatus)
 
-	s.addTool(MCPTool{
-		Name:        "aipmc_vision",
-		Description: "分析 UI 截图并描述实际效果，实现「改代码→截图→看图验证→再改」的自主闭环。\\n\\n使用流程：\\n1. 修改前端/客户端代码后，用 bash 截图（screencapture / adb / xcrun 等）\\n2. 调用此工具，prompt 中附带关键代码片段 + 期望效果 + 重点关注\\n3. 视觉模型返回纯描述性分析（只描述实际看到的，不提供代码修改建议）\\n4. 你自己对比代码预期和实际效果，判断是否继续修改\\n\\nPrompt 公式（经验证效果显著）：\\n- [代码] 贴关键代码片段（5-20行）\\n- [期望] 你预期这段代码会渲染成什么效果\\n- [问题] 具体问视觉模型观察什么（颜色/位置/对齐/分界等）\\n\\n提示：vision 只描述你指定观察的内容，不会主动报告遗漏。如果第一次返回的结果不清晰、与预期不符、或你想确认某个细节，建议再调用一次，换一个更聚焦的问题角度。修改代码后也建议重新截图验证。\\n\\n迭代控制：每轮传 --iteration N，看到轮次数字自然意识到该收手了。截图可先用 sips -Z 1024 压缩加速。\\n\\n视觉模型只是「眼睛」，你（主模型）才是「大脑」——代码决策全部由你负责。",
-		InputSchema: MCPInputSchema{
-			Type: "object",
-			Properties: map[string]interface{}{
-				"image_path": map[string]string{
-					"type":        "string",
-					"description": "本地图片文件的绝对路径（建议先用 sips -Z 1024 压缩以加速）",
-				},
-				"prompt": map[string]string{
-					"type":        "string",
-					"description": "按公式组织：[代码]关键代码片段 + [期望]预期效果 + [问题]具体观察点。视觉模型只描述实际看到的。",
-				},
-				"iteration": map[string]interface{}{
-					"type":        "integer",
-					"description": "当前是第几轮视觉检查。视觉模型会被告知轮次，帮助主模型判断何时收手（可选，默认 1，建议不超过5轮）",
-				},
-				"model": map[string]interface{}{
-					"type":        "string",
-					"description": "指定视觉模型 ID（可选，不指定时自动选择优先级最高的 vision 模型）",
-				},
-			},
-			Required: []string{"image_path", "prompt"},
-		},
-	}, s.handleVision)
 	registerTraceContext(s)
 }
 
@@ -3524,49 +3497,4 @@ func groupBySession(messages []map[string]any) []sessionGroup {
 		result = []sessionGroup{}
 	}
 	return result
-}
-
-// handleVision processes the aipmc_vision MCP tool call.
-func (s *mcpServer) handleVision(args map[string]interface{}) mcpToolResult {
-	imagePath := getStr(args, "image_path", "")
-	prompt := getStr(args, "prompt", "")
-	iteration := getInt(args, "iteration", 1)
-
-	if imagePath == "" || prompt == "" {
-		return mcpToolResult{
-			Content: []mcpContent{{Type: "text", Text: "缺少必填参数 image_path 或 prompt"}},
-			IsError: true,
-		}
-	}
-
-	result := vision.RunVision(imagePath, prompt, iteration, getStr(args, "model", ""))
-
-	if !result.OK {
-
-		u.LogShared("MCP", "tool=aipmc_vision status=ERR err=%s image=%s iter=%d", result.Error, imagePath, iteration)
-		msg := fmt.Sprintf("视觉分析失败 (%s): %s", result.Error, result.Message)
-		switch result.Error {
-		case "no_vision_model":
-			msg = "没有可用的视觉模型。请先在 Settings → LLM 网关 中配置 tags 包含 \"vision\" 的模型（如 qwen3.5-4b-vision），并确保 llama-server 已启动。"
-		case "timeout":
-			msg = "视觉模型响应超时。可能原因：1) llama-server 未启动 2) 模型加载中（首次较慢）3) 图片太大。建议重试或换更快的模型。"
-		case "unavailable":
-			msg = "视觉模型服务不可用（llama-server 可能未启动或已崩溃）。请检查本地 llama-server 是否正常运行。"
-		case "network":
-			msg = "无法连接视觉模型服务。请确认 llama-server 已启动且端口 8080 可访问。"
-		}
-		return mcpToolResult{
-			Content: []mcpContent{{Type: "text", Text: msg}},
-			IsError: true,
-		}
-	}
-
-	info := result.Text
-	if result.Resize != "" {
-		info = fmt.Sprintf("[%s (%s)] %s", result.Model, result.Resize, result.Text)
-	}
-
-	return mcpToolResult{
-		Content: []mcpContent{{Type: "text", Text: info}},
-	}
 }

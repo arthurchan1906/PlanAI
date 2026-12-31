@@ -716,7 +716,7 @@ func TestBuildContextBlockActionItemsSurvive(t *testing.T) {
 	}
 }
 
-// 8/28 修 chars≤800（v1.13 §4 验收）：written 精确化（含段头/Vision tip）后，
+// 8/28 修 chars≤800（v1.13 §4 验收）：written 精确化（含段头）后，
 // 无论各段如何塞满，block 必须严格 ≤ maxInjectChars——旧实现 block 可达 ~890。
 func TestBuildContextBlockNeverExceedsCap(t *testing.T) {
 	files := make([]string, 20)

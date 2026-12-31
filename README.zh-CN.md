@@ -179,13 +179,12 @@ aipmc agent codex
 | `aipm_record_decision` / `aipm_record_bug` | 沉淀架构决策与 bug（根因 + 修复方案） |
 | `aipm_link_entities` / `aipm_append_task_note` | 实体关联与备注 |
 
-### 协作与自检
+### 协作与反馈
 
 | 工具 | 用途 |
 |------|------|
 | `aipm_list_sessions` / `aipm_update_status` | Agent 状态板：谁在做什么 |
 | `aipm_create_thread` / `aipm_add_to_thread` / `aipm_daily_review` | 跨 plan 线索聚合与每日 review |
-| `aipmc_vision` | 截图自检 UI 效果（改代码 → 截图 → 看图验证闭环） |
 | `aipm_submit_feedback` | 工具使用反馈（bug / 改进建议） |
 
 完整工具列表见 `aipmc help` 与 MCP server（`aipmc mcp`）。

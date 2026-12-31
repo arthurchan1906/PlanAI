@@ -180,13 +180,12 @@ aipmc agent codex
 | `aipm_record_decision` / `aipm_record_bug` | capture architecture decisions and bugs (root cause + fix) |
 | `aipm_link_entities` / `aipm_append_task_note` | entity links and task notes |
 
-### Collaboration & self-check
+### Collaboration & feedback
 
 | Tool | Purpose |
 |------|---------|
 | `aipm_list_sessions` / `aipm_update_status` | agents board: who is doing what |
 | `aipm_create_thread` / `aipm_add_to_thread` / `aipm_daily_review` | cross-plan threads and daily review |
-| `aipmc_vision` | screenshot-based UI self-check (edit → screenshot → verify loop) |
 | `aipm_submit_feedback` | tool feedback (bug / suggestion) |
 
 Full tool list: `aipmc help` and the MCP server (`aipmc mcp`).
