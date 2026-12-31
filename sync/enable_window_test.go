@@ -128,3 +128,43 @@ func TestEnableUploadWindow(t *testing.T) {
 		})
 	}
 }
+
+// task_notes is key-captured, so its revision base_json is NULL. An edit to
+// an existing note during the enable upload window must still be compared
+// against the uploaded snapshot row and queued as an update.
+func TestEnableWindowReconcilesTaskNoteContentEdit(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	root, path := newLocalDevice(t, home, "master-task-note")
+	d, err := pmdb.OpenPath(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	insertTaskRow(t, d, "t1", "T1", "todo")
+	execT(t, d, `INSERT INTO task_notes (id, task_id, content, mode, created_at) VALUES ('n1','t1','before','append','2026-01-01')`)
+
+	f := newFreshFakeServer()
+	hc := &http.Client{Transport: handlerTransport{h: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/snapshots") {
+			writer, err := pmdb.OpenPath(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			execT(t, writer, `UPDATE task_notes SET content='changed-during-upload' WHERE id='n1'`)
+			writer.Close()
+		}
+		f.ServeHTTP(w, r)
+	})}}
+	opts := EnableOptions{
+		DB: d, DBPath: path, ProjectRoot: root,
+		ServerURL: "https://aipmc.test", Token: "tok",
+		ProjectID: "prj_test", DeviceID: "dev_a", HTTP: hc,
+	}
+	if _, err := EnableSync(t.Context(), opts); err != nil {
+		t.Fatal(err)
+	}
+	assertCount(t, d,
+		`SELECT COUNT(*) FROM _aipmc_sync_outbox WHERE table_name='task_notes' AND record_key='["n1"]' AND op='update' AND base_version=1`,
+		1)
+}

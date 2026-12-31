@@ -280,6 +280,9 @@ type rebindOutboxRow struct {
 	baseVersion int64
 	payload     sql.NullString
 	txnID       string
+	// fromPausedSnapshot marks a synthetic row detected through
+	// pmai_paused_key_hash rather than a captured outbox row.
+	fromPausedSnapshot bool
 }
 
 type rebindAction struct {
@@ -476,11 +479,25 @@ func replayRebindOutbox(tx *sql.Tx, baselineSeq int64, sum *RebindSummary) error
 				sum.Inserted++
 				continue
 			}
-			if spec.name == "task_notes" {
+			if jsonPayloadsEqual(*local, *remote) {
 				sum.Dropped++
 				continue
 			}
-			if jsonPayloadsEqual(*local, *remote) {
+			if spec.name == "task_notes" {
+				if r.fromPausedSnapshot {
+					opID := NewID("op")
+					if err := insertRebindConflict(tx, spec.name, r.key, opID, baselineSeq, local, remote, nil); err != nil {
+						return err
+					}
+					if err := applyChange(tx, spec, Change{Table: spec.name, Key: r.key, Op: "update", Payload: local}); err != nil {
+						return err
+					}
+					actions = append(actions, rebindAction{opID: opID, table: spec.name, key: r.key, op: "update", baseVersion: baselineSeq, origTxn: origTxn, isConflict: true})
+					sum.Conflicts++
+					continue
+				}
+				// Explicit task_notes updates are append-only and intentionally
+				// discarded; only capture-off edits get a conflict above.
 				sum.Dropped++
 				continue
 			}
@@ -666,11 +683,16 @@ func qualifyWhereSchema(where, schema string) string {
 //     delete) and is kept as remote truth. Old row != base_json (or no
 //     revision / a deleted revision) → local insert/update, synthesized.
 //   - key capture (discussion_log, task_notes): old-only inserts are
-//     synthesized; updates cannot be distinguished from remote changes
-//     without a base snapshot and are left to the remote baseline.
+//     synthesized. When a pause-time pmai_paused_key_hash snapshot exists,
+//     edited or deleted rows are also synthesized; without that snapshot
+//     existing-row edits remain indistinguishable from remote changes.
 func collectUncapturedSharedEdits(tx *sql.Tx, existing map[string]bool) ([]rebindOutboxRow, []string, error) {
 	var out []rebindOutboxRow
 	tables := map[string]bool{}
+	pausedKeyHashes, err := pmdb.ReadPausedKeyHashesTx(tx, "old")
+	if err != nil {
+		return nil, nil, fmt.Errorf("read paused key hashes: %w", err)
+	}
 	for _, spec := range syncedTables {
 		okOld, err := sqliteTableExistsTx(tx, "old", spec.name)
 		if err != nil {
@@ -698,33 +720,31 @@ func collectUncapturedSharedEdits(tx *sql.Tx, existing map[string]bool) ([]rebin
 		revBase := map[string]*string{}
 		revVer := map[string]int64{}
 		revDeleted := map[string]bool{}
-		if spec.capture == "full" {
-			rrows, err := tx.Query(`SELECT record_key, version, deleted, base_json FROM old._aipmc_sync_revisions WHERE table_name=?`, spec.name)
-			if err != nil {
-				return nil, nil, err
-			}
-			for rrows.Next() {
-				var key string
-				var ver int64
-				var del int
-				var base sql.NullString
-				if err := rrows.Scan(&key, &ver, &del, &base); err != nil {
-					rrows.Close()
-					return nil, nil, err
-				}
-				revVer[key] = ver
-				revDeleted[key] = del != 0
-				if base.Valid {
-					v := base.String
-					revBase[key] = &v
-				}
-			}
-			if err := rrows.Err(); err != nil {
+		rrows, err := tx.Query(`SELECT record_key, version, deleted, base_json FROM old._aipmc_sync_revisions WHERE table_name=?`, spec.name)
+		if err != nil {
+			return nil, nil, err
+		}
+		for rrows.Next() {
+			var key string
+			var ver int64
+			var del int
+			var base sql.NullString
+			if err := rrows.Scan(&key, &ver, &del, &base); err != nil {
 				rrows.Close()
 				return nil, nil, err
 			}
-			rrows.Close()
+			revVer[key] = ver
+			revDeleted[key] = del != 0
+			if base.Valid {
+				v := base.String
+				revBase[key] = &v
+			}
 		}
+		if err := rrows.Err(); err != nil {
+			rrows.Close()
+			return nil, nil, err
+		}
+		rrows.Close()
 
 		mainPayload := map[string]string{}
 		mainKeys := map[string]bool{}
@@ -764,8 +784,9 @@ func collectUncapturedSharedEdits(tx *sql.Tx, existing map[string]bool) ([]rebin
 		}
 		mrows.Close()
 
+		needKeyPayload := spec.capture == "key" && len(pausedKeyHashes[spec.name]) > 0
 		oq := "SELECT " + keySQL(spec)
-		if spec.capture == "full" {
+		if spec.capture == "full" || needKeyPayload {
 			oq += ", " + rebindJSONObjectExpr(oldCols)
 		}
 		oq += " FROM old." + quoteIdent(spec.name)
@@ -777,10 +798,11 @@ func collectUncapturedSharedEdits(tx *sql.Tx, existing map[string]bool) ([]rebin
 			return nil, nil, err
 		}
 		var pending []rebindOutboxRow
+		oldKeys := map[string]bool{}
 		for orows.Next() {
 			var key string
 			var oldPayload string
-			if spec.capture == "full" {
+			if spec.capture == "full" || needKeyPayload {
 				if err := orows.Scan(&key, &oldPayload); err != nil {
 					orows.Close()
 					return nil, nil, err
@@ -791,6 +813,7 @@ func collectUncapturedSharedEdits(tx *sql.Tx, existing map[string]bool) ([]rebin
 					return nil, nil, err
 				}
 			}
+			oldKeys[key] = true
 			if existing[spec.name+"\x00"+key] {
 				continue
 			}
@@ -821,6 +844,18 @@ func collectUncapturedSharedEdits(tx *sql.Tx, existing map[string]bool) ([]rebin
 				})
 			} else {
 				if mainKeys[key] {
+					if hashes := pausedKeyHashes[spec.name]; hashes != nil {
+						if hash, ok := hashes[key]; ok && hash != "" && hash != pmdb.PausedKeyPayloadHash(oldPayload) {
+							baseVer := int64(0)
+							if v, ok := revVer[key]; ok && !revDeleted[key] {
+								baseVer = v
+							}
+							pending = append(pending, rebindOutboxRow{
+								opID: NewID("op"), table: spec.name, key: key, op: "update",
+								baseVersion: baseVer, fromPausedSnapshot: true,
+							})
+						}
+					}
 					continue
 				}
 				pending = append(pending, rebindOutboxRow{
@@ -833,6 +868,21 @@ func collectUncapturedSharedEdits(tx *sql.Tx, existing map[string]bool) ([]rebin
 			return nil, nil, err
 		}
 		orows.Close()
+		if spec.capture == "key" {
+			for key := range pausedKeyHashes[spec.name] {
+				if oldKeys[key] || existing[spec.name+"\x00"+key] || !mainKeys[key] {
+					continue
+				}
+				baseVer := int64(0)
+				if v, ok := revVer[key]; ok && !revDeleted[key] {
+					baseVer = v
+				}
+				pending = append(pending, rebindOutboxRow{
+					opID: NewID("op"), table: spec.name, key: key, op: "delete",
+					baseVersion: baseVer, fromPausedSnapshot: true,
+				})
+			}
+		}
 		if len(pending) > 0 {
 			tables[spec.name] = true
 			out = append(out, pending...)

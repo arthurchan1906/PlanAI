@@ -119,6 +119,49 @@ func resumeHash(payload string) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// PausedKeyPayloadHash hashes a key-capture row payload using the same
+// canonical representation as SnapshotPausedKeyHashes.
+func PausedKeyPayloadHash(payload string) string {
+	return resumeHash(payload)
+}
+
+// ReadPausedKeyHashesTx reads a pause-time key-capture hash snapshot from an
+// attached database schema (for example "old" during rebind). It returns nil
+// when no snapshot table exists.
+func ReadPausedKeyHashesTx(tx *sql.Tx, schema string) (map[string]map[string]string, error) {
+	if tx == nil || strings.TrimSpace(schema) == "" {
+		return nil, fmt.Errorf("invalid paused-key hash query")
+	}
+	qs := resumeQuoteIdent(schema)
+	var exists int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM `+qs+`.sqlite_master WHERE type='table' AND name=?`, pausedKeyHashTable).Scan(&exists); err != nil {
+		return nil, err
+	}
+	if exists == 0 {
+		return nil, nil
+	}
+	rows, err := tx.Query(`SELECT table_name, record_key, hash FROM ` + qs + `.` + resumeQuoteIdent(pausedKeyHashTable))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]map[string]string{}
+	for rows.Next() {
+		var table, key, hash string
+		if err := rows.Scan(&table, &key, &hash); err != nil {
+			return nil, err
+		}
+		if out[table] == nil {
+			out[table] = map[string]string{}
+		}
+		out[table][key] = hash
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // SnapshotPausedKeyHashes records a hash of every key-capture row before
 // capture is disabled. On ResumeSyncCapture these hashes let the reconciler
 // detect edits to existing key-capture rows (discussion_log/task_notes have no

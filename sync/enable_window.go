@@ -184,6 +184,14 @@ func reconcileTable(tx *sql.Tx, s tableSpec, seq int64) error {
  AND (old.metadata IS NOT live.metadata OR old.session_id IS NOT live.session_id))`
 		extra = ",id,metadata,session_id"
 	}
+	if s.name == "task_notes" {
+		// task_notes is append-only for normal capture, so revisions carry no
+		// base_json. Compare the row columns directly against the uploaded
+		// snapshot so an edit during the enable upload window is not lost.
+		changed = `EXISTS(SELECT 1 FROM uploaded.task_notes old WHERE old.id=live.id
+ AND (old.task_id IS NOT live.task_id OR old.content IS NOT live.content OR old.mode IS NOT live.mode OR old.created_at IS NOT live.created_at))`
+		extra = ",id,task_id,content,mode,created_at"
+	}
 	_, err := tx.Exec(enqueue+`live.k, CASE WHEN r.version IS NULL THEN 'insert' ELSE 'update' END,
  COALESCE(r.version,0),live.payload,'',strftime('%Y-%m-%dT%H:%M:%SZ','now')
  FROM (SELECT `+key+` AS k,`+payload+` AS payload`+extra+` FROM main.`+table+filter+`) live
