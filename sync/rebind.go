@@ -472,6 +472,22 @@ func replayRebindOutbox(tx *sql.Tx, baselineSeq int64, sum *RebindSummary) error
 				continue
 			}
 			if remote == nil {
+				if r.fromPausedSnapshot && r.baseVersion > 0 {
+					// The row existed at the last sync and was edited while
+					// paused, but the remote baseline no longer has it. Keep
+					// the local value and surface the edit-vs-delete conflict
+					// instead of silently re-inserting it.
+					opID := NewID("op")
+					if err := insertRebindConflict(tx, spec.name, r.key, opID, baselineSeq, local, nil, nil); err != nil {
+						return err
+					}
+					if err := applyChange(tx, spec, Change{Table: spec.name, Key: r.key, Op: "update", Payload: local}); err != nil {
+						return err
+					}
+					actions = append(actions, rebindAction{opID: opID, table: spec.name, key: r.key, op: "insert", baseVersion: 0, origTxn: origTxn, isConflict: true})
+					sum.Conflicts++
+					continue
+				}
 				if err := applyChange(tx, spec, Change{Table: spec.name, Key: r.key, Op: "update", Payload: local}); err != nil {
 					return err
 				}
@@ -843,8 +859,9 @@ func collectUncapturedSharedEdits(tx *sql.Tx, existing map[string]bool) ([]rebin
 					baseVersion: baseVer, payload: sql.NullString{String: p, Valid: true},
 				})
 			} else {
+				hashes := pausedKeyHashes[spec.name]
 				if mainKeys[key] {
-					if hashes := pausedKeyHashes[spec.name]; hashes != nil {
+					if hashes != nil {
 						if hash, ok := hashes[key]; ok && hash != "" && hash != pmdb.PausedKeyPayloadHash(oldPayload) {
 							baseVer := int64(0)
 							if v, ok := revVer[key]; ok && !revDeleted[key] {
@@ -857,6 +874,25 @@ func collectUncapturedSharedEdits(tx *sql.Tx, existing map[string]bool) ([]rebin
 						}
 					}
 					continue
+				}
+				// The remote baseline no longer carries this key. An
+				// unchanged previously-synced row must follow the remote
+				// delete; only a genuine local insert/edit may be replayed.
+				if hashes != nil {
+					if hash, ok := hashes[key]; ok && hash != "" {
+						currentHash := pmdb.PausedKeyPayloadHash(oldPayload)
+						if hash == currentHash {
+							if v, ok := revVer[key]; ok && v > 0 && !revDeleted[key] {
+								continue
+							}
+						} else if v, ok := revVer[key]; ok && v > 0 && !revDeleted[key] {
+							pending = append(pending, rebindOutboxRow{
+								opID: NewID("op"), table: spec.name, key: key, op: "insert",
+								baseVersion: v, fromPausedSnapshot: true,
+							})
+							continue
+						}
+					}
 				}
 				pending = append(pending, rebindOutboxRow{
 					opID: NewID("op"), table: spec.name, key: key, op: "insert", baseVersion: 0,

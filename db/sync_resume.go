@@ -174,12 +174,23 @@ func SnapshotPausedKeyHashes(d *sql.DB) error {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.Exec(`CREATE TABLE IF NOT EXISTS ` + pausedKeyHashTable + ` (
- table_name TEXT NOT NULL, record_key TEXT NOT NULL, hash TEXT NOT NULL,
- PRIMARY KEY(table_name, record_key))`); err != nil {
+	exists, err := resumeTableExists(tx, pausedKeyHashTable)
+	if err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`DELETE FROM ` + pausedKeyHashTable); err != nil {
+	if exists {
+		var n int
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM ` + pausedKeyHashTable).Scan(&n); err != nil {
+			return err
+		}
+		if n > 0 {
+			// Repeated DisableSync calls must not overwrite the snapshot taken
+			// at the first pause; edits made while paused must stay detectable.
+			return nil
+		}
+	} else if _, err := tx.Exec(`CREATE TABLE ` + pausedKeyHashTable + ` (
+ table_name TEXT NOT NULL, record_key TEXT NOT NULL, hash TEXT NOT NULL,
+ PRIMARY KEY(table_name, record_key))`); err != nil {
 		return err
 	}
 	for _, spec := range resumeSyncSpecs {
