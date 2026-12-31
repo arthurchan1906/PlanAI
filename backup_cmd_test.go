@@ -418,4 +418,7 @@ func TestRestoreRejectsDifferentProjectBindingAndDetachesSync(t *testing.T) {
 	if _, err := os.Stat(syncpkg.ConfigPath(root) + ".before-restore-stamp"); err != nil {
 		t.Fatalf("pre-restore sync config backup missing: %v", err)
 	}
+	if _, err := os.Stat(syncpkg.RestoreMarkerPath(root)); err != nil {
+		t.Fatalf("restore->bind preservation marker missing: %v", err)
+	}
 }

@@ -1,0 +1,95 @@
+package sync
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"testing"
+
+	pmdb "aipmc/db"
+)
+
+// A restored backup is detached from sync, but when the user explicitly binds
+// the same project/server again, the restored database must be treated as a
+// rebind (preserve device-local and capture-off data), not as a first-time
+// bind that discards it.
+func TestBindAfterBackupRestorePreservesRestoredData(t *testing.T) {
+	ctx := context.Background()
+	f := newFreshFakeServer()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	root, hc := bootstrapMaster(t, f, home, "projRestore")
+	dbPath := filepath.Join(root, ".pmai", "data", "pmai.db")
+
+	db, err := pmdb.OpenProject(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	execT(t, db, `INSERT INTO agent_status (session_id, source, status, updated_at, explicit)
+		VALUES ('sess-restore','codex-cli','restored local status','2026-12-31T00:00:00Z',1)`)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := LoadConfig(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	marker, _ := json.Marshal(map[string]any{
+		"project_id":          cfg.ProjectID,
+		"server_url":          cfg.ServerURL,
+		"server_id":           cfg.ServerID,
+		"instance_generation": cfg.InstanceGeneration,
+		"device_id":           cfg.DeviceID,
+	})
+	markerPath := filepath.Join(root, ".pmai", "restore-pending.json")
+	if err := os.WriteFile(markerPath, marker, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(ConfigPath(root), ConfigPath(root)+".before-restore-test"); err != nil {
+		t.Fatal(err)
+	}
+
+	d, err := sql.Open("sqlite", dbPath+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`UPDATE _aipmc_sync_state SET enabled=0, remote=0, cursor=0, txn_id='' WHERE id=1`); err != nil {
+		d.Close()
+		t.Fatal(err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := Bind(ctx, BindOptions{
+		ProjectRoot: root, DBPath: dbPath,
+		ServerURL: "https://aipmc.test", Token: "tok",
+		ProjectID: "prj_test", DeviceID: "dev_restore",
+		AllowDiscard: true, HTTP: hc,
+	})
+	if err != nil {
+		t.Fatalf("Bind after restore: %v", err)
+	}
+	if res.Rebind == nil {
+		t.Fatalf("restore bind was treated as first-time; preserved=%+v", res.Rebind)
+	}
+	ndb, err := pmdb.OpenProject(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ndb.Close()
+	var status string
+	if err := ndb.QueryRow(`SELECT status FROM agent_status WHERE session_id='sess-restore'`).Scan(&status); err != nil {
+		t.Fatalf("restored device-local row lost: %v", err)
+	}
+	if status != "restored local status" {
+		t.Fatalf("restored status = %q", status)
+	}
+	if _, err := os.Stat(markerPath); !os.IsNotExist(err) {
+		t.Fatalf("restore marker not cleared after successful bind: %v", err)
+	}
+}

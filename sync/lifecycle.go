@@ -299,6 +299,9 @@ func EnableSync(ctx context.Context, opts EnableOptions) (EnableResult, error) {
 	if err := SaveConfig(opts.ProjectRoot, cfg); err != nil {
 		return res, err
 	}
+	if err := clearRestoreMarker(opts.ProjectRoot); err != nil {
+		return res, fmt.Errorf("clear restore marker: %w", err)
+	}
 	removeEnableCopy(opts.ProjectRoot, pending)
 	cleanupEnableCopies(opts.ProjectRoot, "")
 	return res, nil
@@ -702,6 +705,10 @@ func Bind(ctx context.Context, opts BindOptions) (BindResult, error) {
 	if err != nil {
 		return res, err
 	}
+	restoreMarker, err := loadRestoreMarker(opts.ProjectRoot)
+	if err != nil {
+		return res, fmt.Errorf("read restore marker: %w", err)
+	}
 	// Count local data (if the DB exists).
 	var localCounts map[string]int
 	localTotal := 0
@@ -731,7 +738,8 @@ func Bind(ctx context.Context, opts BindOptions) (BindResult, error) {
 	res.LocalCounts = localCounts
 	res.LocalTotal = localTotal
 	res.LocalHadData = localTotal > 0
-	rebind := isRebindScenario(cfg, st, opts.ProjectID, opts.ServerURL, statErr == nil)
+	restoreRebind := statErr == nil && restoreMarker.matches(opts.ProjectID, opts.ServerURL)
+	rebind := restoreRebind || isRebindScenario(cfg, st, opts.ProjectID, opts.ServerURL, statErr == nil)
 	if res.LocalHadData && !opts.AllowDiscard {
 		return res, &ConfirmError{Local: localCounts, Baseline: baseCounts, LocalTotal: localTotal, BaselineTotal: baseTotal, Rebind: rebind}
 	}
@@ -901,6 +909,9 @@ func Bind(ctx context.Context, opts BindOptions) (BindResult, error) {
 	cfg.PendingSnapshotSHA = ""
 	if err := SaveConfig(opts.ProjectRoot, cfg); err != nil {
 		return res, err
+	}
+	if err := clearRestoreMarker(opts.ProjectRoot); err != nil {
+		return res, fmt.Errorf("clear restore marker: %w", err)
 	}
 	removeEnableCopy(opts.ProjectRoot, pending)
 	cleanupEnableCopies(opts.ProjectRoot, "")

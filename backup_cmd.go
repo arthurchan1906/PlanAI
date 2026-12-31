@@ -518,6 +518,11 @@ func detachRestoredProjectSync(root, dest, stamp string) error {
 
 	cfgPath := syncpkg.ConfigPath(root)
 	if _, err := os.Stat(cfgPath); err == nil {
+		if cfg, lerr := syncpkg.LoadConfig(root); lerr == nil {
+			if werr := syncpkg.WriteRestoreMarker(root, cfg); werr != nil {
+				return fmt.Errorf("write restore marker: %w", werr)
+			}
+		}
 		archived := cfgPath + ".before-restore-" + stamp
 		if err := os.Rename(cfgPath, archived); err != nil {
 			return fmt.Errorf("detach restored sync config: %w", err)
