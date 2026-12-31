@@ -9,6 +9,7 @@ import (
 	"sync"
 
 	pmdb "aipmc/db"
+	syncpkg "aipmc/sync"
 )
 
 // Route is the resolved destination for a virtual model request.
@@ -202,6 +203,13 @@ func (r *ModelRouter) Resolve(virtualModel string, protocol string) (*Route, err
 					}
 					continue
 				}
+				if currentProject := currentGatewayProjectID(); currentProject != "" &&
+					strings.TrimSpace(binding.ProjectID) != currentProject {
+					if explicitErr == nil {
+						explicitErr = unavailable(rt, fmt.Sprintf("gateway binding is for project %s, current project is %s", binding.ProjectID, currentProject))
+					}
+					continue
+				}
 				token := ""
 				if store != nil {
 					token = strings.TrimSpace(store.Get(pmdb.GatewayCredentialKey))
@@ -327,6 +335,21 @@ func (r *ModelRouter) Resolve(virtualModel string, protocol string) (*Route, err
 		return nil, explicitErr
 	}
 	return nil, nil
+}
+
+// currentGatewayProjectID returns the managed project id of the local project
+// in which this proxy process is operating. It is empty for unbound/local-only
+// projects, preserving the legacy single-binding path there.
+func currentGatewayProjectID() string {
+	root := currentInjectProject()
+	if root == "" {
+		return ""
+	}
+	cfg, err := syncpkg.LoadConfig(root)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(cfg.ProjectID)
 }
 
 // ResolveStrict is the request-path resolver used by proxy handlers. When

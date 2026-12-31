@@ -6,10 +6,13 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	pmdb "aipmc/db"
+	syncpkg "aipmc/sync"
 )
 
 func gatewayTestRegistry() *pmdb.ModelRegistry {
@@ -60,6 +63,46 @@ func TestResolveGatewayRoute(t *testing.T) {
 	}
 	if r.ShouldPassthrough("e2e-mock") || r.ShouldPassthroughResponses("e2e-mock") {
 		t.Fatal("gateway model must not use native passthrough")
+	}
+}
+
+// A gateway binding is scoped to one managed project. When the current local
+// project is known, a binding for another project must fail closed.
+func TestGatewayBindingMustMatchCurrentProject(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	root := filepath.Join(home, "project-b")
+	if err := os.MkdirAll(filepath.Join(root, ".pmai"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PMAI_HOME", filepath.Join(root, ".pmai"))
+	if err := syncpkg.SaveConfig(root, syncpkg.Config{
+		ServerURL: "http://127.0.0.1:8787", ProjectID: "prj_b", Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	prev := pmdb.GetCredentialStore()
+	pmdb.SetCredentialStore(&pmdb.CredentialStore{Keys: map[string]string{pmdb.GatewayCredentialKey: "aipm_dev_tok"}})
+	t.Cleanup(func() { pmdb.SetCredentialStore(prev) })
+
+	if err := pmdb.SaveGatewayBinding(&pmdb.GatewayBinding{
+		ServerURL: "http://127.0.0.1:8787", ProjectID: "prj_a",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	r := &ModelRouter{registry: gatewayTestRegistry()}
+	if _, err := r.Resolve("e2e-mock", "openai"); err == nil || !strings.Contains(err.Error(), "project") {
+		t.Fatalf("cross-project gateway binding err = %v, want project mismatch", err)
+	}
+	if err := pmdb.SaveGatewayBinding(&pmdb.GatewayBinding{
+		ServerURL: "http://127.0.0.1:8787", ProjectID: "prj_b",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	route, err := r.Resolve("e2e-mock", "openai")
+	if err != nil || route == nil || route.GatewayProject != "prj_b" {
+		t.Fatalf("matching gateway binding: route=%+v err=%v", route, err)
 	}
 }
 
@@ -155,7 +198,6 @@ func TestForwardToUpstreamGatewayRoute(t *testing.T) {
 		t.Fatalf("stream auth=%q body=%s", streamAuth, data)
 	}
 }
-
 
 // A running proxy picks up a gateway credential written by `aipmc gateway
 // setup` (same master password) without a restart.
