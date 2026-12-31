@@ -479,10 +479,17 @@ func (r *runner) reportOnce() {
 		ErrorClass:         errClass,
 		ClientVersion:      r.opts.Version,
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	parent := r.ctx
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parent, 15*time.Second)
 	defer cancel()
 	if _, err := r.client.Report(ctx, r.project.ProjectID, rep); err != nil {
-		logReportError(r.client, r.project.ProjectID, err, r.logf)
+		// A canceled daemon shutdown is not a heartbeat failure.
+		if r.ctx == nil || r.ctx.Err() == nil {
+			logReportError(r.client, r.project.ProjectID, err, r.logf)
+		}
 	}
 }
 

@@ -110,6 +110,45 @@ func setupDaemonProject(t *testing.T, home, serverURL string) string {
 	return root
 }
 
+func setupDaemonProjectAt(t *testing.T, root, projectID, serverURL string) Project {
+	t.Helper()
+	t.Setenv("PMAI_HOME", filepath.Join(root, ".pmai"))
+	if _, err := pmdb.Bootstrap(); err != nil {
+		t.Fatal(err)
+	}
+	db, err := pmdb.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`UPDATE _aipmc_sync_state SET enabled=1, remote=0, cursor=1, txn_id='' WHERE id=1`); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	db.Close()
+	if err := syncpkg.SaveConfig(root, syncpkg.Config{
+		ServerURL: serverURL, ProjectID: projectID, DeviceID: "dev_" + projectID,
+		BaselineSeq: 1, BaselineEpoch: 1, Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return Project{
+		Root: root, ProjectID: projectID, ServerURL: serverURL,
+		DeviceID: "dev_" + projectID, BaselineEpoch: 1,
+	}
+}
+
+func daemonPathProjectID(path string) string {
+	const prefix = "/api/v1/projects/"
+	if !strings.HasPrefix(path, prefix) {
+		return ""
+	}
+	rest := strings.TrimPrefix(path, prefix)
+	if i := strings.IndexByte(rest, '/'); i >= 0 {
+		return rest[:i]
+	}
+	return rest
+}
+
 func TestDaemonOnceStaticTokenSkipsReportWithNotice(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
@@ -286,6 +325,176 @@ func TestDaemonContinuousReportsAndStops(t *testing.T) {
 		t.Fatalf("global daemon lock still held after stop: %v", err)
 	}
 	glock.Release()
+}
+
+// A daemon stop must cancel an in-flight heartbeat instead of waiting for the
+// report HTTP timeout. A stalled server must not hold shutdown for seconds.
+func TestDaemonStopCancelsInFlightReport(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	setDaemonTestToken(t, "tok")
+
+	reportStarted := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseServer := func() { releaseOnce.Do(func() { close(release) }) }
+	defer releaseServer()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/device/v1/identity" {
+			json.NewEncoder(w).Encode(map[string]any{
+				"protocol_version": 1, "server_id": "srv_test", "instance_generation": 7,
+			})
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/sync/report") {
+			select {
+			case reportStarted <- struct{}{}:
+			default:
+			}
+			select {
+			case <-r.Context().Done():
+				return
+			case <-release:
+				return
+			case <-time.After(3 * time.Second):
+				return
+			}
+		}
+		if r.Header.Get("Authorization") != "Bearer tok" {
+			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+			return
+		}
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/sync/push"):
+			io.Copy(io.Discard, r.Body)
+			json.NewEncoder(w).Encode(map[string]any{"results": []any{}, "head_seq": 1, "baseline_seq": 1, "baseline_epoch": 1})
+		case strings.HasSuffix(r.URL.Path, "/sync/pull"):
+			json.NewEncoder(w).Encode(map[string]any{"changes": []any{}, "next_seq": 1, "has_more": false, "head_seq": 1, "baseline_seq": 1, "baseline_epoch": 1})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	setupDaemonProject(t, home, srv.URL)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- Run(ctx, Options{
+			ScanInterval:   20 * time.Millisecond,
+			ReportInterval: time.Hour,
+			ReviewInterval: -1,
+			Version:        "stop-ver",
+			Logf:           t.Logf,
+		})
+	}()
+	select {
+	case <-reportStarted:
+	case <-time.After(2 * time.Second):
+		cancel()
+		t.Fatal("daemon did not start a report")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		releaseServer()
+		if err != nil {
+			t.Fatalf("Run after cancel: %v", err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		releaseServer()
+		<-done
+		t.Fatal("daemon stop waited for the in-flight heartbeat")
+	}
+}
+
+// A long-lived daemon must run independent sync/report loops for every
+// discovered project without mixing heartbeats or project ownership.
+func TestDaemonContinuousMultipleProjectsReportIndependently(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	setDaemonTestToken(t, "tok")
+
+	var mu sync.Mutex
+	reports := map[string]int{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/device/v1/identity" {
+			json.NewEncoder(w).Encode(map[string]any{
+				"protocol_version": 1, "server_id": "srv_test", "instance_generation": 7,
+			})
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer tok" {
+			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+			return
+		}
+		projectID := daemonPathProjectID(r.URL.Path)
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/sync/report"):
+			io.Copy(io.Discard, r.Body)
+			mu.Lock()
+			reports[projectID]++
+			mu.Unlock()
+			json.NewEncoder(w).Encode(map[string]any{"ok": true, "received_at": "2026-12-29T15:00:00Z"})
+		case strings.HasSuffix(r.URL.Path, "/sync/push"):
+			io.Copy(io.Discard, r.Body)
+			json.NewEncoder(w).Encode(map[string]any{"results": []any{}, "head_seq": 1, "baseline_seq": 1, "baseline_epoch": 1})
+		case strings.HasSuffix(r.URL.Path, "/sync/pull"):
+			json.NewEncoder(w).Encode(map[string]any{"changes": []any{}, "next_seq": 1, "has_more": false, "head_seq": 1, "baseline_seq": 1, "baseline_epoch": 1})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	pA := setupDaemonProjectAt(t, filepath.Join(home, "projA"), "prj_a", srv.URL)
+	pB := setupDaemonProjectAt(t, filepath.Join(home, "projB"), "prj_b", srv.URL)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- Run(ctx, Options{
+			Discover:       func() []Project { return []Project{pA, pB} },
+			ScanInterval:   20 * time.Millisecond,
+			ReportInterval: 30 * time.Millisecond,
+			ReviewInterval: -1,
+			Version:        "multi-ver",
+			Logf:           t.Logf,
+		})
+	}()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		mu.Lock()
+		a, b := reports["prj_a"], reports["prj_b"]
+		mu.Unlock()
+		if a >= 2 && b >= 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			cancel()
+			<-done
+			t.Fatalf("multi-project reports = a:%d b:%d, want >=2 each", a, b)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run multi-project after cancel: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("multi-project daemon did not stop")
+	}
+	for _, p := range []Project{pA, pB} {
+		lock, err := pmdb.AcquireProcessLock(projectLockPath(p.Root))
+		if err != nil {
+			t.Fatalf("project lock %s still held: %v", p.Root, err)
+		}
+		lock.Release()
+	}
 }
 
 func TestDaemonGlobalSingletonLock(t *testing.T) {
