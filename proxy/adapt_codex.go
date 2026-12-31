@@ -39,25 +39,19 @@ func (a *CodexAdapter) ParseRequest(r *http.Request) (*UnifiedReq, error) {
 		return nil, err
 	}
 	u := a.toUnified(&req)
-	// Prefer the persistent hook-written session -> project mapping (session ID
-	// is attribution only, never authentication). Fall back to request paths.
-	// If nothing resolves (or the body mentions multiple projects), leave
-	// ProjectRoot empty so the emitter skips writing instead of guessing the
-	// proxy process project — an unattributable request must not be recorded
-	// into whichever project happens to be current.
+	// Project attribution comes only from the persistent hook-written
+	// session -> project mapping (session ID is attribution, never
+	// authentication). Do not scan prompt/transcript text for absolute paths:
+	// mentioning another project in the conversation must not redirect writes
+	// into that database. An unresolved request leaves ProjectRoot empty so the
+	// emitter skips discussion capture.
 	if a.SessionID != "" {
 		if e, ok := sessionmap.Lookup(a.SessionID); ok && e.ProjectRoot != "" {
 			a.ProjectRoot = e.ProjectRoot
 			return u, nil
 		}
 	}
-	if root, mixed := requestProjectRoots(body); mixed {
-		a.ProjectRoot = ""
-	} else if root != "" {
-		a.ProjectRoot = root
-	} else {
-		a.ProjectRoot = ""
-	}
+	a.ProjectRoot = ""
 
 	return u, nil
 }

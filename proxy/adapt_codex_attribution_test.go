@@ -2,6 +2,8 @@ package proxy
 
 import (
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -17,5 +19,23 @@ func TestCodexAdapterDoesNotGuessCurrentProject(t *testing.T) {
 	}
 	if a.ProjectRoot != "" {
 		t.Fatalf("unresolved request attributed to %q, want empty", a.ProjectRoot)
+	}
+}
+
+// A project path mentioned in the prompt/transcript must not select the write
+// target when the persistent session -> project mapping missed.
+func TestCodexAdapterIgnoresProjectPathsInPrompt(t *testing.T) {
+	mentioned := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(mentioned, ".pmai"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	body := `{"model":"m","stream":false,"input":"please inspect ` + filepath.Join(mentioned, "src", "main.go") + `"}`
+	a := &CodexAdapter{}
+	r := httptest.NewRequest("POST", "/v1/responses", strings.NewReader(body))
+	if _, err := a.ParseRequest(r); err != nil {
+		t.Fatalf("ParseRequest: %v", err)
+	}
+	if a.ProjectRoot != "" {
+		t.Fatalf("prompt path attributed request to %q, want empty", a.ProjectRoot)
 	}
 }
