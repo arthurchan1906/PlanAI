@@ -385,16 +385,17 @@ func (s *mcpServer) registerTools() {
 	// Update tools — modify existing entities
 	s.addTool(MCPTool{
 		Name:        "aipm_update_task",
-		Description: "更新 Task 的字段（标题、优先级、phase、状态等）。与 aipm_update_task_status 的区别：update_task_status 只改 status 且带 done-gate 检查；update_task 可以同时修改多个字段，不触发 done-gate。\n\n适用场景：(1) 修正 task 标题 (2) 调整优先级 (3) 更换所属 phase (4) 同时修改多个属性。\n\n参数：task_id（必填）。以下至少填一个：title、priority（P0/P1/P2）、status、phase、note（会更新 task 的 last_note）。注意改 status 不会触发 done-gate，如需 done 验证请用 aipm_update_task_status。",
+		Description: "更新 Task 的字段（标题、优先级、phase、状态等）。可同时修改多个字段；如果修改 status，仍会经过与 aipm_update_task_status 相同的 done-gate 检查（done 需要已验证的 approved commit）。\n\n参数：task_id（必填）。以下至少填一个：title、priority（P0/P1/P2）、status、phase、note（会更新 task 的 last_note）；project_path 可选，显式指定目标项目。",
 		InputSchema: MCPInputSchema{
 			Type: "object",
 			Properties: map[string]interface{}{
-				"task_id":  map[string]string{"type": "string", "description": "Task ID。必填"},
-				"title":    map[string]string{"type": "string", "description": "新标题（可选）"},
-				"priority": map[string]string{"type": "string", "description": "新优先级: P0/P1/P2（可选）"},
-				"status":   map[string]string{"type": "string", "description": "新状态。注意：此方式不触发 done-gate 检查（可选）"},
-				"phase":    map[string]string{"type": "string", "description": "新 phase（可选）"},
-				"note":     map[string]string{"type": "string", "description": "变更说明，会更新 last_note（可选）"},
+				"task_id":      map[string]string{"type": "string", "description": "Task ID。必填"},
+				"project_path": map[string]string{"type": "string", "description": "可选: 目标项目路径；不传则使用当前项目"},
+				"title":        map[string]string{"type": "string", "description": "新标题（可选）"},
+				"priority":     map[string]string{"type": "string", "description": "新优先级: P0/P1/P2（可选）"},
+				"status":       map[string]string{"type": "string", "description": "新状态（可选）；done 仍会经过 done-gate 检查"},
+				"phase":        map[string]string{"type": "string", "description": "新 phase（可选）"},
+				"note":         map[string]string{"type": "string", "description": "变更说明，会更新 last_note（可选）"},
 			},
 			Required: []string{"task_id"},
 		},
@@ -1249,6 +1250,7 @@ func (s *mcpServer) handleUpdateTask(args map[string]interface{}) mcpToolResult 
 	if id == "" {
 		return mcpToolResult{Content: []mcpContent{{Type: "text", Text: "task_id 为必填项"}}, IsError: true}
 	}
+	projectPath := getStr(args, "project_path", "")
 	stat := getStr(args, "status", "")
 	note := getStr(args, "note", "")
 	// 反馈 #47：title/priority/phase 此前只在 InputSchema 里声明，handler 从不读取，
@@ -1266,9 +1268,9 @@ func (s *mcpServer) handleUpdateTask(args map[string]interface{}) mcpToolResult 
 	var err error
 	// Keep mixed status, note and metadata edits inside the same transaction.
 	if stat != "" || note != "" {
-		result, err = store.UpdateTaskWithFields("", id, stat, note, true, note != "", fields)
+		result, err = store.UpdateTaskWithFields(projectPath, id, stat, note, false, note != "", fields)
 	} else {
-		result, err = store.UpdateTaskFields(id, fields)
+		result, err = store.UpdateTaskFieldsFor(projectPath, id, fields)
 	}
 	if err != nil {
 		return mcpToolResult{Content: []mcpContent{{Type: "text", Text: fmt.Sprintf("更新 task 失败: %v", err)}}, IsError: true}

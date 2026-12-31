@@ -86,7 +86,14 @@ func ListTasksFor(projectPath, status, planID string) ([]Task, error) {
 }
 
 func GetTaskSimple(id string) (map[string]any, error) {
-	db, err := pmdb.Open()
+	return GetTaskSimpleFor("", id)
+}
+
+// GetTaskSimpleFor reads a task from an explicit project. Empty projectPath
+// preserves the legacy cwd/PMAI_HOME resolution used by single-project CLI
+// callers.
+func GetTaskSimpleFor(projectPath, id string) (map[string]any, error) {
+	db, err := pmdb.OpenProject(projectPath)
 	if err != nil {
 		return nil, err
 	}
@@ -300,12 +307,22 @@ func UpdateTaskWithFields(projectPath, id, status, note string, allowWithoutComm
 	return task, nil
 }
 
-// UpdateTaskFields 更新 task 的可编辑字段（title/priority/phase/status）。
+// UpdateTaskFields 更新 task 的可编辑字段（title/priority/phase）。
 // 反馈 #47：aipm_update_task 声明了 title/priority/phase，但 handler 只读
 // status/note，这些字段被静默丢弃却仍回 ✅。这里以显式白名单承接字段写入；
 // 未知 key 直接报错（而非静默跳过），避免再次出现「调用成功但没改」。
 func UpdateTaskFields(id string, payload map[string]any) (map[string]any, error) {
-	db, err := pmdb.Open()
+	return UpdateTaskFieldsFor("", id, payload)
+}
+
+// UpdateTaskFieldsFor applies the non-status task edits to an explicit
+// project. Status changes are intentionally rejected here: they must pass
+// through UpdateTask/UpdateTaskWithFields so the done-gate cannot be bypassed.
+func UpdateTaskFieldsFor(projectPath, id string, payload map[string]any) (map[string]any, error) {
+	if _, ok := payload["status"]; ok {
+		return nil, fmt.Errorf("status must be updated through UpdateTask so the done-gate runs")
+	}
+	db, err := pmdb.OpenProject(projectPath)
 	if err != nil {
 		return nil, err
 	}
@@ -315,7 +332,7 @@ func UpdateTaskFields(id string, payload map[string]any) (map[string]any, error)
 		return nil, err
 	}
 	if len(setParts) == 0 {
-		return nil, fmt.Errorf("至少需要提供一个要更新的字段（title/priority/phase/status）")
+		return nil, fmt.Errorf("至少需要提供一个要更新的字段（title/priority/phase）")
 	}
 	setParts = append(setParts, "updated_at = ?")
 	args = append(args, u.Today())
@@ -327,7 +344,7 @@ func UpdateTaskFields(id string, payload map[string]any) (map[string]any, error)
 	if n, _ := res.RowsAffected(); n == 0 {
 		return nil, missingTarget{"task", id}
 	}
-	return GetTaskSimple(id)
+	return GetTaskSimpleFor(projectPath, id)
 }
 
 func taskAssignments(payload map[string]any) ([]string, []any, error) {
@@ -340,7 +357,7 @@ func taskAssignments(payload map[string]any) ([]string, []any, error) {
 	args := []any{}
 	for _, k := range keys {
 		if !taskEditableFields[k] {
-			return nil, nil, fmt.Errorf("不支持的 task 字段: %s（可改 title/priority/phase/status）", k)
+			return nil, nil, fmt.Errorf("不支持的 task 字段: %s（可改 title/priority/phase）", k)
 		}
 		setParts = append(setParts, k+" = ?")
 		args = append(args, payload[k])
@@ -351,7 +368,7 @@ func taskAssignments(payload map[string]any) ([]string, []any, error) {
 // taskEditableFields 是 UpdateTaskFields 的白名单——字段名直接进 SQL 列名，
 // 因此必须闭集校验。
 var taskEditableFields = map[string]bool{
-	"title": true, "priority": true, "phase": true, "status": true,
+	"title": true, "priority": true, "phase": true,
 }
 
 func AppendTaskNote(projectPath string, taskID, content string) (map[string]any, error) {

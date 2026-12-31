@@ -3,6 +3,7 @@ package mcp
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	pmdb "aipmc/db"
@@ -129,5 +130,68 @@ func TestCombinedTaskUpdateRollsBack(t *testing.T) {
 	var n int
 	if err := d.QueryRow("select count(*) from task_notes where task_id=?", id).Scan(&n); err != nil || n != 0 {
 		t.Fatalf("notes %d, err %v", n, err)
+	}
+}
+
+// status=done on aipm_update_task must use the same done-gate as the dedicated
+// update_task_status tool; only in_progress/blocked/todo can bypass it.
+func TestHandleUpdateTaskEnforcesDoneGate(t *testing.T) {
+	setupUpdateTaskDB(t)
+	id := seedTask(t)
+	res := (&mcpServer{}).handleUpdateTask(map[string]interface{}{
+		"task_id": id, "status": "done",
+	})
+	if !res.IsError {
+		t.Fatal("aipm_update_task marked done without verified commit")
+	}
+	if !strings.Contains(res.Content[0].Text, "verified approved commit") {
+		t.Fatalf("error = %q, want done-gate explanation", res.Content[0].Text)
+	}
+	got, err := store.GetTaskSimple(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got["status"] != "todo" {
+		t.Fatalf("status after rejected update = %v, want todo", got["status"])
+	}
+}
+
+// aipm_update_task must honor project_path instead of silently writing the
+// process-cwd/PMAI_HOME database.
+func TestHandleUpdateTaskUsesExplicitProjectPath(t *testing.T) {
+	homeA := t.TempDir()
+	homeB := t.TempDir()
+
+	t.Setenv("PMAI_HOME", homeB)
+	if _, err := pmdb.Bootstrap(); err != nil {
+		t.Fatal(err)
+	}
+	taskB := seedTask(t)
+
+	t.Setenv("PMAI_HOME", homeA)
+	if _, err := pmdb.Bootstrap(); err != nil {
+		t.Fatal(err)
+	}
+	taskA := seedTask(t)
+
+	res := (&mcpServer{}).handleUpdateTask(map[string]interface{}{
+		"task_id": taskB, "project_path": homeB, "title": "B updated",
+	})
+	if res.IsError {
+		t.Fatalf("update B via project_path failed: %s", res.Content[0].Text)
+	}
+
+	dbB, err := pmdb.OpenProject(homeB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dbB.Close()
+	var title string
+	if err := dbB.QueryRow("SELECT title FROM tasks WHERE id=?", taskB).Scan(&title); err != nil || title != "B updated" {
+		t.Fatalf("project B title=%q err=%v, want B updated", title, err)
+	}
+	var titleA string
+	if err := dbB.QueryRow("SELECT title FROM tasks WHERE id=?", taskA).Scan(&titleA); err == nil {
+		t.Fatalf("project A task leaked into B row: %q", titleA)
 	}
 }
