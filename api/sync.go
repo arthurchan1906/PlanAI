@@ -293,12 +293,20 @@ func (s *Server) syncAPIEnable(w http.ResponseWriter, r *http.Request, body map[
 		return
 	}
 	name := pstr(body, "name", filepath.Base(root))
+	stopped := false
+	if s.deps.SyncStop != nil {
+		s.deps.SyncStop()
+		stopped = true
+	}
 	res, err := syncpkg.EnableSync(r.Context(), syncpkg.EnableOptions{
 		DB: db, DBPath: dbPath, ProjectRoot: root,
 		ServerURL: serverURL, Token: token,
 		ProjectID: projectID, DeviceID: dev, ProjectName: name,
 	})
 	if err != nil {
+		if stopped && s.deps.SyncStart != nil {
+			s.deps.SyncStart()
+		}
 		web.SendError(w, 400, err.Error())
 		return
 	}

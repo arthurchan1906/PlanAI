@@ -62,6 +62,11 @@ func EnableSync(ctx context.Context, opts EnableOptions) (EnableResult, error) {
 	if opts.DB == nil || opts.DBPath == "" || opts.ProjectRoot == "" || opts.ProjectID == "" {
 		return res, errors.New("DB, DBPath, ProjectRoot and ProjectID are required")
 	}
+	ownerLock, err := acquireSyncOwnerLock(opts.ProjectRoot, "enabling sync")
+	if err != nil {
+		return res, err
+	}
+	defer ownerLock.Release()
 	guard, err := pmdb.AcquireProcessLock(filepath.Join(opts.ProjectRoot, ".pmai", "sync", "enable.lock"))
 	if err != nil {
 		return res, fmt.Errorf("sync enable lock: %w", err)
@@ -301,6 +306,11 @@ func EnableSync(ctx context.Context, opts EnableOptions) (EnableResult, error) {
 
 // DisableSync stops local capture (data and pending outbox are kept).
 func DisableSync(db *sql.DB, projectRoot string) error {
+	ownerLock, err := acquireSyncOwnerLock(projectRoot, "disabling sync")
+	if err != nil {
+		return err
+	}
+	defer ownerLock.Release()
 	guard, err := pmdb.AcquireProcessLock(filepath.Join(projectRoot, ".pmai", "sync", "enable.lock"))
 	if err != nil {
 		return fmt.Errorf("sync enable lock: %w", err)
@@ -337,6 +347,11 @@ func DisableSync(db *sql.DB, projectRoot string) error {
 // capture is left disabled and the pending marker/copies are cleared so the
 // operator can deliberately re-run enable or bind again.
 func AbortPendingEnable(db *sql.DB, projectRoot string) error {
+	ownerLock, err := acquireSyncOwnerLock(projectRoot, "aborting pending enable")
+	if err != nil {
+		return err
+	}
+	defer ownerLock.Release()
 	guard, err := pmdb.AcquireProcessLock(filepath.Join(projectRoot, ".pmai", "sync", "enable.lock"))
 	if err != nil {
 		return fmt.Errorf("sync enable lock: %w", err)
@@ -361,6 +376,20 @@ func AbortPendingEnable(db *sql.DB, projectRoot string) error {
 	}
 	cleanupEnableCopies(projectRoot, "")
 	return nil
+}
+
+// acquireSyncOwnerLock serializes enable/disable/abort/bind with the
+// per-project sync worker (daemon or serve) so lifecycle mutations cannot
+// race an active sync cycle.
+func acquireSyncOwnerLock(projectRoot, action string) (*pmdb.ProcessLock, error) {
+	lock, err := pmdb.AcquireProcessLock(filepath.Join(projectRoot, ".pmai", "sync", "daemon.lock"))
+	if err != nil {
+		if errors.Is(err, pmdb.ErrLockHeld) {
+			return nil, fmt.Errorf("project sync worker/daemon is running for %s; stop it before %s: %w", projectRoot, action, err)
+		}
+		return nil, fmt.Errorf("acquire project sync lock: %w", err)
+	}
+	return lock, nil
 }
 
 // Remote check states reported by Status.RemoteCheck. They distinguish "the
@@ -654,12 +683,9 @@ func Bind(ctx context.Context, opts BindOptions) (BindResult, error) {
 
 	// Serialize first bind and replacement before inspecting the destination.
 	// Hold both locks through config publication, including the no-file case.
-	ownerLock, oerr := pmdb.AcquireProcessLock(filepath.Join(opts.ProjectRoot, ".pmai", "sync", "daemon.lock"))
-	if oerr != nil {
-		if errors.Is(oerr, pmdb.ErrLockHeld) {
-			return res, fmt.Errorf("project sync worker/daemon is running for %s; stop it before bind: %w", opts.ProjectRoot, oerr)
-		}
-		return res, fmt.Errorf("acquire project sync lock: %w", oerr)
+	ownerLock, err := acquireSyncOwnerLock(opts.ProjectRoot, "bind")
+	if err != nil {
+		return res, err
 	}
 	defer ownerLock.Release()
 	guard, err := pmdb.AcquireProcessLock(filepath.Join(opts.ProjectRoot, ".pmai", "sync", "enable.lock"))

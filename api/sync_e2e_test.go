@@ -201,6 +201,9 @@ func TestSyncPanelSuccessPaths(t *testing.T) {
 	if fake.uploads != 1 {
 		t.Fatalf("snapshot uploads = %d, want 1", fake.uploads)
 	}
+	if stopCalls == 0 {
+		t.Fatal("enable did not stop the local sync worker before acquiring the project owner lock")
+	}
 	if startCalls == 0 {
 		t.Fatal("enable did not start the sync worker")
 	}
@@ -425,5 +428,37 @@ func TestSyncBindFailureKeepsExistingCredential(t *testing.T) {
 	}
 	if got := pmdb.GetCredentialStore().Get(syncpkg.SyncTokenKey); got != "old-token" {
 		t.Fatalf("credential token after failed bind = %q, want old-token", got)
+	}
+}
+
+// If enable cannot acquire the project owner lock (e.g. another daemon owns
+// it), a serve-local worker stopped for the operation must be restarted so
+// sync does not silently stay dead.
+func TestSyncEnableOwnerConflictRestartsWorker(t *testing.T) {
+	homeRoot := t.TempDir()
+	t.Setenv("HOME", homeRoot)
+	t.Setenv("USERPROFILE", homeRoot)
+	fake := &fakeSyncServer{tmpDir: t.TempDir()}
+	srv := httptest.NewServer(fake)
+	defer srv.Close()
+	home, _ := newSyncProjectEnv(t)
+
+	lock, err := pmdb.AcquireProcessLock(filepath.Join(home, ".pmai", "sync", "daemon.lock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Release()
+	stopCalls, startCalls := 0, 0
+	s := New(Deps{
+		SyncStop:  func() { stopCalls++ },
+		SyncStart: func() { startCalls++ },
+	})
+	rec := syncAPICall(t, s, "POST", "/pmai/sync/enable",
+		fmt.Sprintf(`{"server_url":%q,"token":"tok","name":"p1","yes":true,"master_password":"master-pw"}`, srv.URL))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("enable with owner conflict = %d: %s", rec.Code, rec.Body.String())
+	}
+	if stopCalls != 1 || startCalls != 1 {
+		t.Fatalf("worker stop/start calls = %d/%d, want 1/1", stopCalls, startCalls)
 	}
 }
