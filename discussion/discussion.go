@@ -15,7 +15,7 @@ import (
 
 // Embed computes embeddings for discussion_log rows and stores them in pmai_vectors.db.
 func Embed(client *ai.Client, batchSize int) (int, error) {
-	if client == nil || !client.Enabled() {
+	if client == nil || !client.EmbeddingEnabled() {
 		return 0, fmt.Errorf("AI not configured")
 	}
 	db, err := pmdb.Open()

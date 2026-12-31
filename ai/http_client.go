@@ -86,6 +86,10 @@ func normalizeBackend(b *Backend, defaultHTTP *http.Client) *Backend {
 // Enabled reports whether the client is configured with an endpoint.
 func (c *Client) Enabled() bool { return c != nil && c.chat != nil }
 
+// EmbeddingEnabled reports whether the client has a configured embedding
+// backend. Embedding-only clients are valid even when chat is not configured.
+func (c *Client) EmbeddingEnabled() bool { return c != nil && c.embedding != nil }
+
 // Embed calls the /embeddings endpoint. Uses embeddingEndpoint.
 func (c *Client) Embed(texts []string) ([][]float64, error) {
 	if c == nil || c.embedding == nil {

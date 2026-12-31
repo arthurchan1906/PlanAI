@@ -66,7 +66,11 @@ func (a *App) SummarizerFor(projectPath string) ai.Summarizer {
 // the proxy. When virtual routing is active, a configured but unregistered or
 // unavailable model fails closed instead of falling back to legacy ai_endpoint.
 func resolveAIClient(projectRoot string, cfg pmdb.Config, includeEmbedding bool, agent string) *ai.Client {
-	reg := pmdb.LoadModelRegistry()
+	reg, err := pmdb.LoadModelRegistryStrict()
+	if err != nil {
+		u.LogShared("AI", "model registry invalid; failing closed: %v", err)
+		return nil
+	}
 	if !reg.IsActive() {
 		if strings.TrimSpace(cfg.AIEndpoint) == "" {
 			return nil

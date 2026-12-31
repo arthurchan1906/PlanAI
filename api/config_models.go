@@ -133,23 +133,47 @@ func parseVirtualModelPatch(mm map[string]any, existing *pmdb.VirtualModel) (pmd
 			vm.Routes = routes
 		} else if provider := u.Str(mm["provider"]); provider != "" {
 			// Backward-compatible flat route format.
-			vm.Routes = []pmdb.ModelRoute{{
-				Provider:       provider,
-				ModelAnthropic: u.Str(mm["anthropic"]),
-				ModelOpenAI:    u.Str(mm["openai"]),
-			}}
+			rt, err := parseFlatModelRoute(mm, existing, provider)
+			if err != nil {
+				return vm, err
+			}
+			vm.Routes = []pmdb.ModelRoute{rt}
 		} else {
 			vm.Routes = nil
 		}
 	} else if provider := u.Str(mm["provider"]); provider != "" {
 		// Backward-compatible flat route format when routes is omitted.
-		vm.Routes = []pmdb.ModelRoute{{
-			Provider:       provider,
-			ModelAnthropic: u.Str(mm["anthropic"]),
-			ModelOpenAI:    u.Str(mm["openai"]),
-		}}
+		rt, err := parseFlatModelRoute(mm, existing, provider)
+		if err != nil {
+			return vm, err
+		}
+		vm.Routes = []pmdb.ModelRoute{rt}
 	}
 	return vm, nil
+}
+
+// parseFlatModelRoute handles the pre-routes flat model shape without
+// silently discarding an explicit route/auth contract on the existing model.
+func parseFlatModelRoute(mm map[string]any, existing *pmdb.VirtualModel, provider string) (pmdb.ModelRoute, error) {
+	rt := pmdb.ModelRoute{
+		Provider:       provider,
+		ModelAnthropic: u.Str(mm["anthropic"]),
+		ModelOpenAI:    u.Str(mm["openai"]),
+	}
+	if existing == nil {
+		return rt, nil
+	}
+	if old := existingRouteAt(existing, provider, 0); old != nil {
+		rt.Route = old.Route
+		rt.Auth = old.Auth
+		return rt, nil
+	}
+	for _, old := range existing.Routes {
+		if old.Route != "" || old.Auth != "" {
+			return rt, fmt.Errorf("model %s flat provider %q would discard explicit route/auth from provider %q; send routes explicitly", existing.ID, provider, old.Provider)
+		}
+	}
+	return rt, nil
 }
 
 func parseModelRoutePatch(rm map[string]any, existing *pmdb.ModelRoute) pmdb.ModelRoute {

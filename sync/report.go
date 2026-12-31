@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/url"
 )
@@ -114,6 +115,9 @@ func (c *Client) Models(ctx context.Context) (ModelCatalog, error) {
 // model gateway (POST /device/v1/models/{id}/invoke). Caller owns the returned
 // response body (may be SSE stream).
 func (c *Client) InvokeModel(ctx context.Context, projectID, modelID string, body []byte, requestID, agent string) (*http.Response, error) {
+	if err := ValidateServerURL(c.BaseURL); err != nil {
+		return nil, fmt.Errorf("sync server URL: %w", err)
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
 		c.BaseURL+"/device/v1/models/"+url.PathEscape(modelID)+"/invoke", bytes.NewReader(body))
 	if err != nil {

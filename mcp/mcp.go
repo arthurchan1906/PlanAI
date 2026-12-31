@@ -2239,7 +2239,7 @@ func (s *mcpServer) handleSmartSearch(args map[string]interface{}) mcpToolResult
 	}
 
 	// AI rerank when available
-	if s.ai != nil && s.ai.Enabled() && results != nil {
+	if s.ai != nil && s.ai.EmbeddingEnabled() && results != nil {
 		if reranked := s.aiRerank(query, limit, results); reranked != nil {
 			if arr, ok := reranked.([]map[string]interface{}); ok {
 				results = arr

@@ -2,6 +2,7 @@ package db
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -108,14 +109,16 @@ func modelsPath() string {
 	return filepath.Join(home, ".aipmc", "models.json")
 }
 
-// LoadModelRegistry reads models.json. Returns an empty registry (not error)
-// when the file doesn't exist — this is the backward-compat path.
-// Automatically migrates old flat-format (Provider/Anthropic/OpenAI on VirtualModel)
-// to the new Routes-based format.
-func LoadModelRegistry() *ModelRegistry {
+// LoadModelRegistryStrict reads models.json and distinguishes a missing file
+// (never configured) from unreadable or malformed JSON. It automatically
+// migrates old flat-format models to the routes-based format.
+func LoadModelRegistryStrict() (*ModelRegistry, error) {
 	data, err := os.ReadFile(modelsPath())
+	if errors.Is(err, os.ErrNotExist) {
+		return &ModelRegistry{}, nil
+	}
 	if err != nil {
-		return &ModelRegistry{}
+		return nil, fmt.Errorf("read models.json: %w", err)
 	}
 
 	// Try new format first.
@@ -136,16 +139,27 @@ func LoadModelRegistry() *ModelRegistry {
 				migrateLegacyToRoutes(&reg, &legacy)
 			}
 		}
-		return &reg
+		return &reg, nil
 	}
 
 	// Try legacy format.
 	var legacy legacyModelRegistry
-	if json.Unmarshal(data, &legacy) != nil {
-		return &ModelRegistry{}
+	if err := json.Unmarshal(data, &legacy); err != nil {
+		return nil, fmt.Errorf("parse models.json: %w", err)
 	}
 	reg = migrateLegacyToRoutes(&ModelRegistry{Version: legacy.Version, Providers: legacy.Providers}, &legacy)
-	return &reg
+	return &reg, nil
+}
+
+// LoadModelRegistry is the backward-compatible lenient loader. Callers that
+// route traffic or decide whether to fall back to legacy AI config must use
+// LoadModelRegistryStrict so a corrupt file cannot silently disable routing.
+func LoadModelRegistry() *ModelRegistry {
+	reg, err := LoadModelRegistryStrict()
+	if err != nil {
+		return &ModelRegistry{}
+	}
+	return reg
 }
 
 func legacyModelsFindProvider(legacy *legacyModelRegistry, id string) string {

@@ -278,6 +278,9 @@ func (c *Client) do(ctx context.Context, method, path string, body io.Reader) (*
 }
 
 func (c *Client) doContentType(ctx context.Context, method, path string, body io.Reader, contentType string) (*http.Response, error) {
+	if err := ValidateServerURL(c.BaseURL); err != nil {
+		return nil, fmt.Errorf("sync server URL: %w", err)
+	}
 	req, err := http.NewRequestWithContext(ctx, method, c.BaseURL+path, body)
 	if err != nil {
 		return nil, err
@@ -365,6 +368,9 @@ const gzipRequestThreshold = 64 << 10
 
 // postJSON sends a JSON body, gzip-compressing it when it is large.
 func (c *Client) postJSON(ctx context.Context, path string, body []byte) (*http.Response, error) {
+	if err := ValidateServerURL(c.BaseURL); err != nil {
+		return nil, fmt.Errorf("sync server URL: %w", err)
+	}
 	if len(body) < gzipRequestThreshold {
 		return c.do(ctx, http.MethodPost, path, bytes.NewReader(body))
 	}

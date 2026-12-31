@@ -56,14 +56,20 @@ func (e *RouteUnavailableError) Error() string {
 type ModelRouter struct {
 	registry    *pmdb.ModelRegistry
 	projectRoot string
+	loadErr     error
 	mu          sync.RWMutex
 }
 
 // NewModelRouter loads the model registry from disk and returns a router.
-// Returns an inactive router when no models.json exists.
-// Logs a warning if models.json has structural problems.
+// Returns an inactive router when no models.json exists. A malformed registry
+// is represented as an active fail-closed router rather than silently falling
+// back to the legacy global upstream.
 func NewModelRouter() *ModelRouter {
-	reg := pmdb.LoadModelRegistry()
+	reg, err := pmdb.LoadModelRegistryStrict()
+	if err != nil {
+		log.Printf("[PROXY] models.json load error: %v", err)
+		return &ModelRouter{registry: &pmdb.ModelRegistry{}, loadErr: fmt.Errorf("invalid models.json: %w", err)}
+	}
 	if reg.IsActive() {
 		if err := reg.Validate(); err != nil {
 			log.Printf("[PROXY] models.json validation warning: %v", err)
@@ -89,12 +95,16 @@ func ResolveModelForProject(reg *pmdb.ModelRegistry, virtualModel, protocol, pro
 
 // Reload re-reads models.json and swaps the registry atomically.
 func (r *ModelRouter) Reload() error {
-	reg := pmdb.LoadModelRegistry()
+	reg, err := pmdb.LoadModelRegistryStrict()
+	if err != nil {
+		return err
+	}
 	if err := reg.Validate(); err != nil {
 		return fmt.Errorf("invalid models.json: %w", err)
 	}
 	r.mu.Lock()
 	r.registry = reg
+	r.loadErr = nil
 	r.mu.Unlock()
 	return nil
 }
@@ -106,12 +116,18 @@ func (r *ModelRouter) getRegistry() *pmdb.ModelRegistry {
 	return r.registry
 }
 
+func (r *ModelRouter) loadError() error {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.loadErr
+}
+
 // IsActive returns true when virtual model routing is configured.
 func (r *ModelRouter) IsActive() bool {
 	if r == nil {
 		return false
 	}
-	return r.getRegistry().IsActive()
+	return r.loadError() != nil || r.getRegistry().IsActive()
 }
 
 // Resolve maps a virtual model + target protocol to a Route.
@@ -138,6 +154,12 @@ func (r *ModelRouter) IsActive() bool {
 //     fail closed instead of silently sending the request to the global
 //     upstream.
 func (r *ModelRouter) Resolve(virtualModel string, protocol string) (*Route, error) {
+	if r == nil {
+		return nil, nil
+	}
+	if err := r.loadError(); err != nil {
+		return nil, err
+	}
 	if !r.IsActive() {
 		return nil, nil
 	}
@@ -219,12 +241,20 @@ func (r *ModelRouter) Resolve(virtualModel string, protocol string) (*Route, err
 					}
 					continue
 				}
-				if currentProject := r.currentGatewayProjectID(); currentProject != "" &&
-					strings.TrimSpace(binding.ProjectID) != currentProject {
-					if explicitErr == nil {
-						explicitErr = unavailable(rt, fmt.Sprintf("gateway binding is for project %s, current project is %s", binding.ProjectID, currentProject))
+				if r.projectRoot != "" {
+					if err := validateGatewayBindingForRoot(binding, r.projectRoot, true); err != nil {
+						if explicitErr == nil {
+							explicitErr = unavailable(rt, err.Error())
+						}
+						continue
 					}
-					continue
+				} else if root := currentInjectProject(); root != "" {
+					if err := validateGatewayBindingForRoot(binding, root, false); err != nil {
+						if explicitErr == nil {
+							explicitErr = unavailable(rt, err.Error())
+						}
+						continue
+					}
 				}
 				token := ""
 				if store != nil {
@@ -353,29 +383,53 @@ func (r *ModelRouter) Resolve(virtualModel string, protocol string) (*Route, err
 	return nil, nil
 }
 
-// currentGatewayProjectID returns the managed project id of the local project
-// in which this proxy process is operating. It is empty for unbound/local-only
-// projects, preserving the legacy single-binding path there.
-func currentGatewayProjectID() string {
-	return gatewayProjectIDForRoot(currentInjectProject())
-}
-
-func (r *ModelRouter) currentGatewayProjectID() string {
-	if r != nil && strings.TrimSpace(r.projectRoot) != "" {
-		return gatewayProjectIDForRoot(r.projectRoot)
-	}
-	return currentGatewayProjectID()
-}
-
-func gatewayProjectIDForRoot(root string) string {
-	if root == "" {
-		return ""
+// validateGatewayBindingForRoot checks that the global gateway binding belongs
+// to this local project and to the same pinned server instance. Explicit
+// project resolution requires a real project binding; the implicit proxy path
+// keeps supporting local-only projects while still rejecting identity mismatches.
+func validateGatewayBindingForRoot(binding *pmdb.GatewayBinding, root string, requireBound bool) error {
+	if binding == nil || root == "" {
+		if requireBound {
+			return fmt.Errorf("gateway binding project is not bound")
+		}
+		return nil
 	}
 	cfg, err := syncpkg.LoadConfig(root)
 	if err != nil {
-		return ""
+		return fmt.Errorf("read project sync config: %w", err)
 	}
-	return strings.TrimSpace(cfg.ProjectID)
+	projectID := strings.TrimSpace(cfg.ProjectID)
+	if projectID == "" {
+		if requireBound {
+			return fmt.Errorf("project %s is not bound to a managed project", root)
+		}
+		return nil
+	}
+	bindingProject := strings.TrimSpace(binding.ProjectID)
+	if bindingProject != projectID {
+		return fmt.Errorf("gateway binding is for project %s, current project is %s", bindingProject, projectID)
+	}
+	if cfgServer := strings.TrimSpace(cfg.ServerID); cfgServer != "" {
+		if bindingServer := strings.TrimSpace(binding.ServerID); bindingServer != "" && bindingServer != cfgServer {
+			return fmt.Errorf("gateway binding server %s does not match project server %s", bindingServer, cfgServer)
+		}
+	}
+	if cfg.InstanceGeneration > 0 && binding.InstanceGeneration > 0 && cfg.InstanceGeneration != binding.InstanceGeneration {
+		return fmt.Errorf("gateway binding generation %d does not match project generation %d", binding.InstanceGeneration, cfg.InstanceGeneration)
+	}
+	if strings.TrimSpace(cfg.ServerID) == "" && strings.TrimSpace(binding.ServerID) == "" {
+		cfgURL := strings.TrimRight(strings.TrimSpace(cfg.ServerURL), "/")
+		bindingURL := strings.TrimRight(strings.TrimSpace(binding.ServerURL), "/")
+		if cfgURL != "" && bindingURL != "" && cfgURL != bindingURL {
+			return fmt.Errorf("gateway binding server URL does not match project server URL")
+		}
+	}
+	if cfgDevice := strings.TrimSpace(cfg.DeviceID); cfgDevice != "" {
+		if bindingDevice := strings.TrimSpace(binding.DeviceID); bindingDevice != "" && bindingDevice != cfgDevice {
+			return fmt.Errorf("gateway binding device %s does not match project device %s", bindingDevice, cfgDevice)
+		}
+	}
+	return nil
 }
 
 // ResolveStrict is the request-path resolver used by proxy handlers. When
@@ -383,6 +437,12 @@ func gatewayProjectIDForRoot(root string) string {
 // a registered model with no usable route is an error, so callers cannot
 // silently fall back to the legacy global upstream.
 func (r *ModelRouter) ResolveStrict(virtualModel string, protocol string) (*Route, error) {
+	if r == nil {
+		return nil, nil
+	}
+	if err := r.loadError(); err != nil {
+		return nil, err
+	}
 	if !r.IsActive() {
 		return nil, nil
 	}

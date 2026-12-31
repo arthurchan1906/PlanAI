@@ -455,5 +455,23 @@ func TestReloadAIResolvesEmbeddingRoute(t *testing.T) {
 	}
 }
 
+func TestReloadAIRejectsCorruptModelRegistry(t *testing.T) {
+	home := setupAppAITest(t)
+	project := filepath.Join(home, "corrupt-registry")
+	writeProjectAI(t, project, `{"ai_endpoint":"http://127.0.0.1:1/v1","ai_chat_model":"chat-v"}`)
+	if err := os.MkdirAll(filepath.Join(home, ".aipmc"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, ".aipmc", "models.json"), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(project)
+	a := New()
+	a.ReloadAI()
+	if a.AI() != nil {
+		t.Fatal("corrupt models.json fell back to legacy ai_endpoint")
+	}
+}
+
 // Silence unused-import error if db ends up unused in a future edit.
 var _ = pmdb.Config{}
