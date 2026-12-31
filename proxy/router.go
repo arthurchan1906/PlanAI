@@ -71,6 +71,14 @@ func NewModelRouter() *ModelRouter {
 	return &ModelRouter{registry: reg}
 }
 
+// ResolveModel resolves one registered virtual model using the same strict
+// route/auth semantics as proxy requests. Other local consumers (vision,
+// summarization, embeddings) should use this instead of inventing their own
+// credential/provider selection.
+func ResolveModel(reg *pmdb.ModelRegistry, virtualModel, protocol string) (*Route, error) {
+	return (&ModelRouter{registry: reg}).ResolveStrict(virtualModel, protocol)
+}
+
 // Reload re-reads models.json and swaps the registry atomically.
 func (r *ModelRouter) Reload() error {
 	reg := pmdb.LoadModelRegistry()

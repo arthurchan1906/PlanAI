@@ -22,6 +22,7 @@ import (
 	"time"
 
 	pmdb "aipmc/db"
+	"aipmc/proxy"
 	"aipmc/session"
 	"aipmc/store"
 	"aipmc/u"
@@ -182,9 +183,9 @@ func resolveVisionModel(explicit string) (*visionRoute, error) {
 		if vm == nil {
 			return nil, fmt.Errorf("未知模型: %s", explicit)
 		}
-		r := pickBestRoute(reg, vm)
-		if r == nil {
-			return nil, fmt.Errorf("模型 %s 没有可用的 provider 路由", explicit)
+		r, err := resolveVisionRouteForModel(reg, vm)
+		if err != nil {
+			return nil, err
 		}
 		return r, nil
 	}
@@ -193,8 +194,7 @@ func resolveVisionModel(explicit string) (*visionRoute, error) {
 	// Explicit model parameter takes precedence; auto-selection below is the fallback.
 	if def := pmdb.LoadGlobalConfig().VisionModel; def != "" {
 		if vm := reg.FindModel(def); vm != nil {
-			r := pickBestRoute(reg, vm)
-			if r != nil {
+			if r, err := resolveVisionRouteForModel(reg, vm); err == nil {
 				r.DisplayName = vm.DisplayName
 				if r.DisplayName == "" {
 					r.DisplayName = vm.ID
@@ -230,8 +230,7 @@ func resolveVisionModel(explicit string) (*visionRoute, error) {
 		if vm == nil {
 			continue
 		}
-		r := pickBestRoute(reg, vm)
-		if r != nil {
+		if r, err := resolveVisionRouteForModel(reg, vm); err == nil {
 			r.DisplayName = vm.DisplayName
 			if r.DisplayName == "" {
 				r.DisplayName = vm.ID
@@ -243,39 +242,30 @@ func resolveVisionModel(explicit string) (*visionRoute, error) {
 	return nil, fmt.Errorf("没有配置视觉模型")
 }
 
-func pickBestRoute(reg *pmdb.ModelRegistry, vm *pmdb.VirtualModel) *visionRoute {
-	creds := pmdb.GetCredentialStore()
-	var first *pmdb.ModelRoute
-	for i := range vm.Routes {
-		rt := &vm.Routes[i]
-		if first == nil {
-			first = rt
-		}
-		prov := reg.FindProvider(rt.Provider)
-		if prov == nil {
-			continue
-		}
-		if creds != nil && creds.Get(rt.Provider) != "" {
-			return &visionRoute{
-				Provider:  rt.Provider,
-				RealModel: rt.ModelOpenAI,
-				BaseURL:   strings.TrimRight(prov.OpenAIURL, "/") + "/chat/completions",
-				APIKey:    creds.Get(rt.Provider),
-			}
-		}
+// resolveVisionRouteForModel uses the shared proxy resolver so vision honors
+// explicit local/direct/gateway route+auth semantics instead of selecting a
+// provider by whichever credential happens to exist.
+func resolveVisionRouteForModel(reg *pmdb.ModelRegistry, vm *pmdb.VirtualModel) (*visionRoute, error) {
+	route, err := proxy.ResolveModel(reg, vm.ID, "openai")
+	if err != nil {
+		return nil, err
 	}
-	if first != nil {
-		prov := reg.FindProvider(first.Provider)
-		if prov != nil {
-			return &visionRoute{
-				Provider:  first.Provider,
-				RealModel: first.ModelOpenAI,
-				BaseURL:   strings.TrimRight(prov.OpenAIURL, "/") + "/chat/completions",
-				APIKey:    reg.ResolveAPIKey(first.Provider),
-			}
-		}
+	if route == nil {
+		return nil, fmt.Errorf("模型 %s 没有可用的 provider 路由", vm.ID)
 	}
-	return nil
+	if route.Gateway {
+		return nil, fmt.Errorf("模型 %s 使用 gateway 路由；vision 当前不支持 gateway 路由", vm.ID)
+	}
+	if strings.TrimSpace(route.RealModel) == "" || strings.TrimSpace(route.BaseURL) == "" {
+		return nil, fmt.Errorf("模型 %s 的路由缺少模型名或上游地址", vm.ID)
+	}
+	return &visionRoute{
+		Provider:    route.Provider,
+		RealModel:   route.RealModel,
+		BaseURL:     strings.TrimRight(route.BaseURL, "/") + "/chat/completions",
+		APIKey:      route.APIKey,
+		DisplayName: vm.DisplayName,
+	}, nil
 }
 
 func hasTag(tags []string, want string) bool {
