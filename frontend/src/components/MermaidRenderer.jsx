@@ -6,7 +6,9 @@ import mermaid from "mermaid";
 mermaid.initialize({
   startOnLoad: false,
   theme: "default",
-  securityLevel: "loose",
+  // Mermaid sanitizes generated SVG (including htmlLabels) in strict mode.
+  // Loose mode allowed raw HTML from synced discussion/document content.
+  securityLevel: "strict",
   fontFamily: '"PingFang SC", "Microsoft YaHei", sans-serif',
 });
 

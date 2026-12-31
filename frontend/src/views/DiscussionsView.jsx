@@ -3,7 +3,6 @@ import { Button, Card, Checkbox, Input, Select, Space, Table, Tag, Typography } 
 import { SearchOutlined, FullscreenOutlined, FullscreenExitOutlined, CopyOutlined } from "@ant-design/icons";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import rehypeRaw from "rehype-raw";
 import { api } from "../utils/api";
 
 const { Title, Text } = Typography;
@@ -317,7 +316,7 @@ function renderContent(c, role, metadata) {
     }}>
       {isTool || role === "user" ? text : (
         <div className="markdown-body" style={{ fontSize: 14 }}>
-          <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeRaw]}
+          <ReactMarkdown remarkPlugins={[remarkGfm]}
             components={{
               table: ({node, ...p}) => <table style={{borderCollapse:"collapse",margin:"0.2em 0",fontSize:13,width:"auto"}} {...p} />,
               th: ({node, ...p}) => <th style={{border:"1px solid #ddd",padding:"4px 8px",textAlign:"left"}} {...p} />,
